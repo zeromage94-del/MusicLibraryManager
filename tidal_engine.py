@@ -170,16 +170,22 @@ def _ytdlp_fallback_search(query: str, out_dir: Path, filename_stem: Path, ffmpe
 
 
 class _NoCacheSession(requests.Session):
-    """Thread-safe pooled HTTP session compatible with tiddl's `expire_after` kwarg (avoids SQLite locks)."""
+    """Thread-safe pooled HTTP session compatible with tiddl's `expire_after` kwarg and `from_cache`."""
 
     def request(self, method, url, *args, **kwargs):
         kwargs.pop('expire_after', None)
-        return super().request(method, url, *args, **kwargs)
+        resp = super().request(method, url, *args, **kwargs)
+        resp.from_cache = False
+        return resp
 
 
 def _make_tidal_api(token: str, user_id: str, country_code: str):
     from tiddl.api import TidalApi
     api = TidalApi(token=token, user_id=str(user_id or ''), country_code=(country_code or 'BR').upper(), omit_cache=True)
+    try:
+        api.session.close()
+    except Exception:
+        pass
     sess = _NoCacheSession()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount('https://', adapter)
@@ -390,17 +396,23 @@ def download_tidal_resource_native(
                     on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': display, 'speed': 'Erro'})
 
     workers = max(1, min(int(threads or 8), 8))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(process_one, idx, tr) for idx, tr in enumerate(tracks, start=1)]
-        for fut in as_completed(futs):
-            if cancel_ev.is_set():
-                break
-            try:
-                fut.result()
-            except Exception:
-                pass
-
-    session.close()
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(process_one, idx, tr) for idx, tr in enumerate(tracks, start=1)]
+            for fut in as_completed(futs):
+                if cancel_ev.is_set():
+                    break
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+    finally:
+        for obj in (session, getattr(api, 'session', None), getattr(secondary_api, 'session', None)):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
     return {
         'title': resource_title,
         'total': total,

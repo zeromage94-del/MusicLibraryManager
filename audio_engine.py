@@ -14,9 +14,26 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
+import threading
 
 import numpy as np
+import requests
+from requests.adapters import HTTPAdapter
 import soundfile as sf
+
+_STD_URLOPEN = urlopen
+_HTTP_TLS = threading.local()
+
+
+def _get_pooled_session() -> requests.Session:
+    s = getattr(_HTTP_TLS, 'session', None)
+    if s is None:
+        s = requests.Session()
+        ad = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        s.mount('https://', ad)
+        s.mount('http://', ad)
+        _HTTP_TLS.session = s
+    return s
 
 from flac_matcher import export_spotify_playlist, norm
 from playlist_api import identify_media_url
@@ -248,24 +265,33 @@ def export_compact_copy(files: list[Path], dest_dir: Path, codec: str = 'opus',
 def _tidal_get_json(path_and_query: str, token: str, timeout: int = 12) -> dict:
     import time
     url = f'https://api.tidal.com/v1/{path_and_query.lstrip("/")}'
+    headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/json', 'User-Agent': 'MusicLibraryManager/0.7'}
     last_exc = None
     for attempt in range(3):
-        req = Request(
-            url,
-            headers={'Authorization': f'Bearer {token}', 'Accept': 'application/json', 'User-Agent': 'MusicLibraryManager/0.7'},
-            method='GET',
-        )
-        try:
-            with urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode('utf-8', 'replace'))
-        except HTTPError as exc:
-            if exc.code == 429 and attempt < 2:
-                time.sleep(0.55 * (attempt + 1))
-                last_exc = exc
-                continue
-            raise ValueError(f'TIDAL API HTTP {exc.code}') from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise ValueError(f'Falha de conexão com TIDAL: {exc}') from exc
+        if urlopen is _STD_URLOPEN:
+            try:
+                resp = _get_pooled_session().get(url, headers=headers, timeout=timeout)
+                if resp.status_code == 429 and attempt < 2:
+                    time.sleep(0.55 * (attempt + 1))
+                    continue
+                if resp.status_code >= 400:
+                    raise ValueError(f'TIDAL API HTTP {resp.status_code}')
+                return resp.json()
+            except requests.RequestException as exc:
+                raise ValueError(f'Falha de conexão com TIDAL: {exc}') from exc
+        else:
+            req = Request(url, headers=headers, method='GET')
+            try:
+                with urlopen(req, timeout=timeout) as resp:
+                    return json.loads(resp.read().decode('utf-8', 'replace'))
+            except HTTPError as exc:
+                if exc.code == 429 and attempt < 2:
+                    time.sleep(0.55 * (attempt + 1))
+                    last_exc = exc
+                    continue
+                raise ValueError(f'TIDAL API HTTP {exc.code}') from exc
+            except (URLError, TimeoutError, OSError) as exc:
+                raise ValueError(f'Falha de conexão com TIDAL: {exc}') from exc
     raise ValueError('TIDAL API HTTP 429') from last_exc
 
 
@@ -678,7 +704,9 @@ def rank_tidal_candidates(candidates: list, title: str, artist: str = '', durati
         for strict_title in (True, False):
             for c in pool:
                 ct_raw = str(_candidate_field(c, 'title') or '')
-                if _variant_mismatch(title, ct_raw):
+                c_alb_obj = _candidate_field(c, 'album')
+                c_alb_raw = str(_candidate_field(c_alb_obj, 'title') or '') if c_alb_obj is not None else ''
+                if _variant_mismatch(title, ct_raw) or _variant_mismatch(title, c_alb_raw):
                     continue
                 ct = norm(ct_raw)
                 ct_base = norm(_BASE_SUFFIX_RE.sub('', ct_raw))

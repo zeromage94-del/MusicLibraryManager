@@ -659,11 +659,12 @@ class DownloadConfigAndCliTests(unittest.TestCase):
         self.assertEqual(len(prev['tracks']), 102)
         self.assertEqual(prev['tracks'][-1]['album'], 'Album X')
 
-        # 2) rank_tidal_candidates rejects Remix/Karaoke while ranking Hi-Res > 16-bit
+        # 2) rank_tidal_candidates rejects Remix/Karaoke (in track OR album title) while ranking Hi-Res > 16-bit
         cands = [
             {'id': 1, 'title': 'Last Nite (Remix)', 'artist': {'name': 'The Strokes'}, 'duration': 193, 'audioQuality': 'HI_RES_LOSSLESS'},
-            {'id': 2, 'title': 'Last Nite', 'artist': {'name': 'The Strokes'}, 'duration': 193, 'audioQuality': 'LOSSLESS'},
-            {'id': 3, 'title': 'Last Nite - 2001 Remaster', 'artist': {'name': 'The Strokes'}, 'duration': 193, 'audioQuality': 'HI_RES_LOSSLESS'},
+            {'id': 4, 'title': 'Last Nite', 'album': {'title': 'Last Nite (OMRI. Remix)'}, 'artist': {'name': 'The Strokes'}, 'duration': 193, 'audioQuality': 'HI_RES_LOSSLESS'},
+            {'id': 2, 'title': 'Last Nite', 'album': {'title': 'Is This It'}, 'artist': {'name': 'The Strokes'}, 'duration': 193, 'audioQuality': 'LOSSLESS'},
+            {'id': 3, 'title': 'Last Nite - 2001 Remaster', 'album': {'title': 'Is This It'}, 'artist': {'name': 'The Strokes'}, 'duration': 193, 'audioQuality': 'HI_RES_LOSSLESS'},
         ]
         ranked = audio_engine.rank_tidal_candidates(cands, 'Last Nite', 'The Strokes', duration_s=193)
         self.assertEqual([c['id'] for c in ranked], [3, 2])

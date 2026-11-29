@@ -6,6 +6,7 @@ from datetime import datetime
 import hashlib
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -2014,6 +2015,7 @@ class MainWindow(QMainWindow):
         self._finishing_workers: set[QThread] = set()
         self.pause_event = threading.Event()
         self.bg_workers: set[BgWorker] = set()
+        self._log_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
         self.download_cache = DownloadCache(app_data() / 'download_cache.json')
         self.last_download_dir: Path | None = None
         self.nav_history: list[int] = [TAB_DOWNLOADS]
@@ -2030,6 +2032,10 @@ class MainWindow(QMainWindow):
         self._build()
         if hasattr(self, 'log'):
             self.log.setMaximumBlockCount(1500)
+        self._log_timer = QTimer(self)
+        self._log_timer.setInterval(80)
+        self._log_timer.timeout.connect(self._drain_log_queue)
+        self._log_timer.start()
         self._refresh_deps()
         self.refresh_history()
 
@@ -3023,7 +3029,25 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP, str(exc))
 
     def _log(self, msg: str):
-        self.log.appendPlainText(msg)
+        if threading.current_thread() is not threading.main_thread():
+            self._log_queue.put(str(msg))
+            return
+        self.log.appendPlainText(str(msg))
+
+    def _enqueue_log(self, msg: str):
+        self._log_queue.put(str(msg))
+
+    def _drain_log_queue(self):
+        if not hasattr(self, 'log'):
+            return
+        batch: list[str] = []
+        for _ in range(100):
+            try:
+                batch.append(self._log_queue.get_nowait())
+            except queue.Empty:
+                break
+        if batch:
+            self.log.appendPlainText('\n'.join(batch))
 
     def _status(self, row: int, label: str):
         item = self.table.item(row, 3)
@@ -3162,9 +3186,9 @@ class MainWindow(QMainWindow):
                 if hasattr(worker, 'finished'):
                     worker.finished.connect(lambda w=worker: (self._finishing_workers.discard(w), w.deleteLater()))
                 self.active_jobs[row] = {'worker': worker, 'cancel': cancel_ev, 'svc': svc, 'url': url, 'disp': disp}
-                worker.progress_sig.connect(self._on_worker_progress)
-                worker.log_sig.connect(self._log)
-                worker.finished_sig.connect(self._on_worker_finished)
+                worker.progress_sig.connect(self._on_worker_progress, Qt.QueuedConnection)
+                worker.log_sig.connect(self._enqueue_log, Qt.DirectConnection)
+                worker.finished_sig.connect(self._on_worker_finished, Qt.QueuedConnection)
                 self._status(row, 'Baixando...' if retry_cnt == 0 else f'Tentativa {retry_cnt + 1}...')
                 self._update_queue_summary()
                 self.progress.setRange(0, 100)
