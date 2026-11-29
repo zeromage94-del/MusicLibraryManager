@@ -2640,7 +2640,7 @@ class MainWindow(QMainWindow):
         self.nav_indices: list[int] = []
         nav_items = [
             ('🌐  Explorar TIDAL', TAB_EXPLORE),
-            ('⬇  Baixar & Fila', TAB_DOWNLOADS),
+            ('⬇  Baixar && Fila', TAB_DOWNLOADS),
             ('♫  Músicas (Poweramp)', TAB_LIBRARY),
             ('🎛  Player Agora', TAB_NOW_PLAYING),
             ('🕒  Histórico', TAB_HISTORY),
@@ -2825,10 +2825,12 @@ class MainWindow(QMainWindow):
         self.bottom_vol_slider.valueChanged.connect(lambda v: self.audio_output.setVolume(v / 100.0))
         self.bottom_quality_pill = QLabel('Hi-Fi Ready')
         self.bottom_quality_pill.setObjectName('pill')
+        self.bottom_quality_pill.setFixedHeight(28)
+        self.bottom_quality_pill.setAlignment(Qt.AlignCenter)
         br.addWidget(b_np)
         br.addWidget(vol_lbl)
         br.addWidget(self.bottom_vol_slider)
-        br.addWidget(self.bottom_quality_pill)
+        br.addWidget(self.bottom_quality_pill, alignment=Qt.AlignVCenter)
         bb.addLayout(br)
         outer.addWidget(bottombar)
 
@@ -3177,7 +3179,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(10)
 
         top = QHBoxLayout()
-        title = QLabel('Músicas Baixadas (Poweramp Dark Skin)')
+        title = QLabel('Músicas • Poweramp')
         title.setObjectName('headline')
         top.addWidget(title)
         top.addStretch()
@@ -3368,10 +3370,10 @@ class MainWindow(QMainWindow):
         layout.setSpacing(10)
 
         hdr_row = QHBoxLayout()
-        hdr = QLabel('Explorar TIDAL • Curadoria, Mixes & Streaming Hi-Fi')
+        hdr = QLabel('Explorar TIDAL')
         hdr.setObjectName('headline')
         hdr_row.addWidget(hdr)
-        hdr_row.addStretch()
+        hdr_row.addSpacing(12)
         self.explore_search_input = QLineEdit()
         self.explore_search_input.setPlaceholderText('Buscar músicas, artistas ou álbuns no TIDAL...')
         self.explore_search_input.setMinimumWidth(260)
@@ -3391,12 +3393,12 @@ class MainWindow(QMainWindow):
         chips_row.addWidget(b_home)
         curation_cats = [
             ('🎹 Eletrônica', 'eletronica', 'Eletrônica Global'),
-            ('🎸 Rock & Indie', 'rock_indie', 'Rock & Indie'),
-            ('🇧🇷 MPB & Brasil', 'mpb_brasil', 'MPB & Brasil'),
+            ('🎸 Rock && Indie', 'rock_indie', 'Rock & Indie'),
+            ('🇧🇷 MPB && Brasil', 'mpb_brasil', 'MPB & Brasil'),
             ('🔥 Lançamentos', 'lancamentos', 'Lançamentos TIDAL'),
             ('🌍 Top Mundo', 'top_mundo', 'Top Mundo'),
             ('💎 Hi-Res', 'hires', 'Masters Hi-Res'),
-            ('✨ Baseado nos Downloads', 'gosto_pessoal', 'Feito Para Você (Zero Duplicadas)'),
+            ('✨ Para Você', 'gosto_pessoal', 'Feito Para Você (Zero Duplicadas)'),
         ]
         for label, slug, title_disp in curation_cats:
             ch = QPushButton(label)
@@ -3480,7 +3482,7 @@ class MainWindow(QMainWindow):
         self.explore_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.explore_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.explore_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.explore_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
+        self.explore_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         self.explore_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
         self.explore_table.doubleClicked.connect(self.explore_play_selected)
         layout.addWidget(self.explore_table, stretch=1)
@@ -3534,6 +3536,8 @@ class MainWindow(QMainWindow):
 
         self.np_title_lbl = QLabel('Nenhuma faixa tocando')
         self.np_title_lbl.setAlignment(Qt.AlignCenter)
+        self.np_title_lbl.setMinimumWidth(480)
+        self.np_title_lbl.setWordWrap(False)
         self.np_title_lbl.setStyleSheet('font-size:22px; font-weight:900; color:#ffffff;')
         center_col.addWidget(self.np_title_lbl)
 
@@ -3543,8 +3547,8 @@ class MainWindow(QMainWindow):
         center_col.addWidget(self.np_artist_lbl)
 
         self.np_waveform = PowerampWaveformBar('poweramp-np')
-        self.np_waveform.setFixedHeight(42)
-        self.np_waveform.setMaximumWidth(560)
+        self.np_waveform.setFixedHeight(46)
+        self.np_waveform.setFixedWidth(520)
         self.np_waveform.seekRequested.connect(self.player.setPosition)
         center_col.addWidget(self.np_waveform, alignment=Qt.AlignCenter)
 
@@ -4824,7 +4828,9 @@ class MainWindow(QMainWindow):
                 self.explore_table.setItem(r, 1, QTableWidgetItem(str(tr.get('title') or '')))
                 self.explore_table.setItem(r, 2, QTableWidgetItem(str(tr.get('artist') or '')))
                 self.explore_table.setItem(r, 3, QTableWidgetItem(str(tr.get('album') or '')))
-                self.explore_table.setItem(r, 4, QTableWidgetItem(str(tr.get('quality') or 'LOSSLESS')))
+                q_raw = str(tr.get('quality') or 'LOSSLESS')
+                q_disp = '24-bit Hi-Res' if 'HI_RES' in q_raw.upper() else ('16-bit FLAC' if 'LOSSLESS' in q_raw.upper() else q_raw)
+                self.explore_table.setItem(r, 4, QTableWidgetItem(q_disp))
                 cov_u = str(tr.get('cover_url') or '')
                 if cov_u and r < 120:
                     self._load_thumb_async(
