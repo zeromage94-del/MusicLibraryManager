@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import sys
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flac_matcher import (Song, read_spotdl_metadata, apply_local_matches, match_score,
                           lidarr_album_matches, request_missing_albums, generate_m3u,
                           export_spotify_playlist, MatchError, scan_flacs)

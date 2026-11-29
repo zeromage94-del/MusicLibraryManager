@@ -6,12 +6,14 @@ never decrypts protected streams, invents lossless provenance, or stores logins.
 from __future__ import annotations
 
 import csv
+from importlib import metadata as importlib_metadata
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -39,11 +41,70 @@ APP = 'Music Library Manager'
 APP_ID = 'MusicLibraryManager'
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 VALID_TYPES = {'track', 'album', 'playlist', 'artist', 'mix'}
+SPOTIFY_QUALITIES = {
+    'm4a_raw': ('m4a', 'disable', 'M4A Alta Qualidade (stream original, sem recodificação)'),
+    'opus_raw': ('opus', 'disable', 'Opus Alta Qualidade (stream original, alta eficiência)'),
+    'mp3_320': ('mp3', '320k', 'MP3 320 kbps (máxima compatibilidade)'),
+    'm4a_320': ('m4a', '320k', 'M4A 320 kbps (AAC alta taxa de bits)'),
+}
+_TIDDL_MAJOR_CACHE: dict[str, int] = {}
 
 
 def identify_url(raw: str) -> tuple[str, str]:
     """Compatibility wrapper for existing download queue callers."""
     return identify_media_url(raw)
+
+
+def normalize_tidal_url(raw: str) -> str:
+    """Normalize TIDAL web links so both tiddl 2.x and 3.x parse them reliably."""
+    cleaned = raw.strip()
+    url = urlsplit(cleaned)
+    pieces = [x for x in url.path.split('/') if x]
+    if pieces and pieces[0].lower() in ('browse', 'view'):
+        pieces = pieces[1:]
+    if len(pieces) >= 2 and pieces[0].lower() in VALID_TYPES:
+        return f'https://listen.tidal.com/{pieces[0].lower()}/{pieces[1]}'
+    return cleaned
+
+
+def detect_tiddl_major(tiddl_bin: str | None = None) -> int:
+    """Detect installed tiddl major version (2.x vs 3.x) without touching user home."""
+    cache_key = tiddl_bin or '__env__'
+    if cache_key in _TIDDL_MAJOR_CACHE:
+        return _TIDDL_MAJOR_CACHE[cache_key]
+    if not getattr(sys, 'frozen', False):
+        try:
+            ver = importlib_metadata.version('tiddl')
+            major = int(ver.split('.', 1)[0])
+            _TIDDL_MAJOR_CACHE[cache_key] = major
+            return major
+        except Exception:
+            pass
+    program = tiddl_bin or executable('tiddl')
+    if program:
+        try:
+            env = os.environ.copy()
+            env['TIDDL_PATH'] = str(app_data() / 'tiddl')
+            env['PYTHONIOENCODING'] = 'utf-8'
+            proc = subprocess.run([program, '--help'], capture_output=True, text=True,
+                                  env=env, timeout=10, check=False, errors='replace')
+            text = (proc.stdout or '') + '\n' + (proc.stderr or '')
+            major = 3 if re.search(r'(?m)^\s*download\b', text) else 2
+            _TIDDL_MAJOR_CACHE[cache_key] = major
+            return major
+        except Exception:
+            pass
+    return 3 if sys.version_info >= (3, 13) else 2
+
+
+def tiddl_quality_arg(quality: str, major: int) -> str:
+    """Map UI TIDAL quality ('max' or 'high') to the active tiddl CLI token."""
+    q = (quality or 'high').strip().lower()
+    if q in ('max', 'master'):
+        return 'max' if major >= 3 else 'master'
+    if q in ('high', 'normal', 'low'):
+        return q
+    return 'high'
 
 
 def toml_q(path: Path | str) -> str:
@@ -58,10 +119,60 @@ def app_data() -> Path:
     return path
 
 
-def write_tiddl_config(config_dir: Path, music_dir: Path, quality: str, covers: bool) -> None:
-    """Write an isolated, app-specific tiddl config, not the user's existing config."""
+def write_tiddl_config(config_dir: Path, music_dir: Path, quality: str, covers: bool, major: int | None = None) -> None:
+    """Write an isolated, app-specific tiddl config (v3 config.toml or v2 tiddl.json)."""
     config_dir.mkdir(parents=True, exist_ok=True)
     music_dir.mkdir(parents=True, exist_ok=True)
+    if major is None:
+        major = detect_tiddl_major()
+    cli_quality = tiddl_quality_arg(quality, major)
+    if major < 3:
+        json_path = config_dir / 'tiddl.json'
+        existing: dict = {}
+        if json_path.is_file():
+            try:
+                loaded = json.loads(json_path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        payload = {
+            'template': {
+                'track': '{album_artist}/{album}/{number:02d}. {title}',
+                'video': '{artist} - {title}',
+                'album': '{album_artist}/{album}/{number:02d}. {title}',
+                'playlist': '{playlist}/{playlist_number:02d}. {artist} - {title}',
+            },
+            'download': {
+                'quality': cli_quality,
+                'path': str(music_dir),
+                'threads': 3,
+                'singles_filter': 'none',
+                'embed_lyrics': False,
+                'download_video': False,
+                'scan_path': str(music_dir),
+                'save_playlist_m3u': True,
+            },
+            'cover': {
+                'save': bool(covers),
+                'size': 1280,
+                'filename': 'cover.jpg',
+            },
+            'auth': existing.get('auth') if isinstance(existing.get('auth'), dict) else {
+                'token': '',
+                'refresh_token': '',
+                'expires': 0,
+                'user_id': '',
+                'country_code': '',
+            },
+            'omit_cache': bool(existing.get('omit_cache', False)),
+            'update_mtime': bool(existing.get('update_mtime', False)),
+        }
+        staging = config_dir / 'tiddl.json.tmp'
+        staging.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding='utf-8')
+        staging.replace(json_path)
+        return
+
     val = 'true' if covers else 'false'
     cfg = f'''# Configuração gerenciada pelo Music Library Manager.
 # Login e tokens são gerenciados pelo próprio tiddl neste diretório.
@@ -73,7 +184,7 @@ playlist = "{{playlist.title}}/{{playlist.index}} - {{item.artist}} - {{item.tit
 mix = "Mixes/{{mix_id}}/{{item.artist}} - {{item.title}}"
 
 [download]
-track_quality = "{quality}"
+track_quality = "{cli_quality}"
 video_quality = "fhd"
 skip_existing = true
 threads_count = 3
@@ -111,11 +222,41 @@ mix = "playlists/Mix-{{mix_id}}"
     staging.replace(config_dir / 'config.toml')
 
 
+def build_tiddl_download_args(url: str, quality: str, music_dir: Path, major: int) -> list[str]:
+    """Build CLI arguments compatible with either tiddl 2.x or tiddl 3.x."""
+    clean = normalize_tidal_url(url)
+    cli_quality = tiddl_quality_arg(quality, major)
+    if major >= 3:
+        return ['download', 'url', clean, '--quality', cli_quality]
+    return ['url', clean, 'download', '--quality', cli_quality, '--path', str(music_dir), '--save-m3u']
+
+
+def build_spotdl_download_args(url: str, quality_key: str = 'm4a_raw', ffmpeg_path: str | None = None) -> list[str]:
+    """Build high-quality spotDL download CLI arguments (never transcodes lossy to FLAC)."""
+    fmt, bitrate, _ = SPOTIFY_QUALITIES.get(quality_key, SPOTIFY_QUALITIES['m4a_raw'])
+    args = [
+        'download', url,
+        '--audio', 'youtube-music', 'youtube',
+        '--format', fmt,
+        '--bitrate', bitrate,
+        '--output', '{artist}/{album}/{track-number} - {title}.{output-ext}',
+        '--simple-tui',
+    ]
+    if ffmpeg_path:
+        args.extend(['--ffmpeg', ffmpeg_path])
+    return args
+
+
 def executable(name: str) -> str | None:
-    """Prefer the executable next to the active Python, including .venv/Scripts."""
+    """Prefer the executable next to the active Python or project .venv/Scripts."""
     py_dir = Path(sys.executable).resolve().parent
-    possible_dirs = [py_dir, py_dir / '.venv' / 'Scripts',
-                     py_dir.parent / '.venv' / 'Scripts']
+    app_dir = Path(__file__).resolve().parent
+    possible_dirs = [
+        py_dir,
+        py_dir / '.venv' / 'Scripts',
+        py_dir.parent / '.venv' / 'Scripts',
+        app_dir / '.venv' / 'Scripts',
+    ]
     for root in possible_dirs:
         for filename in [f'{name}.exe', name]:
             candidate = root / filename
@@ -134,19 +275,20 @@ def flac_audit(filepath: Path) -> tuple[str, str, str, str]:
     if filepath.suffix.lower() in {'.m4a', '.mp3', '.opus', '.ogg'}:
         from mutagen import File
         data = File(filepath)
+        easy = File(filepath, easy=True)
         codec = filepath.suffix[1:].upper()
         rate = getattr(getattr(data, 'info', None), 'bitrate', 0)
         quality = f'~{round(rate / 1000)} kbps (não verificado lossless)' if rate else 'Qualidade não verificada'
         cover = 'Não verificada'
+        title = filepath.stem
+        if easy and easy.get('title'):
+            title = str(easy['title'][0])
+        elif data and data.tags and codec == 'M4A':
+            raw_title = data.tags.get('©nam')
+            if isinstance(raw_title, list) and raw_title:
+                title = str(raw_title[0])
         if data and data.tags:
-            title = data.tags.get('©nam') if codec == 'M4A' else None
-            if isinstance(title, list) and title:
-                title = str(title[0])
-            else:
-                title = filepath.stem
-            cover = 'Sim' if ('covr' in data.tags or any(str(k).startswith('APIC') for k in data.tags.keys())) else 'Não'
-        else:
-            title = filepath.stem
+            cover = 'Sim' if ('covr' in data.tags or any(str(k).startswith(('APIC', 'metadata_block_picture')) for k in data.tags.keys())) else 'Não'
         return str(title), codec, quality, cover
     raise ValueError('Extensão não compatível')
 
@@ -594,7 +736,17 @@ class MainWindow(QMainWindow):
         self.download_btn.clicked.connect(self.add_jobs)
         controls.addWidget(self.download_btn)
         c.addLayout(controls)
-        hint = QLabel('Spotify/spotDL: metadados e capas, mas áudio normalmente obtido do YouTube (M4A com perdas). Não é FLAC real.')
+        spot_row = QHBoxLayout()
+        spot_row.addWidget(QLabel('Qualidade Spotify (spotDL):'))
+        self.spotify_quality = QComboBox()
+        for key, (_, _, label) in SPOTIFY_QUALITIES.items():
+            self.spotify_quality.addItem(label, key)
+        saved_spot = str(self.settings.value('spotifyQuality', 'm4a_raw'))
+        self.spotify_quality.setCurrentIndex(max(0, self.spotify_quality.findData(saved_spot)))
+        self.spotify_quality.currentIndexChanged.connect(lambda: self.settings.setValue('spotifyQuality', self.spotify_quality.currentData()))
+        spot_row.addWidget(self.spotify_quality, stretch=1)
+        c.addLayout(spot_row)
+        hint = QLabel('Spotify/spotDL: metadados e capas com melhor stream disponível (M4A/Opus nativo ou 320 kbps), mas áudio obtido de fontes online como YouTube Music. Não é FLAC lossless real.')
         hint.setObjectName('sub')
         hint.setWordWrap(True)
         c.addWidget(hint)
@@ -2471,18 +2623,34 @@ class MainWindow(QMainWindow):
             self.settings.setValue('output', str(root))
             self.settings.setValue('covers', 'true' if self.covers.isChecked() else 'false')
             self.settings.setValue('qualityIndex', self.quality.currentIndex())
+            self.settings.setValue('spotifyQuality', self.spotify_quality.currentData())
             QMessageBox.information(self, APP, 'Configurações salvas.')
         except Exception as exc:
             QMessageBox.warning(self, APP, str(exc))
 
-    def make_tiddl_env(self) -> QProcessEnvironment:
+    def make_process_env(self, svc: str = '') -> QProcessEnvironment:
         env = QProcessEnvironment.systemEnvironment()
-        env.insert('TIDDL_PATH', str(app_data() / 'tiddl'))
         env.insert('PYTHONIOENCODING', 'utf-8')
+        env.insert('PYTHONUTF8', '1')
+        extra_dirs = [str(Path(sys.executable).resolve().parent)]
+        ffmpeg_bin = executable('ffmpeg')
+        if ffmpeg_bin:
+            extra_dirs.append(str(Path(ffmpeg_bin).resolve().parent))
+        current_path = env.value('PATH', '')
+        prefix = os.pathsep.join(d for d in dict.fromkeys(extra_dirs) if d)
+        if prefix:
+            env.insert('PATH', prefix + (os.pathsep + current_path if current_path else ''))
+        if svc == 'TIDAL':
+            env.insert('TIDDL_PATH', str(app_data() / 'tiddl'))
         return env
 
-    def prepare_tiddl(self, root: Path):
-        write_tiddl_config(app_data() / 'tiddl', root / 'TIDAL', str(self.quality.currentData()), self.covers.isChecked())
+    def make_tiddl_env(self) -> QProcessEnvironment:
+        return self.make_process_env('TIDAL')
+
+    def prepare_tiddl(self, root: Path, tiddl_bin: str | None = None) -> int:
+        major = detect_tiddl_major(tiddl_bin)
+        write_tiddl_config(app_data() / 'tiddl', root / 'TIDAL', str(self.quality.currentData()), self.covers.isChecked(), major=major)
+        return major
 
     def tidal_login(self):
         path = executable('tiddl')
@@ -2491,9 +2659,11 @@ class MainWindow(QMainWindow):
             return
         try:
             root = self.choose_base()
-            self.prepare_tiddl(root)
+            self.prepare_tiddl(root, path)
             env = os.environ.copy()
             env['TIDDL_PATH'] = str(app_data() / 'tiddl')
+            env['PYTHONIOENCODING'] = 'utf-8'
+            env['PYTHONUTF8'] = '1'
             if os.name == 'nt':
                 subprocess.Popen([path, 'auth', 'login'], env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
             else:
@@ -2508,6 +2678,7 @@ class MainWindow(QMainWindow):
             self.settings.setValue('output', str(root))
             self.settings.setValue('covers', 'true' if self.covers.isChecked() else 'false')
             self.settings.setValue('qualityIndex', self.quality.currentIndex())
+            self.settings.setValue('spotifyQuality', self.spotify_quality.currentData())
             raw_links = [s.strip() for s in self.links.toPlainText().splitlines() if s.strip()]
             if not raw_links:
                 QMessageBox.information(self, APP, 'Cole ao menos um link.')
@@ -2558,21 +2729,25 @@ class MainWindow(QMainWindow):
             folder = root / svc
             folder.mkdir(parents=True, exist_ok=True)
             if svc == 'TIDAL':
-                self.prepare_tiddl(root)
-                args = ['download', 'url', url, '--quality', str(self.quality.currentData())]
+                major = self.prepare_tiddl(root, program)
+                args = build_tiddl_download_args(url, str(self.quality.currentData()), folder, major)
             else:
                 # Audio originates from a separate online audio provider, NOT Spotify's lossless catalog.
                 # Do not transcode to FLAC: encoding lossy sources as FLAC is misleading.
-                args = ['download', url, '--format', 'm4a', '--bitrate', 'disable', '--output', '{artist}/{album}/{track-number} - {title}.{output-ext}']
+                args = build_spotdl_download_args(
+                    url,
+                    str(self.spotify_quality.currentData() or 'm4a_raw'),
+                    executable('ffmpeg'),
+                )
             p = QProcess(self)
             p.setProgram(program)
             p.setArguments(args)
             p.setWorkingDirectory(str(folder))
             p.setProcessChannelMode(QProcess.MergedChannels)
-            if svc == 'TIDAL':
-                p.setProcessEnvironment(self.make_tiddl_env())
+            p.setProcessEnvironment(self.make_process_env(svc))
             self.active = p
             self.active_row = row
+            self.active_job_info = (svc, folder, time.time())
             p.readyReadStandardOutput.connect(self._on_output)
             p.errorOccurred.connect(self._process_error)
             p.finished.connect(self._finished)
@@ -2581,7 +2756,7 @@ class MainWindow(QMainWindow):
             self.progress.setRange(0, 0)
             self._log(f'\n▶ {svc}: {url}\n  Destino: {folder}')
             if svc == 'Spotify':
-                self._log('  Aviso: áudio do spotDL NÃO é lossless verdadeiro.')
+                self._log('  Aviso: áudio do spotDL NÃO é lossless verdadeiro (alta qualidade lossy).')
             p.start()
         except Exception as exc:
             self._status(row, 'Falha')
@@ -2604,11 +2779,23 @@ class MainWindow(QMainWindow):
     def _finished(self, exit_code: int, exit_status):
         self._on_output()
         row = self.active_row
+        job_info = getattr(self, 'active_job_info', None)
         self._status(row, 'Concluído' if exit_code == 0 else f'Falha (código {exit_code})')
         self._log(f'Processo encerrado com código {exit_code}.')
+        if exit_code == 0 and job_info:
+            svc, folder, started_at = job_info
+            exts = {'.flac'} if svc == 'TIDAL' else {'.m4a', '.opus', '.mp3', '.ogg'}
+            recent = [f for f in folder.rglob('*') if f.is_file() and f.suffix.lower() in exts and f.stat().st_mtime >= started_at - 2]
+            for f in recent[:10]:
+                try:
+                    title, fmt, qual, _ = flac_audit(f)
+                    self._log(f'  ✓ {fmt}: {title} ({qual})')
+                except Exception:
+                    pass
         if self.active:
             self.active.deleteLater()
         self.active = None
+        self.active_job_info = None
         self._update_playlist_status()
         self.progress.setRange(0, 100)
         self.progress.setValue(100 if exit_code == 0 else 0)

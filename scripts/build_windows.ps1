@@ -1,6 +1,7 @@
 #Requires -Version 5.1
 param([switch]$SkipInstaller)
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $root
@@ -12,9 +13,9 @@ function RunPython {
     & python @args
     if ($LASTEXITCODE -ne 0) { throw "Falha Python exit=${LASTEXITCODE}: $($args -join ' ')" }
 }
-# Windows e Python 3.13: requisito atual do tiddl 3.4.x.
-$ver = (& python -c 'import sys; print(sys.version_info.major, sys.version_info.minor)')
-if ($LASTEXITCODE -ne 0 -or $ver.Trim() -ne '3 13') { throw 'Execute com Python 3.13 no Windows.' }
+# Suporta Python 3.13 (tiddl 3.4.x) e Python 3.11/3.12 (tiddl 2.8.x).
+$ver = (& python -c 'import sys; print(str(sys.version_info[0]) + chr(46) + str(sys.version_info[1]))')
+if ($LASTEXITCODE -ne 0 -or [version]$ver.Trim() -lt [version]'3.11') { throw 'Execute com Python 3.11 ou superior no Windows.' }
 
 Write-Host '1/6 - Testes unitarios'
 RunPython -m unittest discover -s . -p "test_*.py" -q
@@ -32,8 +33,11 @@ RunPython -m PyInstaller --noconfirm --clean --onefile --console --name spotdl `
   --distpath dist/MusicLibraryManager --workpath build/spotdl --specpath build/specs tools/spotdl_entry.py
 
 Write-Host '4/6 - tiddl independente (PyInstaller onefile)'
+$tiddlExtra = @('--collect-all', 'click', '--collect-all', 'rich')
+& python -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(chr(116)+chr(121)+chr(112)+chr(101)+chr(114)) else 1)'
+if ($LASTEXITCODE -eq 0) { $tiddlExtra += @('--collect-all', 'typer') }
 RunPython -m PyInstaller --noconfirm --clean --onefile --console --name tiddl `
-  --collect-all tiddl --collect-all typer `
+  --collect-all tiddl @tiddlExtra `
   --distpath dist/MusicLibraryManager --workpath build/tiddl --specpath build/specs tools/tiddl_entry.py
 
 $bin = Join-Path $root 'dist/MusicLibraryManager'

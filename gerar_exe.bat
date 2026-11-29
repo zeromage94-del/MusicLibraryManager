@@ -1,12 +1,16 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-where py >nul 2>&1
 if not exist ".venv\Scripts\python.exe" (
-  echo Preparando ambiente Python 3.13 para compilacao local...
-  py -3.13 -m venv .venv
+  echo Preparando ambiente Python para compilacao local...
+  where py >nul 2>&1
+  if %ERRORLEVEL% EQU 0 (
+    py -3.13 -m venv .venv 2>nul || py -3 -m venv .venv
+  ) else (
+    python -m venv .venv
+  )
   if errorlevel 1 (
-    echo Erro: instale Python 3.13 e tente novamente.
+    echo Erro: instale Python 3.11 ou superior e tente novamente.
     pause
     exit /b 1
   )

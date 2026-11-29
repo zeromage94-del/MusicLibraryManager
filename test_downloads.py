@@ -1,0 +1,282 @@
+"""Automated tests for TIDAL FLAC (tiddl) and Spotify high-quality (spotDL) workflows."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import numpy as np
+import soundfile as sf
+from mutagen.flac import FLAC
+
+import app as mlm_app
+from flac_matcher import flac_information
+from playlist_api import can_submit_url
+
+
+class DownloadConfigAndCliTests(unittest.TestCase):
+    def test_tidal_url_normalization(self):
+        cases = {
+            'https://tidal.com/browse/track/103805726/u?si=abc': 'https://listen.tidal.com/track/103805726',
+            'https://listen.tidal.com/view/album/103805723/': 'https://listen.tidal.com/album/103805723',
+            'https://tidal.com/playlist/37i9dQZF1E8?foo=bar': 'https://listen.tidal.com/playlist/37i9dQZF1E8',
+            'https://tidal.com/mix/0123abcd': 'https://listen.tidal.com/mix/0123abcd',
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(mlm_app.normalize_tidal_url(raw), expected)
+
+    def test_tidal_quality_mapping_v2_and_v3(self):
+        self.assertEqual(mlm_app.tiddl_quality_arg('max', 2), 'master')
+        self.assertEqual(mlm_app.tiddl_quality_arg('high', 2), 'high')
+        self.assertEqual(mlm_app.tiddl_quality_arg('max', 3), 'max')
+        self.assertEqual(mlm_app.tiddl_quality_arg('high', 3), 'high')
+
+    def test_tiddl_v2_config_preserves_auth_and_sets_flac_quality(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / 'tiddl_cfg'
+            music_dir = Path(tmp) / 'TIDAL'
+            cfg_dir.mkdir()
+            (cfg_dir / 'tiddl.json').write_text(
+                json.dumps({'auth': {'token': 'keep-token', 'refresh_token': 'keep-refresh', 'expires': 9999999999, 'user_id': '42', 'country_code': 'BR'}}),
+                encoding='utf-8',
+            )
+            mlm_app.write_tiddl_config(cfg_dir, music_dir, 'max', True, major=2)
+            saved = json.loads((cfg_dir / 'tiddl.json').read_text(encoding='utf-8'))
+            self.assertEqual(saved['auth']['token'], 'keep-token')
+            self.assertEqual(saved['download']['quality'], 'master')
+            self.assertEqual(saved['download']['path'], str(music_dir))
+            self.assertTrue(saved['download']['save_playlist_m3u'])
+            self.assertTrue(saved['cover']['save'])
+
+    def test_tiddl_v3_config_writes_toml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / 'tiddl_cfg'
+            music_dir = Path(tmp) / 'TIDAL'
+            mlm_app.write_tiddl_config(cfg_dir, music_dir, 'max', True, major=3)
+            toml_text = (cfg_dir / 'config.toml').read_text(encoding='utf-8')
+            self.assertIn('track_quality = "max"', toml_text)
+            self.assertIn('save = true', toml_text)
+
+    def test_tiddl_cli_args_v2_and_v3(self):
+        music_dir = Path('C:/Music/TIDAL')
+        v2_args = mlm_app.build_tiddl_download_args('https://tidal.com/browse/album/103805723/u', 'max', music_dir, major=2)
+        self.assertEqual(v2_args[:4], ['url', 'https://listen.tidal.com/album/103805723', 'download', '--quality'])
+        self.assertIn('master', v2_args)
+        self.assertIn('--path', v2_args)
+
+        v3_args = mlm_app.build_tiddl_download_args('https://tidal.com/browse/album/103805723/u', 'max', music_dir, major=3)
+        self.assertEqual(v3_args, ['download', 'url', 'https://listen.tidal.com/album/103805723', '--quality', 'max'])
+
+    def test_installed_tiddl_accepts_generated_config_and_cli_syntax(self):
+        tiddl_bin = mlm_app.executable('tiddl')
+        if not tiddl_bin:
+            self.skipTest('tiddl executable not installed in environment')
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / 'tiddl_cfg'
+            music_dir = Path(tmp) / 'TIDAL'
+            major = mlm_app.detect_tiddl_major(tiddl_bin)
+            mlm_app.write_tiddl_config(cfg_dir, music_dir, 'max', True, major=major)
+            env = os.environ.copy()
+            env['TIDDL_PATH'] = str(cfg_dir)
+            env['PYTHONIOENCODING'] = 'utf-8'
+            args = mlm_app.build_tiddl_download_args('https://tidal.com/track/103805726', 'max', music_dir, major=major)
+            proc = subprocess.run([tiddl_bin, *args, '--help'], capture_output=True, text=True, env=env, timeout=15, errors='replace')
+            self.assertEqual(proc.returncode, 0, proc.stdout + '\n' + proc.stderr)
+            self.assertIn('--quality', proc.stdout)
+
+    def test_spotdl_high_quality_args(self):
+        url = 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC'
+        m4a_args = mlm_app.build_spotdl_download_args(url, 'm4a_raw', ffmpeg_path='C:/ffmpeg/ffmpeg.exe')
+        self.assertIn('--format', m4a_args)
+        self.assertEqual(m4a_args[m4a_args.index('--format') + 1], 'm4a')
+        self.assertEqual(m4a_args[m4a_args.index('--bitrate') + 1], 'disable')
+        self.assertEqual(m4a_args[m4a_args.index('--ffmpeg') + 1], 'C:/ffmpeg/ffmpeg.exe')
+        self.assertIn('youtube-music', m4a_args)
+
+        mp3_args = mlm_app.build_spotdl_download_args(url, 'mp3_320')
+        self.assertEqual(mp3_args[mp3_args.index('--format') + 1], 'mp3')
+        self.assertEqual(mp3_args[mp3_args.index('--bitrate') + 1], '320k')
+
+        opus_args = mlm_app.build_spotdl_download_args(url, 'opus_raw')
+        self.assertEqual(opus_args[opus_args.index('--format') + 1], 'opus')
+        self.assertEqual(opus_args[opus_args.index('--bitrate') + 1], 'disable')
+
+    def test_download_policy_and_flac_audit(self):
+        tidal_track = 'https://tidal.com/track/103805726'
+        spotify_track = 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC'
+        self.assertEqual(can_submit_url(tidal_track, lossless_only=True)[0], 'TIDAL')
+        self.assertEqual(can_submit_url(spotify_track, lossless_only=True)[0], '')
+        self.assertEqual(can_submit_url(spotify_track, lossless_only=False)[0], 'Spotify')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flac_file = Path(tmp) / 'tidal_track.flac'
+            sf.write(str(flac_file), np.zeros((44100, 2)), 44100, subtype='PCM_24', format='FLAC')
+            tags = FLAC(flac_file)
+            tags['title'] = ['Hi-Res Song']
+            tags['artist'] = ['TIDAL Artist']
+            tags['album'] = ['Master Album']
+            tags.save()
+
+            title, fmt, quality, _ = mlm_app.flac_audit(flac_file)
+            self.assertEqual(title, 'Hi-Res Song')
+            self.assertEqual(fmt, 'FLAC')
+            self.assertIn('24 bits', quality)
+            self.assertIn('44.1 kHz', quality)
+            info = flac_information(flac_file)
+            self.assertIsNotNone(info)
+            self.assertEqual(info['bits'], 24)
+
+    def test_gui_queue_prepares_tidal_and_spotify_jobs(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        qt_app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(qt_app)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {'APPDATA': tmp}):
+                old_fmt = QSettings.defaultFormat()
+                QSettings.setDefaultFormat(QSettings.IniFormat)
+                QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, tmp)
+                win = None
+                try:
+                    with patch.object(QMessageBox, 'warning', side_effect=AssertionError('Unexpected warning')), \
+                         patch.object(QMessageBox, 'information', side_effect=AssertionError('Unexpected info')):
+                        win = mlm_app.MainWindow()
+                        win.path_box.setText(tmp)
+                        win.download_policy.setCurrentIndex(win.download_policy.findData('auto'))
+                        win.quality.setCurrentIndex(win.quality.findData('max'))
+                        win.spotify_quality.setCurrentIndex(win.spotify_quality.findData('m4a_raw'))
+                        win.links.setPlainText(
+                            'https://tidal.com/track/103805726\n'
+                            'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC'
+                        )
+                        with patch.object(win, '_start_next') as start_mock:
+                            win.add_jobs()
+                            start_mock.assert_called_once()
+                        self.assertEqual(len(win.queue), 2)
+                        self.assertEqual(win.queue[0][0], 'TIDAL')
+                        self.assertEqual(win.queue[1][0], 'Spotify')
+
+                        launched = []
+
+                        class FakeProcess:
+                            MergedChannels = 1
+                            NotRunning = 0
+
+                            def __init__(self, parent=None):
+                                self.readyReadStandardOutput = type('Sig', (), {'connect': lambda *a: None})()
+                                self.errorOccurred = type('Sig', (), {'connect': lambda *a: None})()
+                                self.finished = type('Sig', (), {'connect': lambda *a: None})()
+                                self.rec = {}
+
+                            def setProgram(self, p): self.rec['program'] = p
+                            def setArguments(self, a): self.rec['args'] = a
+                            def setWorkingDirectory(self, d): self.rec['cwd'] = d
+                            def setProcessChannelMode(self, m): pass
+                            def setProcessEnvironment(self, e): self.rec['env'] = e
+                            def start(self): launched.append(self.rec)
+                            def state(self): return 0
+
+                        with patch.object(mlm_app, 'QProcess', FakeProcess):
+                            win._start_next()
+                            win.active = None
+                            win._start_next()
+                            win.active = None
+
+                        self.assertEqual(len(launched), 2)
+                        self.assertTrue(launched[0]['program'].lower().endswith(('tiddl.exe', 'tiddl')))
+                        self.assertIn('download', launched[0]['args'])
+                        self.assertTrue(launched[1]['program'].lower().endswith(('spotdl.exe', 'spotdl')))
+                        self.assertEqual(launched[1]['args'][launched[1]['args'].index('--format') + 1], 'm4a')
+                        self.assertEqual(launched[1]['args'][launched[1]['args'].index('--bitrate') + 1], 'disable')
+                        self.assertEqual(launched[0]['env'].value('PYTHONIOENCODING'), 'utf-8')
+                        self.assertEqual(launched[1]['env'].value('PYTHONIOENCODING'), 'utf-8')
+                finally:
+                    if win is not None:
+                        win.shutting_down = True
+                        win.dashboard_timer.stop()
+                        win.sync_timer.stop()
+                        win.close()
+                    QSettings.setDefaultFormat(old_fmt)
+
+    def test_tiddl_flac_stream_download_and_metadata_audit(self):
+        import base64
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from tiddl.download import downloadTrackStream
+        from tiddl.models.api import TrackStream
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_flac = Path(tmp) / 'stream_src.flac'
+            sf.write(str(src_flac), np.zeros((44100, 2)), 44100, subtype='PCM_24', format='FLAC')
+            flac_bytes = src_flac.read_bytes()
+
+            class StreamHandler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'audio/flac')
+                    self.send_header('Content-Length', str(len(flac_bytes)))
+                    self.end_headers()
+                    self.wfile.write(flac_bytes)
+
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), StreamHandler)
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                manifest = base64.b64encode(json.dumps({
+                    'mimeType': 'audio/flac',
+                    'codecs': 'flac',
+                    'encryptionType': 'NONE',
+                    'urls': [f'http://127.0.0.1:{srv.server_port}/track.flac'],
+                }).encode('utf-8')).decode('ascii')
+                stream = TrackStream(
+                    trackId=103805726,
+                    assetPresentation='FULL',
+                    audioMode='STEREO',
+                    audioQuality='LOSSLESS',
+                    manifestMimeType='application/vnd.tidal.bts',
+                    manifestHash='abc',
+                    manifest=manifest,
+                    albumReplayGain=0.0,
+                    albumPeakAmplitude=1.0,
+                    trackReplayGain=0.0,
+                    trackPeakAmplitude=1.0,
+                    bitDepth=24,
+                    sampleRate=44100,
+                )
+                data, ext = downloadTrackStream(stream)
+                self.assertEqual(ext, '.flac')
+                out_file = Path(tmp) / f'downloaded{ext}'
+                out_file.write_bytes(data)
+
+                tags = FLAC(out_file)
+                tags['title'] = ['TIDAL Test Track']
+                tags['artist'] = ['TIDAL Test Artist']
+                tags['album'] = ['TIDAL Test Album']
+                tags['isrc'] = ['USRC12345678']
+                tags.save()
+
+                title, fmt, qual, _ = mlm_app.flac_audit(out_file)
+                self.assertEqual((title, fmt), ('TIDAL Test Track', 'FLAC'))
+                self.assertIn('24 bits', qual)
+                info = flac_information(out_file)
+                self.assertIsNotNone(info)
+                self.assertEqual(info['bits'], 24)
+                self.assertEqual(info['isrc'], 'USRC12345678')
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=2)
+
+
+if __name__ == '__main__':
+    unittest.main()

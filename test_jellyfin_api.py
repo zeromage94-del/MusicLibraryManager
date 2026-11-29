@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0,str(Path(__file__).resolve().parent))
 from jellyfin_api import (JellyfinClient,JellyfinError,jellyfin_flac_candidate,
                           link_jellyfin_songs,valid_base_url)
 from flac_matcher import Song,generate_m3u,request_missing_albums

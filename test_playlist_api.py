@@ -1,7 +1,7 @@
 import sys
 import unittest
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from playlist_api import identify_media_url, is_playlist_link, can_submit_url
 
 class PlaylistTests(unittest.TestCase):

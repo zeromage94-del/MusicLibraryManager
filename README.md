@@ -87,7 +87,7 @@ Para gerar um EXE **no seu Windows**, execute `gerar_exe.bat`. É necessário te
 Execute `TESTAR.bat` ou:
 
 ```cmd
-.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\python.exe -m unittest discover -s . -p "test_*.py" -v
 ```
 
 Foram realizados **64 testes automatizados** para lógica das APIs, correspondências, TIDAL/Spotify URLs, qBittorrent, Lidarr, Prowlarr, Jellyfin e exportação FLAC portátil. Testes **não comprovam** que o botão de login, reprodução/download real e interfaces gráficas funcionem com as instalações reais; faça verificação antes de confiar em processos extensos.
