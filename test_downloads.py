@@ -273,6 +273,7 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                                 self.progress_sig = type('Sig', (), {'connect': lambda *a: None})()
                                 self.log_sig = type('Sig', (), {'connect': lambda *a: None})()
                                 self.finished_sig = type('Sig', (), {'connect': lambda *a: None})()
+                                self.finished = type('Sig', (), {'connect': lambda *a: None})()
                                 self.cfg = cfg
 
                             def start(self):

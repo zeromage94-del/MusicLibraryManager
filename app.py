@@ -1631,18 +1631,27 @@ class PlaylistPreviewDialog(QDialog):
         self._run_bg(task, done)
 
     def _populate(self):
-        self.table.setRowCount(0)
-        for tr in self.tracks:
-            r = self.table.rowCount()
-            self.table.insertRow(r)
-            chk = QTableWidgetItem()
-            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-            chk.setCheckState(Qt.Checked)
-            chk.setData(Qt.UserRole, tr)
-            self.table.setItem(r, 0, chk)
-            self.table.setItem(r, 1, QTableWidgetItem(str(tr.get('title') or '')))
-            self.table.setItem(r, 2, QTableWidgetItem(str(tr.get('artist') or '')))
-            self.table.setItem(r, 3, QTableWidgetItem(str(tr.get('quality') or '')))
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(0)
+            for tr in self.tracks:
+                r = self.table.rowCount()
+                self.table.insertRow(r)
+                chk = QTableWidgetItem()
+                chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+                chk.setCheckState(Qt.Checked)
+                chk.setData(Qt.UserRole, tr)
+                self.table.setItem(r, 0, chk)
+                self.table.setItem(r, 1, QTableWidgetItem(str(tr.get('title') or '')))
+                self.table.setItem(r, 2, QTableWidgetItem(str(tr.get('artist') or '')))
+                self.table.setItem(r, 3, QTableWidgetItem(str(tr.get('quality') or '')))
+        finally:
+            self.table.setUpdatesEnabled(True)
+
+    def closeEvent(self, event):
+        for w in list(self._workers):
+            w.wait(1500)
+        super().closeEvent(event)
 
     def _apply_filter(self, txt: str):
         q = txt.strip().lower()
@@ -1664,6 +1673,7 @@ class PlaylistPreviewDialog(QDialog):
             QMessageBox.warning(self, APP, 'Configure o Token TIDAL primeiro.')
             return
         self.match_tidal_btn.setEnabled(False)
+        self.dl_sel_btn.setEnabled(False)
         self.status_lbl.setText('Buscando equivalentes FLAC no TIDAL por ISRC/título...')
 
         def task():
@@ -1671,6 +1681,7 @@ class PlaylistPreviewDialog(QDialog):
 
         def done(res, err):
             self.match_tidal_btn.setEnabled(True)
+            self.dl_sel_btn.setEnabled(bool(self.tracks))
             if err or not res:
                 self.status_lbl.setText('Erro na busca TIDAL: ' + str(err))
                 return
@@ -1681,6 +1692,9 @@ class PlaylistPreviewDialog(QDialog):
         self._run_bg(task, done)
 
     def _confirm(self):
+        if self._workers:
+            QMessageBox.information(self, APP, 'Aguarde o carregamento ou conversão terminar antes de iniciar o download.')
+            return
         entries: list[tuple[str, str]] = []
         seen: set[str] = set()
         for r in range(self.table.rowCount()):
@@ -1997,6 +2011,7 @@ class MainWindow(QMainWindow):
 
         self.queue: list[tuple] = []
         self.active_jobs: dict[int, dict] = {}
+        self._finishing_workers: set[QThread] = set()
         self.pause_event = threading.Event()
         self.bg_workers: set[BgWorker] = set()
         self.download_cache = DownloadCache(app_data() / 'download_cache.json')
@@ -2013,6 +2028,8 @@ class MainWindow(QMainWindow):
         self.player.setAudioOutput(self.audio_output)
 
         self._build()
+        if hasattr(self, 'log'):
+            self.log.setMaximumBlockCount(1500)
         self._refresh_deps()
         self.refresh_history()
 
@@ -2977,15 +2994,19 @@ class MainWindow(QMainWindow):
             tidal_q_label = self.quality.currentText().split(':')[0].strip()
             spot_q_label = self.spotify_quality.currentText().split('(')[0].strip()
             count = 0
-            for svc, data, disp in valid_items:
-                target_dir = batch_dir if batch_dir is not None else (root / svc)
-                q_label = tidal_q_label if svc == 'TIDAL' else ('FLAC/Best' if svc in ('Qobuz', 'Deezer', 'Bandcamp') else spot_q_label)
-                row = self.table.rowCount()
-                self.table.insertRow(row)
-                for col, value in enumerate([svc, disp, q_label, 'Na fila']):
-                    self.table.setItem(row, col, QTableWidgetItem(value))
-                self.queue.append((svc, data, row, target_dir, flat_mode, q_label, preset, 0, disp))
-                count += 1
+            self.table.setUpdatesEnabled(False)
+            try:
+                for svc, data, disp in valid_items:
+                    target_dir = batch_dir if batch_dir is not None else (root / svc)
+                    q_label = tidal_q_label if svc == 'TIDAL' else ('FLAC/Best' if svc in ('Qobuz', 'Deezer', 'Bandcamp') else spot_q_label)
+                    row = self.table.rowCount()
+                    self.table.insertRow(row)
+                    for col, value in enumerate([svc, disp, q_label, 'Na fila']):
+                        self.table.setItem(row, col, QTableWidgetItem(value))
+                    self.queue.append((svc, data, row, target_dir, flat_mode, q_label, preset, 0, disp))
+                    count += 1
+            finally:
+                self.table.setUpdatesEnabled(True)
 
             if skipped:
                 self._log(f'ℹ {skipped} faixa(s) já existente(s) no cache/disco foram puladas (anti-duplicata).')
@@ -3138,6 +3159,8 @@ class MainWindow(QMainWindow):
                     'cancel_event': cancel_ev,
                 }
                 worker = NativeDownloadWorker(row, cfg, self)
+                if hasattr(worker, 'finished'):
+                    worker.finished.connect(lambda w=worker: (self._finishing_workers.discard(w), w.deleteLater()))
                 self.active_jobs[row] = {'worker': worker, 'cancel': cancel_ev, 'svc': svc, 'url': url, 'disp': disp}
                 worker.progress_sig.connect(self._on_worker_progress)
                 worker.log_sig.connect(self._log)
@@ -3187,7 +3210,7 @@ class MainWindow(QMainWindow):
     def _on_worker_finished(self, row: int, res: dict):
         job = self.active_jobs.pop(row, None)
         if job and job.get('worker'):
-            job['worker'].deleteLater()
+            self._finishing_workers.add(job['worker'])
 
         exit_code = int(res.get('exit_code', 0))
         cancelled = bool(res.get('cancelled'))
@@ -3256,8 +3279,9 @@ class MainWindow(QMainWindow):
             'status': status_txt,
             'failed_urls': [x.get('url') for x in failed_items if x.get('url')],
         })
-        self.refresh_history()
-        self._refresh_deps()
+        if not self.queue and not self.active_jobs:
+            self.refresh_history()
+            self._refresh_deps()
         self._update_queue_summary()
 
         if not self.active_jobs:
@@ -3580,7 +3604,30 @@ class MainWindow(QMainWindow):
             if w is not None:
                 w.abort_process_tree()
                 w.wait(1200)
+        for w in list(self._finishing_workers) + list(self.bg_workers):
+            w.wait(1200)
         super().closeEvent(event)
+
+
+def _install_crash_logger():
+    """Persist any unexpected fatal Python/Qt exception to crash.log instead of vanishing silently in GUI builds."""
+    import faulthandler, traceback
+    try:
+        log_path = app_data() / 'crash.log'
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = log_path.open('a', encoding='utf-8')
+        faulthandler.enable(file=fh, all_threads=True)
+        prev_hook = sys.excepthook
+
+        def hook(exc_type, exc_val, exc_tb):
+            traceback.print_exception(exc_type, exc_val, exc_tb, file=fh)
+            fh.flush()
+            if prev_hook:
+                prev_hook(exc_type, exc_val, exc_tb)
+
+        sys.excepthook = hook
+    except Exception:
+        pass
 
 
 def main():
@@ -3588,6 +3635,7 @@ def main():
         import mutagen  # noqa: F401
         print(f'Music Library Manager - Qt {QApplication.applicationVersion() or "6.12.0"} - importacoes OK')
         return
+    _install_crash_logger()
     qa = QApplication(sys.argv)
     qa.setApplicationName(APP)
     qa.setStyle('Fusion')

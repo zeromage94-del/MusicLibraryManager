@@ -27,7 +27,14 @@ _SPOTIFY_PATHFINDER_HASHES = {
     'getAlbum': '0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f',
 }
 _VARIANT_WORDS = frozenset({'remix', 'karaoke', 'cover', 'tribute', 'instrumental', 'acapella', 'acoustic', 'live', 'sped', 'slowed'})
-_BASE_SUFFIX_RE = re.compile(r'\s*(?:-\s*(?:remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+remaster(?:ed)?|album version|radio edit|single version|explicit|clean).*|\((?:feat\.|ft\.|with|remaster(?:ed)?|\d{4}\s+remaster)[^)]*\)|\[[^\]]*(?:remaster|version|edit)[^\]]*\])\s*$', re.I)
+_BASE_SUFFIX_RE = re.compile(
+    r'\s*(?:'
+    r'-\s*(?:remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+remaster(?:ed)?|album version|original version|radio edit|single version|explicit|clean|from\s+"[^"]*"|spider-man:.*|soundtrack.*)'
+    r'|\((?:feat\.|ft\.|with|remaster(?:ed)?|\d{4}\s+remaster|from\s+"[^"]*")[^)]*\)'
+    r'|\[[^\]]*(?:remaster|version|edit|from)[^\]]*\]'
+    r')\s*$',
+    re.I,
+)
 
 
 def _read_pcm_slice(filepath: Path, ffmpeg_bin: str | None = None, max_seconds: int = 30) -> tuple[np.ndarray, int]:
@@ -239,18 +246,27 @@ def export_compact_copy(files: list[Path], dest_dir: Path, codec: str = 'opus',
 
 
 def _tidal_get_json(path_and_query: str, token: str, timeout: int = 12) -> dict:
-    req = Request(
-        f'https://api.tidal.com/v1/{path_and_query.lstrip("/")}',
-        headers={'Authorization': f'Bearer {token}', 'Accept': 'application/json', 'User-Agent': 'MusicLibraryManager/0.7'},
-        method='GET',
-    )
-    try:
-        with urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode('utf-8', 'replace'))
-    except HTTPError as exc:
-        raise ValueError(f'TIDAL API HTTP {exc.code}') from exc
-    except (URLError, TimeoutError, OSError) as exc:
-        raise ValueError(f'Falha de conexão com TIDAL: {exc}') from exc
+    import time
+    url = f'https://api.tidal.com/v1/{path_and_query.lstrip("/")}'
+    last_exc = None
+    for attempt in range(3):
+        req = Request(
+            url,
+            headers={'Authorization': f'Bearer {token}', 'Accept': 'application/json', 'User-Agent': 'MusicLibraryManager/0.7'},
+            method='GET',
+        )
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode('utf-8', 'replace'))
+        except HTTPError as exc:
+            if exc.code == 429 and attempt < 2:
+                time.sleep(0.55 * (attempt + 1))
+                last_exc = exc
+                continue
+            raise ValueError(f'TIDAL API HTTP {exc.code}') from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise ValueError(f'Falha de conexão com TIDAL: {exc}') from exc
+    raise ValueError('TIDAL API HTTP 429') from last_exc
 
 
 def _parse_spotify_resource(url: str) -> tuple[str, str] | None:
@@ -674,7 +690,8 @@ def rank_tidal_candidates(candidates: list, title: str, artist: str = '', durati
                 if not _artist_matches(artist, c_art):
                     continue
                 c_dur = int(_candidate_field(c, 'duration') or 0)
-                if duration_s == 0 or c_dur == 0 or abs(duration_s - c_dur) <= 6:
+                max_delta = 18 if strict_title else 8
+                if duration_s == 0 or c_dur == 0 or abs(duration_s - c_dur) <= max_delta:
                     add(c)
     matches.sort(key=lambda c: (
         0 if (isrc_u and str(_candidate_field(c, 'isrc') or '').strip().upper() == isrc_u) else 1,
@@ -726,7 +743,7 @@ def match_tracks_to_tidal_flac(tracks: list[dict], tidal_token: str, country_cod
     if len(tracks) <= 1:
         out = [match_one(t) for t in tracks]
     else:
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             out = list(pool.map(match_one, tracks))
     matched_count = sum(1 for c in out if c.get('matched_tidal'))
     return out, matched_count

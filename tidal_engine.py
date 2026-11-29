@@ -169,6 +169,26 @@ def _ytdlp_fallback_search(query: str, out_dir: Path, filename_stem: Path, ffmpe
     return None
 
 
+class _NoCacheSession(requests.Session):
+    """Thread-safe pooled HTTP session compatible with tiddl's `expire_after` kwarg (avoids SQLite locks)."""
+
+    def request(self, method, url, *args, **kwargs):
+        kwargs.pop('expire_after', None)
+        return super().request(method, url, *args, **kwargs)
+
+
+def _make_tidal_api(token: str, user_id: str, country_code: str):
+    from tiddl.api import TidalApi
+    api = TidalApi(token=token, user_id=str(user_id or ''), country_code=(country_code or 'BR').upper(), omit_cache=True)
+    sess = _NoCacheSession()
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+    sess.mount('https://', adapter)
+    sess.mount('http://', adapter)
+    sess.headers.update({'Authorization': f'Bearer {token}', 'Accept': 'application/json'})
+    api.session = sess
+    return api
+
+
 def download_tidal_resource_native(
     url: str,
     token: str,
@@ -189,7 +209,6 @@ def download_tidal_resource_native(
     secondary_token: str = '',
 ) -> dict:
     """Download TIDAL track/album/playlist/mix directly in-process using pooled HTTP + ThreadPoolExecutor."""
-    from tiddl.api import TidalApi
     from tiddl.download import parseTrackStream
     from tiddl.metadata import Cover, addMetadata
 
@@ -207,9 +226,9 @@ def download_tidal_resource_native(
     tidal_q = q_map.get((quality or 'max').lower(), 'HI_RES_LOSSLESS')
 
     cc_up = (country_code or 'BR').upper()
-    api = TidalApi(token=token, user_id=str(user_id or ''), country_code=cc_up)
+    api = _make_tidal_api(token, str(user_id or ''), cc_up)
     secondary_api = (
-        TidalApi(token=secondary_token, user_id=str(user_id or ''), country_code=cc_up)
+        _make_tidal_api(secondary_token, str(user_id or ''), cc_up)
         if secondary_token and secondary_token != token
         else None
     )
