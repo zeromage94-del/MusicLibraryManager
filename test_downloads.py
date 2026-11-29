@@ -252,6 +252,7 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                         win = mlm_app.MainWindow()
                         win.path_box.setText(tmp)
                         win.download_policy.setCurrentIndex(win.download_policy.findData('auto'))
+                        win.concurrent_combo.setCurrentIndex(win.concurrent_combo.findData(2))
                         win.quality.setCurrentIndex(win.quality.findData('max'))
                         win.spotify_quality.setCurrentIndex(win.spotify_quality.findData('m4a_raw'))
                         win.links.setPlainText(
@@ -507,6 +508,26 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                 )
                 self.assertEqual(cnt, 1)
                 self.assertEqual(upgraded[0]['url'], 'https://tidal.com/track/987654')
+
+    def test_tidal_catalog_flac_upgrade_from_non_flac_playlist_track(self):
+        import tidal_engine
+        from types import SimpleNamespace
+
+        non_flac = SimpleNamespace(id=101, title='Last Nite', artist=SimpleNamespace(name='The Strokes'), duration=193, isrc='USRC101', audioQuality='HIGH')
+        flac_alt = SimpleNamespace(id=202, title='Last Nite', artist=SimpleNamespace(name='The Strokes'), duration=193, isrc='USRC101', audioQuality='HI_RES_LOSSLESS')
+
+        class FakeApi:
+            def getTrackStream(self, tid, quality='HI_RES_LOSSLESS'):
+                if tid == 101:
+                    return SimpleNamespace(audioQuality='HIGH')
+                return SimpleNamespace(audioQuality='HI_RES_LOSSLESS')
+
+            def getSearch(self, q):
+                return SimpleNamespace(tracks=SimpleNamespace(items=[non_flac, flac_alt]))
+
+        stream, chosen = tidal_engine._fetch_best_tidal_stream(FakeApi(), non_flac, 'HI_RES_LOSSLESS')
+        self.assertEqual(chosen.id, 202)
+        self.assertEqual(stream.audioQuality, 'HI_RES_LOSSLESS')
 
 
 if __name__ == '__main__':

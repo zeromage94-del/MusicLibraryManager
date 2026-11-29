@@ -14,8 +14,72 @@ from urllib.parse import urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 
+from flac_matcher import norm
+
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 _SAFE_RE = re.compile(r'[\\/:*?"<>|]+')
+_FLAC_QUALITIES = frozenset({'LOSSLESS', 'HI_RES_LOSSLESS'})
+
+
+def _fetch_best_tidal_stream(api, tr, tidal_q: str, on_log=None):
+    """Fetch highest genuine FLAC stream for track, upgrading non-FLAC releases via TIDAL catalog search."""
+    want_flac = tidal_q in _FLAC_QUALITIES
+    stream = None
+    orig_err = None
+    try:
+        stream = api.getTrackStream(tr.id, quality=tidal_q)
+        if want_flac and getattr(stream, 'audioQuality', '') not in _FLAC_QUALITIES and tidal_q == 'HI_RES_LOSSLESS':
+            try:
+                s_lo = api.getTrackStream(tr.id, quality='LOSSLESS')
+                if getattr(s_lo, 'audioQuality', '') in _FLAC_QUALITIES:
+                    stream = s_lo
+            except Exception:
+                pass
+    except Exception as exc:
+        orig_err = exc
+
+    if want_flac and (stream is None or getattr(stream, 'audioQuality', '') not in _FLAC_QUALITIES):
+        art_name = getattr(getattr(tr, 'artist', None), 'name', '') or ''
+        tr_title = getattr(tr, 'title', '') or ''
+        tr_isrc = str(getattr(tr, 'isrc', '') or '').strip().upper()
+        tr_dur = int(getattr(tr, 'duration', 0) or 0)
+        q_str = f'{art_name} {tr_title}'.strip()
+        if q_str:
+            try:
+                search_res = api.getSearch(q_str)
+                items = list(getattr(getattr(search_res, 'tracks', None), 'items', None) or [])
+                # Prefer HI_RES_LOSSLESS first, then LOSSLESS
+                ranked = sorted(
+                    (c for c in items if getattr(c, 'id', None) != tr.id and getattr(c, 'audioQuality', '') in _FLAC_QUALITIES),
+                    key=lambda c: 0 if getattr(c, 'audioQuality', '') == 'HI_RES_LOSSLESS' else 1,
+                )
+                title_n = norm(tr_title)
+                art_n = norm(art_name)
+                upgrade = None
+                if tr_isrc:
+                    upgrade = next((c for c in ranked if str(getattr(c, 'isrc', '') or '').strip().upper() == tr_isrc), None)
+                if upgrade is None and title_n:
+                    for c in ranked:
+                        c_title = norm(getattr(c, 'title', '') or '')
+                        c_art = norm(getattr(getattr(c, 'artist', None), 'name', '') or '')
+                        c_dur = int(getattr(c, 'duration', 0) or 0)
+                        if c_title == title_n and (not art_n or art_n in c_art or c_art in art_n):
+                            if tr_dur == 0 or c_dur == 0 or abs(tr_dur - c_dur) <= 4:
+                                upgrade = c
+                                break
+                if upgrade is not None:
+                    up_q = 'HI_RES_LOSSLESS' if getattr(upgrade, 'audioQuality', '') == 'HI_RES_LOSSLESS' and tidal_q == 'HI_RES_LOSSLESS' else 'LOSSLESS'
+                    s_up = api.getTrackStream(upgrade.id, quality=up_q)
+                    if getattr(s_up, 'audioQuality', '') in _FLAC_QUALITIES:
+                        if on_log:
+                            on_log(f'  💎 Upgrade p/ FLAC no catálogo TIDAL: {art_name} - {tr_title} ({s_up.audioQuality})')
+                        return s_up, upgrade
+            except Exception:
+                pass
+
+    if stream is None and orig_err is not None:
+        raise orig_err
+    return stream, tr
 
 
 def _safe_name(text: str) -> str:
@@ -232,7 +296,7 @@ def download_tidal_resource_native(
         rel_stem = _tidal_track_filename(tr, idx, total, rename_preset, playlist_title=playlist_title)
 
         try:
-            stream = api.getTrackStream(tr.id, quality=tidal_q)
+            stream, active_tr = _fetch_best_tidal_stream(api, tr, tidal_q, on_log=on_log)
             urls, ext = parseTrackStream(stream)
             raw_bytes = bytearray()
             t0 = time.perf_counter()
@@ -249,20 +313,20 @@ def download_tidal_resource_native(
             dest = (out_dir / rel_stem).with_suffix(target_ext)
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.exists():
-                dest = dest.with_name(f'{dest.stem} ({tr.id}){dest.suffix}')
+                dest = dest.with_name(f'{dest.stem} ({active_tr.id}){dest.suffix}')
             dest.write_bytes(bytes(raw_bytes))
 
             if target_ext == '.flac':
                 unwrap_flac_no_window(dest, ffmpeg_bin)
 
-            cov_bytes = get_cover_bytes(getattr(getattr(tr, 'album', None), 'cover', '') or '')
+            cov_bytes = get_cover_bytes(getattr(getattr(active_tr, 'album', None), 'cover', '') or '')
             lyrics_txt = ''
             try:
-                lyrics_txt = api.getLyrics(tr.id).subtitles or ''
+                lyrics_txt = api.getLyrics(active_tr.id).subtitles or ''
             except Exception:
                 lyrics_txt = ''
             try:
-                addMetadata(dest, tr, cover_data=cov_bytes, album_artist=album_artist or art_name, lyrics=lyrics_txt)
+                addMetadata(dest, active_tr, cover_data=cov_bytes, album_artist=album_artist or art_name, lyrics=lyrics_txt)
             except Exception as exc:
                 if on_log:
                     on_log(f'  Aviso metadados ({display}): {exc}')

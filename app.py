@@ -2210,6 +2210,9 @@ class MainWindow(QMainWindow):
         self.cancel_btn = QPushButton('✖ Cancelar Agora')
         self.cancel_btn.clicked.connect(self.cancel)
         hdr.addWidget(self.cancel_btn)
+        self.clear_queue_btn = QPushButton('🗑 Limpar Fila')
+        self.clear_queue_btn.clicked.connect(self.clear_queue_table)
+        hdr.addWidget(self.clear_queue_btn)
         q.addLayout(hdr)
 
         self.table = QTableWidget(0, 4)
@@ -2967,6 +2970,17 @@ class MainWindow(QMainWindow):
                     threading.Thread(target=w.abort_process_tree, daemon=True).start()
         else:
             self._log('Não há processo em execução.')
+        self._update_queue_summary()
+
+    def clear_queue_table(self):
+        self.queue.clear()
+        if not self.active_jobs:
+            self.table.setRowCount(0)
+            self.progress.setValue(0)
+        else:
+            for r in range(self.table.rowCount()):
+                if r not in self.active_jobs:
+                    self.table.setRowHidden(r, True)
         self._update_queue_summary()
 
     def open_folder(self):
