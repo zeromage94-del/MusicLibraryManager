@@ -15,7 +15,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from flac_matcher import norm
-from audio_engine import make_pooled_session, rank_tidal_candidates
+from audio_engine import log_perf, make_pooled_session, rank_tidal_candidates
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 _SAFE_RE = re.compile(r'[\\/:*?"<>|]+')
@@ -366,6 +366,7 @@ def download_tidal_resource_native(
         try:
             tr = api.getTrack(int(item)) if isinstance(item, int) else item
         except Exception as exc:
+            log_perf('TRACK_ERR', tid=item, stage='getTrack', err=f'"{str(exc)[:180]}"')
             with lock:
                 done_cnt += 1
                 failed_items.append({'url': f'https://tidal.com/track/{item}', 'title': str(item), 'error': str(exc)})
@@ -381,7 +382,9 @@ def download_tidal_resource_native(
         rel_stem = _tidal_track_filename(tr, idx, total, rename_preset, playlist_title=playlist_title)
 
         try:
+            t_track0 = time.perf_counter()
             stream, active_tr = _fetch_best_tidal_stream(api, tr, tidal_q, on_log=on_log, secondary_api=secondary_api)
+            api_ms = int((time.perf_counter() - t_track0) * 1000)
             urls, ext = parseTrackStream(stream)
             raw_bytes = bytearray()
             t0 = time.perf_counter()
@@ -392,6 +395,7 @@ def download_tidal_resource_native(
                 r.raise_for_status()
                 raw_bytes.extend(r.content)
             elapsed = max(0.01, time.perf_counter() - t0)
+            dl_ms = int(elapsed * 1000)
             mbps = (len(raw_bytes) * 8) / (elapsed * 1_000_000)
 
             target_ext = '.flac' if getattr(stream, 'audioQuality', '') in ('LOSSLESS', 'HI_RES_LOSSLESS') else ext
@@ -401,6 +405,7 @@ def download_tidal_resource_native(
                 dest = dest.with_name(f'{dest.stem} ({active_tr.id}){dest.suffix}')
             dest.write_bytes(bytes(raw_bytes))
 
+            t_tag0 = time.perf_counter()
             if target_ext == '.flac':
                 unwrap_flac_no_window(dest, ffmpeg_bin)
 
@@ -415,6 +420,14 @@ def download_tidal_resource_native(
             except Exception as exc:
                 if on_log:
                     on_log(f'  Aviso metadados ({display}): {exc}')
+            tag_ms = int((time.perf_counter() - t_tag0) * 1000)
+            tot_ms = int((time.perf_counter() - t_track0) * 1000)
+            log_perf(
+                'TRACK_SLOW' if tot_ms > 5000 else 'TRACK_OK',
+                track=f'"{display}"', qual=getattr(stream, 'audioQuality', ''), ext=target_ext,
+                mb=f'{len(raw_bytes)/1048576:.2f}', mbps=f'{mbps:.1f}',
+                api_ms=api_ms, dl_ms=dl_ms, tag_ms=tag_ms, total_ms=tot_ms,
+            )
 
             with lock:
                 done_cnt += 1
@@ -426,6 +439,7 @@ def download_tidal_resource_native(
                     on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': display, 'speed': f'{mbps:.1f} Mbps'})
         except Exception as exc:
             err_msg = str(exc)
+            log_perf('TRACK_ERR', track=f'"{display}"', tid=getattr(tr, 'id', ''), err=f'"{err_msg[:180]}"')
             # Optional fallback on TIDAL 404 / unavailable
             if fallback_404 and ('404' in err_msg or 'not found' in err_msg.lower() or '2001' in err_msg):
                 if on_log:

@@ -90,4 +90,4 @@ if (-not $SkipInstaller) {
    $setup = Join-Path $root 'release/MusicLibraryManager_Setup_v0.7_Windows_x64.exe'
    if (-not (Test-Path $setup)) { throw 'Setup.exe nao gerado' }
 }
-Get-ChildItem release/* | ForEach-Object { Write-Host ($_.Name + ': ' + $_.Length + ' bytes') }
+Get-ChildItem release/* -File | ForEach-Object { Write-Host ($_.Name + ': ' + $_.Length + ' bytes') }

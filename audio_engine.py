@@ -27,6 +27,32 @@ _STD_URLOPEN = urlopen
 _HTTP_TLS = threading.local()
 _SSL_LOCK = threading.Lock()
 _SHARED_SSL_CTX = None
+_PERF_LOCK = threading.Lock()
+
+
+def get_perf_log_path() -> Path:
+    base = Path(os.environ.get('APPDATA') or Path.home()) / 'MusicLibraryManager'
+    return base / 'performance.log'
+
+
+def log_perf(event: str, **fields) -> None:
+    """Append a structured timestamped line to performance.log (auto-rotates at 512 KB)."""
+    from datetime import datetime
+    try:
+        lp = get_perf_log_path()
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        extras = ' '.join(f'{k}={v}' for k, v in fields.items() if v != '' and v is not None)
+        line = f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}] {event}' + (f' | {extras}' if extras else '') + '\n'
+        with _PERF_LOCK:
+            if lp.is_file() and lp.stat().st_size > 524288:
+                try:
+                    lp.replace(lp.with_suffix('.log.bak'))
+                except OSError:
+                    pass
+            with lp.open('a', encoding='utf-8') as fh:
+                fh.write(line)
+    except Exception:
+        pass
 
 
 def get_shared_ssl_context():

@@ -727,6 +727,98 @@ class DownloadConfigAndCliTests(unittest.TestCase):
         finally:
             api_obj.session.close()
 
+    def test_perf_log_and_queue_based_worker_delivery(self):
+        import queue
+        import audio_engine
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {'APPDATA': tmp}):
+                audio_engine.log_perf('TEST_EVENT', tracks=4, ms=125)
+                perf_file = audio_engine.get_perf_log_path()
+                self.assertTrue(perf_file.is_file())
+                content = perf_file.read_text(encoding='utf-8')
+                self.assertIn('TEST_EVENT', content)
+                self.assertIn('tracks=4', content)
+                self.assertIn('ms=125', content)
+
+                os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+                from PySide6.QtCore import QSettings
+                from PySide6.QtWidgets import QApplication
+                _ = QApplication.instance() or QApplication([])
+                old_fmt = QSettings.defaultFormat()
+                QSettings.setDefaultFormat(QSettings.IniFormat)
+                QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, tmp)
+                win = None
+                try:
+                    win = mlm_app.MainWindow()
+                    win.path_box.setText(tmp)
+                    win.download_policy.setCurrentIndex(win.download_policy.findData('auto'))
+                    win.quality.setCurrentIndex(win.quality.findData('max'))
+                    win.links.setPlainText('https://tidal.com/track/103805726')
+
+                    launched_cfg = []
+
+                    class CaptureWorker:
+                        def __init__(self, row, cfg, parent=None):
+                            self.progress_sig = type('Sig', (), {'connect': lambda *a: None})()
+                            self.log_sig = type('Sig', (), {'connect': lambda *a: None})()
+                            self.finished_sig = type('Sig', (), {'connect': lambda *a: None})()
+                            self.finished = type('Sig', (), {'connect': lambda *a: None})()
+                            launched_cfg.append((row, cfg))
+
+                        def start(self):
+                            pass
+
+                        def abort_process_tree(self):
+                            pass
+
+                        def wait(self, ms=0):
+                            pass
+
+                    with patch.object(mlm_app, 'NativeDownloadWorker', CaptureWorker):
+                        win.add_jobs()
+
+                    self.assertEqual(len(launched_cfg), 1)
+                    row, cfg = launched_cfg[0]
+                    self.assertIn('log_queue', cfg)
+                    self.assertIn('progress_queue', cfg)
+                    self.assertIn('done_queue', cfg)
+                    cfg['tidal_token'] = 'fake_tok'
+                    cfg['tidal_uid'] = '123'
+                    cfg['tidal_cc'] = 'BR'
+
+                    out_flac = Path(cfg['target_dir']) / 'ok.flac'
+                    out_flac.parent.mkdir(parents=True, exist_ok=True)
+                    sf.write(str(out_flac), np.zeros((4410, 2)), 44100, subtype='PCM_16', format='FLAC')
+
+                    def fake_tidal_dl(**kwargs):
+                        cb = kwargs.get('on_progress')
+                        if cb:
+                            cb({'pct': 50, 'status': 'Baixando 1/2', 'done': 1, 'total': 2})
+                        return 0, str(out_flac), [{'title': 'Song', 'artist': 'Art', 'file': str(out_flac)}]
+
+                    worker = mlm_app.NativeDownloadWorker(row, cfg)
+                    prog_emits = []
+                    done_emits = []
+                    worker.progress_sig.connect(lambda *a: prog_emits.append(a))
+                    worker.finished_sig.connect(lambda *a: done_emits.append(a))
+                    with patch.object(mlm_app, 'download_tidal_resource_native', side_effect=fake_tidal_dl):
+                        worker.run()
+
+                    self.assertEqual(prog_emits, [])
+                    self.assertEqual(done_emits, [])
+                    self.assertFalse(cfg['progress_queue'].empty())
+                    self.assertFalse(cfg['done_queue'].empty())
+                    win._drain_log_queue()
+                    self.assertEqual(len(win.active_jobs), 0)
+                    perf_after = perf_file.read_text(encoding='utf-8')
+                    self.assertIn('JOB_START', perf_after)
+                    self.assertIn('JOB_DONE', perf_after)
+                finally:
+                    if win is not None:
+                        win.shutting_down = True
+                        win.close()
+                    QSettings.setDefaultFormat(old_fmt)
+
 
 if __name__ == '__main__':
     unittest.main()

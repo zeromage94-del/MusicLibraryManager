@@ -36,6 +36,7 @@ from audio_engine import (
     export_compact_copy,
     extract_lyrics_to_lrc,
     fetch_playlist_preview,
+    log_perf,
     match_tracks_to_tidal_flac,
     parse_progress_line,
     spectral_lossless_check,
@@ -1613,7 +1614,10 @@ class PlaylistPreviewDialog(QDialog):
         ytd = executable('yt-dlp')
 
         def task():
-            return fetch_playlist_preview(self.url, tidal_token=tok, country_code=cc, spotdl_bin=spot, ytdlp_bin=ytd)
+            t0 = time.perf_counter()
+            res = fetch_playlist_preview(self.url, tidal_token=tok, country_code=cc, spotdl_bin=spot, ytdlp_bin=ytd)
+            log_perf('PREVIEW_DONE', source=res.get('source', ''), tracks=len(res.get('tracks') or []), ms=int((time.perf_counter() - t0) * 1000))
+            return res
 
         def done(data, err):
             if err or not data:
@@ -1679,7 +1683,10 @@ class PlaylistPreviewDialog(QDialog):
         self.status_lbl.setText('Buscando equivalentes FLAC no TIDAL por ISRC/título...')
 
         def task():
-            return match_tracks_to_tidal_flac(self.tracks, tok, cc)
+            t0 = time.perf_counter()
+            upgraded, cnt = match_tracks_to_tidal_flac(self.tracks, tok, cc)
+            log_perf('MATCH_DONE', matched=cnt, total=len(upgraded), ms=int((time.perf_counter() - t0) * 1000))
+            return upgraded, cnt
 
         def done(res, err):
             self.match_tidal_btn.setEnabled(True)
@@ -1762,7 +1769,24 @@ class NativeDownloadWorker(QThread):
         result_title = c.get('display_name') or url
         failed_items: list[dict] = []
         recent: list[Path] = []
+        t_job0 = time.perf_counter()
+        log_q = c.get('log_queue')
+        prog_q = c.get('progress_queue')
+        done_q = c.get('done_queue')
 
+        def emit_log(msg: str):
+            if log_q is not None:
+                log_q.put(str(msg))
+            else:
+                self.log_sig.emit(str(msg))
+
+        def emit_prog(d: dict):
+            if prog_q is not None:
+                prog_q.put((self.row, dict(d)))
+            else:
+                self.progress_sig.emit(self.row, d)
+
+        log_perf('JOB_START', row=self.row, svc=svc, batch=len(c.get('batch_urls') or []), url=url[:100])
         fallback_q = 'm4a_raw' if c.get('spot_quality') == 'tidal_flac' else c.get('spot_quality', 'm4a_raw')
 
         def run_ytdlp(target_url: str, with_progress: bool = False):
@@ -1775,8 +1799,8 @@ class NativeDownloadWorker(QThread):
                 ffmpeg_bin=ffmpeg_bin,
                 pause_event=pause_ev,
                 cancel_event=cancel_ev,
-                on_progress=(lambda d: self.progress_sig.emit(self.row, d)) if with_progress else None,
-                on_log=self.log_sig.emit,
+                on_progress=emit_prog if with_progress else None,
+                on_log=emit_log,
             )
 
         try:
@@ -1796,8 +1820,8 @@ class NativeDownloadWorker(QThread):
                     spot_quality=fallback_q,
                     pause_event=pause_ev,
                     cancel_event=cancel_ev,
-                    on_progress=lambda d: self.progress_sig.emit(self.row, d),
-                    on_log=self.log_sig.emit,
+                    on_progress=emit_prog,
+                    on_log=emit_log,
                     secondary_token=c.get('tidal_hires_token', ''),
                     extra_urls=c.get('batch_urls'),
                     custom_title=c.get('batch_title', ''),
@@ -1821,24 +1845,24 @@ class NativeDownloadWorker(QThread):
                         exit_code = 130
                     else:
                         exit_code = 1
-                        self.log_sig.emit(f'Erro {svc}: {exc}')
+                        emit_log(f'Erro {svc}: {exc}')
             else:
                 use_subprocess = True
                 if svc in ('Spotify', 'YouTube Music', 'Bandcamp', 'SoundCloud'):
                     try:
                         tracks: list[dict] = []
                         if c.get('spotify_to_tidal') and c.get('tidal_token'):
-                            self.log_sig.emit(f'💎 Lendo todas as faixas de {svc} para converter para TIDAL FLAC...')
+                            emit_log(f'💎 Lendo todas as faixas de {svc} para converter para TIDAL FLAC...')
                             prev = fetch_playlist_preview(url, spotdl_bin=c.get('program') or executable('spotdl'), ytdlp_bin=executable('yt-dlp'))
                             result_title = prev.get('title') or result_title
                             tracks = prev.get('tracks') or []
                             matched_tracks, matched_cnt = match_tracks_to_tidal_flac(
                                 tracks, c['tidal_token'], c.get('tidal_cc', 'BR')
                             )
-                            self.log_sig.emit(f'💎 {matched_cnt}/{len(matched_tracks)} faixa(s) localizada(s) em FLAC no TIDAL.')
+                            emit_log(f'💎 {matched_cnt}/{len(matched_tracks)} faixa(s) localizada(s) em FLAC no TIDAL.')
                         elif svc == 'Spotify':
                             if c.get('spotify_to_tidal') and not c.get('tidal_token'):
-                                self.log_sig.emit('ℹ Token TIDAL não conectado — baixando Spotify em HQ padrão.')
+                                emit_log('ℹ Token TIDAL não conectado — baixando Spotify em HQ padrão.')
                             prev = fetch_playlist_preview(url, spotdl_bin=c.get('program') or executable('spotdl'), ytdlp_bin=executable('yt-dlp'))
                             result_title = prev.get('title') or result_title
                             matched_tracks = prev.get('tracks') or []
@@ -1851,12 +1875,9 @@ class NativeDownloadWorker(QThread):
                             other_tracks = [t for t in matched_tracks if not str(t.get('url', '')).startswith('https://tidal.com/')]
                             tot_all = max(1, len(matched_tracks))
                             done_cnt = 0
-                            for t in tidal_tracks:
-                                if cancel_ev.is_set():
-                                    exit_code = 130
-                                    break
+                            if tidal_tracks:
                                 sub_res = download_tidal_resource_native(
-                                    url=t['url'],
+                                    url=tidal_tracks[0]['url'],
                                     token=c['tidal_token'],
                                     user_id=c.get('tidal_uid', ''),
                                     country_code=c.get('tidal_cc', 'BR'),
@@ -1870,18 +1891,17 @@ class NativeDownloadWorker(QThread):
                                     spot_quality=fallback_q,
                                     pause_event=pause_ev,
                                     cancel_event=cancel_ev,
-                                    on_log=self.log_sig.emit,
+                                    on_progress=emit_prog,
+                                    on_log=emit_log,
                                     secondary_token=c.get('tidal_hires_token', ''),
+                                    extra_urls=[t['url'] for t in tidal_tracks],
+                                    custom_title=result_title,
                                 )
                                 recent.extend(sub_res.get('files') or [])
                                 failed_items.extend(sub_res.get('failed') or [])
-                                done_cnt += 1
-                                self.progress_sig.emit(self.row, {
-                                    'title': result_title, 'cur': done_cnt, 'total': tot_all,
-                                    'pct': int(done_cnt * 100 / tot_all), 'track': sub_res.get('title', ''), 'speed': 'FLAC',
-                                })
+                                done_cnt += len(tidal_tracks)
                             if other_tracks and not cancel_ev.is_set():
-                                self.log_sig.emit(f'ℹ Baixando {len(other_tracks)} faixa(s) sem equivalente TIDAL em HQ nativa...')
+                                emit_log(f'ℹ Baixando {len(other_tracks)} faixa(s) sem equivalente TIDAL em HQ nativa...')
                                 for t in other_tracks:
                                     if cancel_ev.is_set():
                                         exit_code = 130
@@ -1891,21 +1911,21 @@ class NativeDownloadWorker(QThread):
                                     recent.extend(sub_yt.get('files') or [])
                                     failed_items.extend(sub_yt.get('failed') or [])
                                     done_cnt += 1
-                                    self.progress_sig.emit(self.row, {
+                                    emit_prog({
                                         'title': result_title, 'cur': done_cnt, 'total': tot_all,
                                         'pct': int(done_cnt * 100 / tot_all), 'track': f'{t.get("artist", "")} - {t.get("title", "")}'.strip(' -'), 'speed': 'HQ',
                                     })
                     except Exception as conv_exc:
                         if svc in ('YouTube Music', 'Bandcamp', 'SoundCloud'):
                             use_subprocess = False
-                            self.log_sig.emit(f'ℹ Conversão indisponível ({conv_exc}); usando {svc} HQ...')
+                            emit_log(f'ℹ Conversão indisponível ({conv_exc}); usando {svc} HQ...')
                             res_yt = run_ytdlp(url, with_progress=True)
                             recent = res_yt.get('files') or []
                             failed_items = res_yt.get('failed') or []
                             result_title = res_yt.get('title') or result_title
                             exit_code = 130 if cancel_ev.is_set() else (0 if recent or not failed_items else 1)
                         else:
-                            self.log_sig.emit(f'ℹ Pré-leitura Web indisponível ({conv_exc}); usando spotDL HQ...')
+                            emit_log(f'ℹ Pré-leitura Web indisponível ({conv_exc}); usando spotDL HQ...')
 
                 if use_subprocess and not cancel_ev.is_set() and c.get('program'):
                     # spotdl / streamrip hidden subprocess (CREATE_NO_WINDOW)
@@ -1927,10 +1947,10 @@ class NativeDownloadWorker(QThread):
                         line = ANSI.sub('', raw_line.decode('utf-8', 'replace')).strip()
                         if not line:
                             continue
-                        self.log_sig.emit(line)
+                        emit_log(line)
                         prog = parse_progress_line(line)
                         if prog['pct'] is not None or prog['track'] or prog['speed']:
-                            self.progress_sig.emit(self.row, {
+                            emit_prog({
                                 'title': result_title,
                                 'cur': prog['item_cur'] or 0,
                                 'total': prog['item_tot'] or 0,
@@ -1944,16 +1964,17 @@ class NativeDownloadWorker(QThread):
                         exit_code = 130
         except Exception as exc:
             exit_code = 1
-            self.log_sig.emit(f'ERRO: {exc}')
+            emit_log(f'ERRO: {exc}')
+            log_perf('JOB_ERR', row=self.row, svc=svc, err=f'"{str(exc)[:180]}"')
 
         # Post-processing completely off UI thread
         if flat_mode and staging_dir != target_dir and staging_dir.exists():
             moved, embedded_cov = flatten_audio_batch(staging_dir, target_dir)
             recent = moved
             if moved:
-                self.log_sig.emit(f'  ✓ {len(moved)} faixa(s) pronta(s) em: {target_dir}')
+                emit_log(f'  ✓ {len(moved)} faixa(s) pronta(s) em: {target_dir}')
                 if embedded_cov:
-                    self.log_sig.emit(f'  ✓ Capa incorporada em {embedded_cov} arquivo(s).')
+                    emit_log(f'  ✓ Capa incorporada em {embedded_cov} arquivo(s).')
         elif not recent and target_dir.exists():
             exts = {'.flac'} if svc in ('TIDAL', 'Qobuz', 'Deezer') else AUDIO_DOWNLOAD_EXTS
             recent = [
@@ -1978,9 +1999,10 @@ class NativeDownloadWorker(QThread):
             comp_dir = target_dir / 'Compacto Opus (Celular)'
             comp = export_compact_copy(recent, comp_dir, codec='opus', bitrate='160k', ffmpeg_bin=ffmpeg_bin)
             if comp:
-                self.log_sig.emit(f'  ✓ {len(comp)} cópia(s) compacta(s) Opus 160k em: {comp_dir}')
+                emit_log(f'  ✓ {len(comp)} cópia(s) compacta(s) Opus 160k em: {comp_dir}')
 
-        self.finished_sig.emit(self.row, {
+        log_perf('JOB_DONE', row=self.row, svc=svc, exit=exit_code, files=len(recent), failed=len(failed_items), ms=int((time.perf_counter() - t_job0) * 1000))
+        payload = {
             'exit_code': exit_code,
             'cancelled': cancel_ev.is_set(),
             'title': result_title,
@@ -1994,7 +2016,11 @@ class NativeDownloadWorker(QThread):
             'flat_mode': flat_mode,
             'preset': c.get('preset', 'flat_artist'),
             'retry_cnt': c.get('retry_cnt', 0),
-        })
+        }
+        if done_q is not None:
+            done_q.put((self.row, payload))
+        else:
+            self.finished_sig.emit(self.row, payload)
 
 
 class MainWindow(QMainWindow):
@@ -2019,6 +2045,8 @@ class MainWindow(QMainWindow):
         self.pause_event = threading.Event()
         self.bg_workers: set[BgWorker] = set()
         self._log_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._progress_queue: queue.SimpleQueue[tuple[int, dict]] = queue.SimpleQueue()
+        self._done_queue: queue.SimpleQueue[tuple[int, dict]] = queue.SimpleQueue()
         self.download_cache = DownloadCache(app_data() / 'download_cache.json')
         self.last_download_dir: Path | None = None
         self.nav_history: list[int] = [TAB_DOWNLOADS]
@@ -2417,6 +2445,10 @@ class MainWindow(QMainWindow):
         self.open_last_btn.setEnabled(False)
         self.open_last_btn.clicked.connect(self.open_last_download_folder)
         folder_row.addWidget(self.open_last_btn)
+        logs_btn = QPushButton('📋 Abrir Logs')
+        logs_btn.setToolTip('Abrir pasta com logs de desempenho (performance.log) e erros (crash.log)')
+        logs_btn.clicked.connect(self.open_logs_folder)
+        folder_row.addWidget(logs_btn)
         folder_row.addStretch()
         hl.addLayout(folder_row)
         layout.addWidget(hero)
@@ -3067,20 +3099,50 @@ class MainWindow(QMainWindow):
             return
         self.log.appendPlainText(str(msg))
 
+    def open_logs_folder(self):
+        d = app_data()
+        d.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
+
     def _enqueue_log(self, msg: str):
         self._log_queue.put(str(msg))
 
     def _drain_log_queue(self):
-        if not hasattr(self, 'log'):
+        if hasattr(self, 'log'):
+            batch: list[str] = []
+            for _ in range(200):
+                try:
+                    batch.append(self._log_queue.get_nowait())
+                except queue.Empty:
+                    break
+            if batch:
+                self.log.appendPlainText('\n'.join(batch))
+
+        if getattr(self, 'shutting_down', False):
+            for q in (self._progress_queue, self._done_queue):
+                while True:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
             return
-        batch: list[str] = []
-        for _ in range(100):
+
+        latest_prog: dict[int, dict] = {}
+        while True:
             try:
-                batch.append(self._log_queue.get_nowait())
+                row, data = self._progress_queue.get_nowait()
+                latest_prog[row] = data
             except queue.Empty:
                 break
-        if batch:
-            self.log.appendPlainText('\n'.join(batch))
+        for row, data in latest_prog.items():
+            self._on_worker_progress(row, data)
+
+        while True:
+            try:
+                row, data = self._done_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._on_worker_finished(row, data)
 
     def _status(self, row: int, label: str):
         item = self.table.item(row, 3)
@@ -3217,13 +3279,16 @@ class MainWindow(QMainWindow):
                     'env': self.make_env_dict(svc),
                     'pause_event': self.pause_event,
                     'cancel_event': cancel_ev,
+                    'log_queue': self._log_queue,
+                    'progress_queue': self._progress_queue,
+                    'done_queue': self._done_queue,
                 }
                 worker = NativeDownloadWorker(row, cfg, self)
                 if hasattr(worker, 'finished'):
                     worker.finished.connect(lambda w=worker: (self._finishing_workers.discard(w), w.deleteLater()))
                 self.active_jobs[row] = {'worker': worker, 'cancel': cancel_ev, 'svc': svc, 'url': url, 'disp': disp}
                 worker.progress_sig.connect(self._on_worker_progress, Qt.QueuedConnection)
-                worker.log_sig.connect(self._enqueue_log, Qt.DirectConnection)
+                worker.log_sig.connect(self._enqueue_log, Qt.QueuedConnection)
                 worker.finished_sig.connect(self._on_worker_finished, Qt.QueuedConnection)
                 self._status(row, 'Baixando...' if retry_cnt == 0 else f'Tentativa {retry_cnt + 1}...')
                 self._update_queue_summary()
@@ -3655,6 +3720,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.shutting_down = True
+        log_perf('APP_CLOSING', active=len(self.active_jobs), queued=len(self.queue))
         self.pause_event.clear()
         self.player.stop()
         for job in list(self.active_jobs.values()):
@@ -3666,6 +3732,8 @@ class MainWindow(QMainWindow):
                 w.wait(1200)
         for w in list(self._finishing_workers) + list(self.bg_workers):
             w.wait(1200)
+        self._drain_log_queue()
+        log_perf('CLEAN_EXIT')
         super().closeEvent(event)
 
 
@@ -3673,7 +3741,7 @@ _CRASH_LOG_HANDLE = None
 
 
 def _install_crash_logger():
-    """Persist fatal Python/Qt/thread crashes and timestamps to crash.log in app_data()."""
+    """Persist fatal Python/Qt/native stderr crashes and timestamps to crash.log in app_data()."""
     global _CRASH_LOG_HANDLE
     import faulthandler, traceback
     from PySide6.QtCore import QtMsgType, qInstallMessageHandler
@@ -3690,6 +3758,11 @@ def _install_crash_logger():
         _CRASH_LOG_HANDLE = fh
         fh.write(f'\n=== [{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] Start MusicLibraryManager (frozen={getattr(sys, "frozen", False)}) ===\n')
         fh.flush()
+        if getattr(sys, 'frozen', False):
+            try:
+                os.dup2(fh.fileno(), 2)
+            except OSError:
+                pass
         faulthandler.enable(file=fh, all_threads=True)
 
         prev_hook = sys.excepthook
@@ -3720,6 +3793,53 @@ def _install_crash_logger():
         pass
 
 
+def _run_frozen_tidal_verification(qa: QApplication, win: MainWindow) -> int:
+    """Exercise preview + batch NativeDownloadWorker inside frozen/live EXE and exit cleanly."""
+    import tempfile
+    url = 'https://tidal.com/playlist/db009366-48f6-42f6-a42d-99b16c862568'
+    tmp_dir = Path(tempfile.mkdtemp(prefix='mlm_verify_frozen_'))
+    try:
+        tinfo = read_tidal_token_info()
+        if not tinfo.get('connected'):
+            print('VERIFY_ERROR: no TIDAL token configured on host')
+            return 3
+        prev = fetch_playlist_preview(
+            url,
+            tidal_token=tinfo.get('token', ''),
+            country_code=tinfo.get('country_code', 'BR'),
+        )
+        tracks = prev.get('tracks') or []
+        track_urls = [t['url'] for t in tracks[:4] if t.get('url')]
+        if not track_urls:
+            print('VERIFY_ERROR: no track URLs loaded from playlist preview')
+            return 2
+        win.path_box.setText(str(tmp_dir))
+        win.download_policy.setCurrentIndex(max(0, win.download_policy.findData('auto')))
+        win.quality.setCurrentIndex(max(0, win.quality.findData('max')))
+        win.concurrent_combo.setCurrentIndex(max(0, win.concurrent_combo.findData(4)))
+        win._pending_tidal_batch = {'key': track_urls[0], 'title': prev.get('title') or 'Tudao', 'urls': track_urls}
+        win._queued_display_names = {track_urls[0]: f"{prev.get('title') or 'Tudao'} ({len(track_urls)} faixas)"}
+        win.links.setPlainText(track_urls[0])
+        win.add_jobs()
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            qa.processEvents()
+            win._drain_log_queue()
+            if not win.active_jobs and not win.queue:
+                break
+            time.sleep(0.05)
+        flacs = list(tmp_dir.rglob('*.flac'))
+        print(f'VERIFY_FROZEN_TIDAL tracks_preview={len(tracks)} batch={len(track_urls)} downloaded_flac={len(flacs)}')
+        return 0 if flacs else 4
+    finally:
+        try:
+            win.close()
+            qa.processEvents()
+        except Exception:
+            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def main():
     preload_engine_modules()
     if '--build-check' in sys.argv:
@@ -3730,11 +3850,15 @@ def main():
         print(f'Music Library Manager - Qt {QApplication.applicationVersion() or "6.12.0"} - importacoes OK')
         return
     _install_crash_logger()
+    log_perf('APP_START', frozen=getattr(sys, 'frozen', False), pid=os.getpid())
     qa = QApplication(sys.argv)
     qa.setApplicationName(APP)
     qa.setStyle('Fusion')
     qa.setStyleSheet(QSS)
     win = MainWindow()
+    if '--verify-frozen-tidal' in sys.argv:
+        rc = _run_frozen_tidal_verification(qa, win)
+        sys.exit(rc)
     win.show()
     sys.exit(qa.exec())
 
