@@ -302,8 +302,6 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                 finally:
                     if win is not None:
                         win.shutting_down = True
-                        win.dashboard_timer.stop()
-                        win.sync_timer.stop()
                         win.close()
                     QSettings.setDefaultFormat(old_fmt)
 
@@ -428,6 +426,25 @@ class DownloadConfigAndCliTests(unittest.TestCase):
             yt_flat = mlm_app.build_ytdlp_download_args('https://music.youtube.com/playlist?list=PL123', 'YouTube Music', flat_mode=True)
             self.assertIn('--convert-thumbnails', yt_flat)
             self.assertEqual(yt_flat[yt_flat.index('-o') + 1], '%(artist,uploader)s - %(title)s.%(ext)s')
+
+    def test_jwt_claim_decode_and_download_history(self):
+        import base64
+        payload_b64 = base64.urlsafe_b64encode(json.dumps({'uid': 123456, 'cc': 'BR', 'exp': 1900000000}).encode()).decode().rstrip('=')
+        jwt_tok = f'Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.{payload_b64}.sig.'
+        parsed = mlm_app.parse_tidal_token_payload(jwt_tok)
+        self.assertEqual(parsed['user_id'], '123456')
+        self.assertEqual(parsed['country_code'], 'BR')
+        self.assertEqual(parsed['expires'], 1900000000)
+        self.assertFalse(parsed['token'].endswith('.'))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_path = Path(tmp) / 'history.json'
+            mlm_app.append_download_history({'source': 'TIDAL', 'tracks': 3, 'status': 'Concluído'}, hist_path)
+            loaded = mlm_app.load_download_history(hist_path)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]['source'], 'TIDAL')
+            mlm_app.clear_download_history(hist_path)
+            self.assertEqual(mlm_app.load_download_history(hist_path), [])
 
 
 if __name__ == '__main__':
