@@ -52,6 +52,7 @@ SPOTIFY_QUALITIES = {
     'm4a_raw': ('m4a', 'disable', 'M4A / AAC Original (máxima qualidade sem recodificar)'),
     'opus_raw': ('opus', 'disable', 'Opus Original (máxima eficiência do YouTube Music)'),
     'mp3_320': ('mp3', '320k', 'MP3 320 kbps (compatível com qualquer aparelho)'),
+    'tidal_flac': ('m4a', 'disable', '💎 Converter p/ TIDAL FLAC (requer Token TIDAL)'),
 }
 
 RENAME_PRESETS = {
@@ -1342,7 +1343,7 @@ class PlaylistPreviewDialog(QDialog):
         self._workers: set[BgWorker] = set()
         self.selected_urls: list[str] = []
         self.setWindowTitle('Pré-visualizar & Selecionar Faixas')
-        self.resize(760, 520)
+        self.resize(840, 560)
         self._build()
         self._load_preview()
 
@@ -1356,31 +1357,31 @@ class PlaylistPreviewDialog(QDialog):
         layout.addWidget(self.header_lbl)
 
         bar = QHBoxLayout()
+        self.select_all_chk = QCheckBox('Selecionar todas')
+        self.select_all_chk.setChecked(True)
+        self.select_all_chk.toggled.connect(self._set_all_checked)
+        bar.addWidget(self.select_all_chk)
         self.filter_input = QLineEdit()
         self.filter_input.setPlaceholderText('Filtrar por título ou artista...')
         self.filter_input.textChanged.connect(self._apply_filter)
         bar.addWidget(self.filter_input, stretch=1)
-        b_all = QPushButton('Todas')
-        b_all.setObjectName('chip')
-        b_all.clicked.connect(lambda: self._set_all_checked(True))
-        b_none = QPushButton('Nenhuma')
-        b_none.setObjectName('chip')
-        b_none.clicked.connect(lambda: self._set_all_checked(False))
-        self.match_tidal_btn = QPushButton('💎 Converter Spotify → TIDAL FLAC (ISRC)')
+        self.match_tidal_btn = QPushButton('💎 Converter → TIDAL FLAC (ISRC)')
         self.match_tidal_btn.clicked.connect(self._match_tidal_flac)
-        bar.addWidget(b_all)
-        bar.addWidget(b_none)
         bar.addWidget(self.match_tidal_btn)
         layout.addLayout(bar)
 
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(['✓', 'Faixa', 'Artista', 'Álbum', 'Qualidade / Fonte'])
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(['✓', 'Faixa', 'Artista', 'Qualidade / Fonte'])
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Interactive)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Interactive)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.table.setColumnWidth(1, 300)
+        self.table.setColumnWidth(2, 220)
         layout.addWidget(self.table, stretch=1)
 
         foot = QHBoxLayout()
@@ -1422,7 +1423,7 @@ class PlaylistPreviewDialog(QDialog):
             self.tracks = data.get('tracks') or []
             src = data.get('source') or ''
             self.header_lbl.setText(f'{data.get("title") or src} • {len(self.tracks)} faixa(s)')
-            self.match_tidal_btn.setVisible(src == 'Spotify' and bool(tok))
+            self.match_tidal_btn.setVisible(src != 'TIDAL' and bool(tok))
             self._populate()
             self.dl_sel_btn.setEnabled(bool(self.tracks))
 
@@ -1440,8 +1441,7 @@ class PlaylistPreviewDialog(QDialog):
             self.table.setItem(r, 0, chk)
             self.table.setItem(r, 1, QTableWidgetItem(str(tr.get('title') or '')))
             self.table.setItem(r, 2, QTableWidgetItem(str(tr.get('artist') or '')))
-            self.table.setItem(r, 3, QTableWidgetItem(str(tr.get('album') or '')))
-            self.table.setItem(r, 4, QTableWidgetItem(str(tr.get('quality') or '')))
+            self.table.setItem(r, 3, QTableWidgetItem(str(tr.get('quality') or '')))
 
     def _apply_filter(self, txt: str):
         q = txt.strip().lower()
@@ -1573,7 +1573,7 @@ class NativeDownloadWorker(QThread):
                     exit_code = 130
                 elif failed_items and not recent:
                     exit_code = 1
-            elif svc in ('Bandcamp', 'SoundCloud', 'YouTube Music'):
+            elif svc in ('Bandcamp', 'SoundCloud', 'YouTube Music') and not (c.get('spotify_to_tidal') and c.get('tidal_token')):
                 try:
                     res = download_ytdlp_native(
                         url=url,
@@ -1599,10 +1599,10 @@ class NativeDownloadWorker(QThread):
                         self.log_sig.emit(f'Erro {svc}: {exc}')
             else:
                 unmatched_urls: list[str] = [url]
-                if svc == 'Spotify' and c.get('spotify_to_tidal') and c.get('tidal_token'):
+                if svc in ('Spotify', 'YouTube Music', 'Bandcamp', 'SoundCloud') and c.get('spotify_to_tidal') and c.get('tidal_token'):
                     try:
-                        self.log_sig.emit('💎 Lendo faixas do Spotify para converter para TIDAL FLAC (ISRC)...')
-                        prev = fetch_playlist_preview(url, spotdl_bin=c.get('program'))
+                        self.log_sig.emit(f'💎 Lendo faixas de {svc} para converter para TIDAL FLAC (ISRC)...')
+                        prev = fetch_playlist_preview(url, spotdl_bin=c.get('program') or executable('spotdl'), ytdlp_bin=executable('yt-dlp'))
                         result_title = prev.get('title') or result_title
                         tracks = prev.get('tracks') or []
                         matched_tracks, matched_cnt = match_tracks_to_tidal_flac(
@@ -1641,10 +1641,30 @@ class NativeDownloadWorker(QThread):
                             })
                         if not unmatched_urls or cancel_ev.is_set():
                             raise StopIteration()
-                        # Download remaining unmatched tracks via spotdl below
+                        # Download remaining unmatched tracks via native yt-dlp (YTM/Bandcamp/SoundCloud) or spotDL (Spotify)
+                        fallback_q = 'm4a_raw' if c.get('spot_quality') == 'tidal_flac' else c.get('spot_quality', 'm4a_raw')
+                        if svc in ('YouTube Music', 'Bandcamp', 'SoundCloud'):
+                            self.log_sig.emit(f'ℹ Baixando {len(unmatched_urls)} faixa(s) restante(s) sem equivalente TIDAL via {svc} HQ...')
+                            for idx_u, u_url in enumerate(unmatched_urls, start=1):
+                                if cancel_ev.is_set():
+                                    exit_code = 130
+                                    break
+                                sub_yt = download_ytdlp_native(
+                                    url=u_url,
+                                    out_dir=staging_dir,
+                                    quality_key=fallback_q,
+                                    covers=c.get('covers', True),
+                                    ffmpeg_bin=ffmpeg_bin,
+                                    pause_event=pause_ev,
+                                    cancel_event=cancel_ev,
+                                    on_log=self.log_sig.emit,
+                                )
+                                recent.extend(sub_yt.get('files') or [])
+                                failed_items.extend(sub_yt.get('failed') or [])
+                            raise StopIteration()
                         c['args'] = build_spotdl_download_args(
                             unmatched_urls[0] if len(unmatched_urls) == 1 else url,
-                            c.get('spot_quality', 'm4a_raw'), ffmpeg_bin,
+                            fallback_q, ffmpeg_bin,
                             threads=c.get('threads', DEFAULT_THREADS),
                             flat_mode=flat_mode, rename_preset=c.get('preset', 'flat_artist'),
                         ) if len(unmatched_urls) == 1 else c['args']
@@ -1653,11 +1673,48 @@ class NativeDownloadWorker(QThread):
                     except StopIteration:
                         pass
                     except Exception as conv_exc:
-                        self.log_sig.emit(f'ℹ Conversão ISRC indisponível ({conv_exc}); usando spotDL HQ...')
+                        if svc in ('YouTube Music', 'Bandcamp', 'SoundCloud'):
+                            self.log_sig.emit(f'ℹ Conversão ISRC indisponível ({conv_exc}); usando {svc} HQ...')
+                            fallback_q = 'm4a_raw' if c.get('spot_quality') == 'tidal_flac' else c.get('spot_quality', 'm4a_raw')
+                            res_yt = download_ytdlp_native(
+                                url=url,
+                                out_dir=staging_dir,
+                                quality_key=fallback_q,
+                                covers=c.get('covers', True),
+                                ffmpeg_bin=ffmpeg_bin,
+                                pause_event=pause_ev,
+                                cancel_event=cancel_ev,
+                                on_log=self.log_sig.emit,
+                            )
+                            recent = res_yt.get('files') or []
+                            failed_items = res_yt.get('failed') or []
+                            result_title = res_yt.get('title') or result_title
+                            exit_code = 130 if cancel_ev.is_set() else (0 if recent or not failed_items else 1)
+                            unmatched_urls = []
+                        else:
+                            self.log_sig.emit(f'ℹ Conversão ISRC indisponível ({conv_exc}); usando spotDL HQ...')
 
                 if unmatched_urls and not cancel_ev.is_set():
-                    if svc == 'Spotify' and c.get('spotify_to_tidal') and not c.get('tidal_token'):
-                        self.log_sig.emit('ℹ Token TIDAL não conectado — baixando Spotify em HQ padrão.')
+                    if c.get('spotify_to_tidal') and not c.get('tidal_token'):
+                        self.log_sig.emit('ℹ Token TIDAL não conectado — baixando em HQ padrão.')
+                        if svc in ('YouTube Music', 'Bandcamp', 'SoundCloud'):
+                            fallback_q = 'm4a_raw' if c.get('spot_quality') == 'tidal_flac' else c.get('spot_quality', 'm4a_raw')
+                            res_yt = download_ytdlp_native(
+                                url=url,
+                                out_dir=staging_dir,
+                                quality_key=fallback_q,
+                                covers=c.get('covers', True),
+                                ffmpeg_bin=ffmpeg_bin,
+                                pause_event=pause_ev,
+                                cancel_event=cancel_ev,
+                                on_log=self.log_sig.emit,
+                            )
+                            recent = res_yt.get('files') or []
+                            failed_items = res_yt.get('failed') or []
+                            result_title = res_yt.get('title') or result_title
+                            exit_code = 130 if cancel_ev.is_set() else (0 if recent or not failed_items else 1)
+                            unmatched_urls = []
+                if unmatched_urls and not cancel_ev.is_set() and c.get('program'):
                     # spotdl / streamrip hidden subprocess (CREATE_NO_WINDOW)
                     cmd = [c['program'], *c['args']]
                     self.proc = subprocess.Popen(
@@ -2212,24 +2269,25 @@ class MainWindow(QMainWindow):
         saved_conc = int(self.settings.value('maxConcurrentJobs', 2))
         self.concurrent_combo.setCurrentIndex(max(0, self.concurrent_combo.findData(saved_conc)))
         self.concurrent_combo.currentIndexChanged.connect(lambda: self.settings.setValue('maxConcurrentJobs', self.concurrent_combo.currentData()))
-        speed_policy_row.addWidget(self.concurrent_combo)
+        speed_policy_row.addWidget(self.concurrent_combo, stretch=1)
+        q_grid.addLayout(speed_policy_row, 2, 1)
 
+        q_grid.addWidget(QLabel('Modo de qualidade:'), 3, 0)
         self.download_policy = QComboBox()
         self.download_policy.addItem('Automático (FLAC + HQ)', 'auto')
         self.download_policy.addItem('Somente FLAC', 'flac')
         self.download_policy.setCurrentIndex(max(0, self.download_policy.findData(str(self.settings.value('downloadPolicy', 'auto')))))
         self.download_policy.currentIndexChanged.connect(lambda: self.settings.setValue('downloadPolicy', self.download_policy.currentData()))
-        speed_policy_row.addWidget(self.download_policy, stretch=1)
-        q_grid.addLayout(speed_policy_row, 2, 1)
+        q_grid.addWidget(self.download_policy, 3, 1)
 
-        q_grid.addWidget(QLabel('Nome dos arquivos:'), 3, 0)
+        q_grid.addWidget(QLabel('Nome dos arquivos:'), 4, 0)
         self.rename_preset_combo = QComboBox()
         for key, label in RENAME_PRESETS.items():
             self.rename_preset_combo.addItem(label, key)
         saved_preset = str(self.settings.value('renamePreset', 'flat_artist'))
         self.rename_preset_combo.setCurrentIndex(max(0, self.rename_preset_combo.findData(saved_preset)))
         self.rename_preset_combo.currentIndexChanged.connect(lambda: self.settings.setValue('renamePreset', self.rename_preset_combo.currentData()))
-        q_grid.addWidget(self.rename_preset_combo, 3, 1)
+        q_grid.addWidget(self.rename_preset_combo, 4, 1)
         c.addLayout(q_grid)
 
         self.flat_download_chk = QCheckBox('Pasta única p/ celular (DOWNLOAD FEITO data/hora)')
@@ -2883,7 +2941,7 @@ class MainWindow(QMainWindow):
                     'tidal_uid': tidal_info.get('user_id', ''),
                     'tidal_cc': tidal_info.get('country_code', 'BR'),
                     'fallback_404': hasattr(self, 'fallback_404_chk') and self.fallback_404_chk.isChecked(),
-                    'spotify_to_tidal': hasattr(self, 'spotify_to_tidal_chk') and self.spotify_to_tidal_chk.isChecked(),
+                    'spotify_to_tidal': (spot_quality == 'tidal_flac') or (hasattr(self, 'spotify_to_tidal_chk') and self.spotify_to_tidal_chk.isChecked()),
                     'do_rg': hasattr(self, 'replaygain_chk') and self.replaygain_chk.isChecked(),
                     'do_lrc': hasattr(self, 'lrc_chk') and self.lrc_chk.isChecked(),
                     'do_compact': hasattr(self, 'compact_copy_chk') and self.compact_copy_chk.isChecked(),
@@ -3190,7 +3248,7 @@ class MainWindow(QMainWindow):
         )
         flac_count = 0
         cov_count = 0
-        for p in files[:500]:
+        for p in files[:5000]:
             try:
                 title, fmt, qual, cov = flac_audit(p)
             except Exception:

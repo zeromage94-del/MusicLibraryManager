@@ -328,7 +328,7 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
             meta = _tidal_get_json(f'playlists/{res_id}?countryCode={cc}', tidal_token)
             title = str(meta.get('title') or title)
             offset = 0
-            while offset < 1000:
+            while offset < 10000:
                 page = _tidal_get_json(f'playlists/{res_id}/items?countryCode={cc}&limit=100&offset={offset}', tidal_token)
                 items = page.get('items') or []
                 for idx, entry in enumerate(items, start=offset + 1):
@@ -380,26 +380,33 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
 
     if svc == 'Spotify':
         fast = _fetch_spotify_embed_preview(ident)
+        # Embed caps playlists at 100 tracks; if playlist hits 100 tracks and spotdl is available, try full fetch (25s timeout).
+        if fast and fast.get('tracks') and len(fast['tracks']) < 100:
+            return fast
+        if spotdl_bin:
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    meta_file = Path(tmp) / 'meta.spotdl'
+                    songs = export_spotify_playlist(ident, spotdl_bin, meta_file, timeout=25)
+                    if songs:
+                        tracks = []
+                        for idx, s in enumerate(songs, start=1):
+                            tracks.append({
+                                'index': idx,
+                                'title': s.title,
+                                'artist': s.artist,
+                                'album': s.album,
+                                'duration_s': int(s.duration or 0),
+                                'isrc': s.isrc or '',
+                                'quality': 'Spotify HQ (ou TIDAL FLAC)',
+                                'url': s.url or ident,
+                            })
+                        return {'title': f'{(fast or {}).get("title") or "Spotify"} ({len(tracks)} faixas)', 'source': 'Spotify', 'tracks': tracks}
+            except Exception:
+                pass
         if fast and fast.get('tracks'):
             return fast
-        if not spotdl_bin:
-            raise ValueError('Não foi possível ler a playlist do Spotify (verifique se o link é público).')
-        with tempfile.TemporaryDirectory() as tmp:
-            meta_file = Path(tmp) / 'meta.spotdl'
-            songs = export_spotify_playlist(ident, spotdl_bin, meta_file, timeout=90)
-            tracks = []
-            for idx, s in enumerate(songs, start=1):
-                tracks.append({
-                    'index': idx,
-                    'title': s.title,
-                    'artist': s.artist,
-                    'album': s.album,
-                    'duration_s': int(s.duration or 0),
-                    'isrc': s.isrc or '',
-                    'quality': 'Spotify HQ (ou TIDAL FLAC via ISRC)',
-                    'url': s.url or ident,
-                })
-            return {'title': f'Spotify ({len(tracks)} faixas)', 'source': 'Spotify', 'tracks': tracks}
+        raise ValueError('Não foi possível ler a playlist do Spotify (verifique se o link é público).')
 
     if ytdlp_bin:
         res = subprocess.run(

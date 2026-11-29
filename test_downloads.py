@@ -557,6 +557,42 @@ class DownloadConfigAndCliTests(unittest.TestCase):
         self.assertEqual(prev['tracks'][0]['title'], 'Never Gonna Give You Up')
         self.assertEqual(prev['tracks'][0]['artist'], 'Rick Astley')
 
+    def test_preview_dialog_four_columns_select_all_and_tidal_flac_option(self):
+        from PySide6.QtCore import Qt
+        self.assertIn('tidal_flac', mlm_app.SPOTIFY_QUALITIES)
+        win = mlm_app.MainWindow()
+        try:
+            idx = win.spotify_quality.findData('tidal_flac')
+            self.assertGreaterEqual(idx, 0)
+            win.spotify_quality.setCurrentIndex(idx)
+            self.assertEqual(win.spotify_quality.currentData(), 'tidal_flac')
+
+            with patch.object(mlm_app.PlaylistPreviewDialog, '_load_preview', return_value=None):
+                dlg = mlm_app.PlaylistPreviewDialog(win, 'https://open.spotify.com/playlist/123')
+            try:
+                self.assertEqual(dlg.table.columnCount(), 4)
+                headers = [dlg.table.horizontalHeaderItem(i).text() for i in range(4)]
+                self.assertEqual(headers, ['✓', 'Faixa', 'Artista', 'Qualidade / Fonte'])
+                self.assertEqual(dlg.table.horizontalScrollBarPolicy(), Qt.ScrollBarAsNeeded)
+                dlg.tracks = [
+                    {'title': 'Song 1', 'artist': 'Artist 1', 'url': 'https://open.spotify.com/track/1', 'quality': 'Spotify HQ'},
+                    {'title': 'Song 2', 'artist': 'Artist 2', 'url': 'https://open.spotify.com/track/2', 'quality': 'Spotify HQ'},
+                ]
+                dlg._populate()
+                checked_cnt = lambda: sum(
+                    1 for r in range(dlg.table.rowCount())
+                    if dlg.table.item(r, 0).checkState() == Qt.Checked
+                )
+                self.assertEqual(checked_cnt(), 2)
+                dlg.select_all_chk.setChecked(False)
+                self.assertEqual(checked_cnt(), 0)
+                dlg.select_all_chk.setChecked(True)
+                self.assertEqual(checked_cnt(), 2)
+            finally:
+                dlg.close()
+        finally:
+            win.close()
+
 
 if __name__ == '__main__':
     unittest.main()
