@@ -500,9 +500,9 @@ class DownloadConfigAndCliTests(unittest.TestCase):
             self.assertEqual(spot_num[spot_num.index('--output') + 1], '{list-position} - {artists} - {title}.{output-ext}')
 
             # Mocked Spotify -> TIDAL ISRC matching
-            with patch.object(audio_engine, '_tidal_get_json', return_value={
-                'items': [{'id': 987654, 'title': 'Track X', 'artist': {'name': 'Artist Y'}, 'duration': 200, 'isrc': 'US12345', 'audioQuality': 'HI_RES_LOSSLESS'}]
-            }):
+            with patch.object(audio_engine, 'search_tidal_v2_tracks', return_value=[
+                {'id': 987654, 'title': 'Track X', 'artist': {'name': 'Artist Y'}, 'duration': 200, 'isrc': 'US12345', 'audioQuality': 'HI_RES_LOSSLESS'}
+            ]):
                 upgraded, cnt = audio_engine.match_tracks_to_tidal_flac(
                     [{'title': 'Track X', 'artist': 'Artist Y', 'duration_s': 200, 'isrc': 'US12345', 'url': 'https://open.spotify.com/track/abc'}],
                     'tok', 'BR'
@@ -818,6 +818,47 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                         win.shutting_down = True
                         win.close()
                     QSettings.setDefaultFormat(old_fmt)
+
+    def test_v2_candidate_matching_versions_and_per_thread_sessions(self):
+        import threading
+        import audio_engine
+        import tidal_engine
+
+        cands = [
+            {
+                'id': 10, 'title': 'All The Stars', 'version': '',
+                'artists': [{'name': 'Kendrick Lamar'}, {'name': 'SZA'}],
+                'album': {'title': 'Black Panther The Album'},
+                'duration': 232, 'audioQuality': 'LOSSLESS', 'mediaMetadata': {'tags': ['LOSSLESS']},
+            },
+            {
+                'id': 11, 'title': 'All The Stars', 'version': '',
+                'artists': [{'name': 'Kendrick Lamar'}],
+                'album': {'title': 'Black Panther The Album'},
+                'duration': 232, 'audioQuality': 'HI_RES_LOSSLESS', 'mediaMetadata': {'tags': ['HIRES_LOSSLESS']},
+            },
+        ]
+        ranked = audio_engine.rank_tidal_candidates(
+            cands,
+            'All The Stars (with SZA) - From "Black Panther: The Album"',
+            'Kendrick Lamar, SZA',
+            duration_s=232,
+        )
+        self.assertEqual([c['id'] for c in ranked], [11, 10])
+
+        api = tidal_engine._make_tidal_api('tok', '1', 'BR')
+        seen_ids = []
+        try:
+            def grab_id():
+                seen_ids.append(id(api.session._get_worker_session()))
+            threads = [threading.Thread(target=grab_id) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+            self.assertEqual(len(set(seen_ids)), 3)
+        finally:
+            api.session.close()
 
 
 if __name__ == '__main__':

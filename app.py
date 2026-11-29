@@ -1851,23 +1851,34 @@ class NativeDownloadWorker(QThread):
                 if svc in ('Spotify', 'YouTube Music', 'Bandcamp', 'SoundCloud'):
                     try:
                         tracks: list[dict] = []
+                        preloaded_tracks = list(c.get('batch_tracks') or [])
                         if c.get('spotify_to_tidal') and c.get('tidal_token'):
-                            emit_log(f'💎 Lendo todas as faixas de {svc} para converter para TIDAL FLAC...')
-                            prev = fetch_playlist_preview(url, spotdl_bin=c.get('program') or executable('spotdl'), ytdlp_bin=executable('yt-dlp'))
-                            result_title = prev.get('title') or result_title
-                            tracks = prev.get('tracks') or []
+                            emit_log(f'💎 Lendo faixas de {svc} para converter para TIDAL FLAC...')
+                            if preloaded_tracks:
+                                result_title = c.get('batch_title') or result_title
+                                tracks = preloaded_tracks
+                            else:
+                                prev = fetch_playlist_preview(url, spotdl_bin=c.get('program') or executable('spotdl'), ytdlp_bin=executable('yt-dlp'))
+                                result_title = prev.get('title') or result_title
+                                tracks = prev.get('tracks') or []
+                            t_match0 = time.perf_counter()
                             matched_tracks, matched_cnt = match_tracks_to_tidal_flac(
                                 tracks, c['tidal_token'], c.get('tidal_cc', 'BR')
                             )
+                            log_perf('MATCH_DONE', matched=matched_cnt, total=len(matched_tracks), ms=int((time.perf_counter() - t_match0) * 1000))
                             emit_log(f'💎 {matched_cnt}/{len(matched_tracks)} faixa(s) localizada(s) em FLAC no TIDAL.')
                         elif svc == 'Spotify':
                             if c.get('spotify_to_tidal') and not c.get('tidal_token'):
                                 emit_log('ℹ Token TIDAL não conectado — baixando Spotify em HQ padrão.')
-                            prev = fetch_playlist_preview(url, spotdl_bin=c.get('program') or executable('spotdl'), ytdlp_bin=executable('yt-dlp'))
-                            result_title = prev.get('title') or result_title
-                            matched_tracks = prev.get('tracks') or []
+                            if preloaded_tracks:
+                                result_title = c.get('batch_title') or result_title
+                                matched_tracks = preloaded_tracks
+                            else:
+                                prev = fetch_playlist_preview(url, spotdl_bin=c.get('program') or executable('spotdl'), ytdlp_bin=executable('yt-dlp'))
+                                result_title = prev.get('title') or result_title
+                                matched_tracks = prev.get('tracks') or []
                         else:
-                            matched_tracks = []
+                            matched_tracks = preloaded_tracks
 
                         if matched_tracks:
                             use_subprocess = False
@@ -1901,20 +1912,40 @@ class NativeDownloadWorker(QThread):
                                 failed_items.extend(sub_res.get('failed') or [])
                                 done_cnt += len(tidal_tracks)
                             if other_tracks and not cancel_ev.is_set():
-                                emit_log(f'ℹ Baixando {len(other_tracks)} faixa(s) sem equivalente TIDAL em HQ nativa...')
-                                for t in other_tracks:
+                                emit_log(f'ℹ Baixando {len(other_tracks)} faixa(s) sem equivalente TIDAL em HQ nativa (paralelo)...')
+                                from concurrent.futures import ThreadPoolExecutor
+                                fallback_lock = threading.Lock()
+
+                                def dl_other_one(t: dict):
+                                    nonlocal done_cnt
                                     if cancel_ev.is_set():
-                                        exit_code = 130
-                                        break
+                                        return
                                     q_target = t['url'] if svc != 'Spotify' else f'ytsearch1:{t.get("artist", "")} - {t.get("title", "")}'.strip()
-                                    sub_yt = run_ytdlp(q_target)
-                                    recent.extend(sub_yt.get('files') or [])
-                                    failed_items.extend(sub_yt.get('failed') or [])
-                                    done_cnt += 1
-                                    emit_prog({
-                                        'title': result_title, 'cur': done_cnt, 'total': tot_all,
-                                        'pct': int(done_cnt * 100 / tot_all), 'track': f'{t.get("artist", "")} - {t.get("title", "")}'.strip(' -'), 'speed': 'HQ',
-                                    })
+                                    disp_t = f'{t.get("artist", "")} - {t.get("title", "")}'.strip(' -')
+                                    try:
+                                        sub_yt = run_ytdlp(q_target)
+                                        with fallback_lock:
+                                            recent.extend(sub_yt.get('files') or [])
+                                            failed_items.extend(sub_yt.get('failed') or [])
+                                    except Exception as exc:
+                                        log_perf('TRACK_ERR', track=f'"{disp_t}"', stage='ytdlp_fallback', err=f'"{str(exc)[:180]}"')
+                                        with fallback_lock:
+                                            failed_items.append({'url': str(t.get('url') or q_target), 'title': disp_t or q_target, 'error': str(exc)})
+                                    with fallback_lock:
+                                        done_cnt += 1
+                                        emit_prog({
+                                            'title': result_title, 'cur': done_cnt, 'total': tot_all,
+                                            'pct': int(done_cnt * 100 / tot_all), 'track': disp_t, 'speed': 'HQ',
+                                        })
+
+                                max_w = max(1, min(4, len(other_tracks)))
+                                pool_yt = ThreadPoolExecutor(max_workers=max_w)
+                                try:
+                                    list(pool_yt.map(dl_other_one, other_tracks))
+                                finally:
+                                    pool_yt.shutdown(wait=not cancel_ev.is_set(), cancel_futures=True)
+                                if cancel_ev.is_set():
+                                    exit_code = 130
                     except Exception as conv_exc:
                         if svc in ('YouTube Music', 'Bandcamp', 'SoundCloud'):
                             use_subprocess = False
@@ -2968,20 +2999,58 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP, 'Cole um link de playlist ou álbum na caixa de links para pré-visualizar.')
             return
         dlg = PlaylistPreviewDialog(self, raw_links[0])
-        if dlg.exec() == QDialog.Accepted and dlg.selected_urls:
-            entries = getattr(dlg, 'selected_entries', [(u, u) for u in dlg.selected_urls])
-            tidal_urls = [u for u, _ in entries if 'tidal.com/track/' in u]
-            other_entries = [(u, d) for u, d in entries if 'tidal.com/track/' not in u]
-            if len(tidal_urls) > 1 and read_tidal_token_info().get('connected'):
-                btitle = getattr(dlg, 'preview_title', 'Seleção TIDAL') or 'Seleção TIDAL'
-                self._pending_tidal_batch = {'key': tidal_urls[0], 'title': btitle, 'urls': tidal_urls}
-                self._queued_display_names = {tidal_urls[0]: f'{btitle} ({len(tidal_urls)} faixas)', **{u: d for u, d in other_entries}}
-                self.links.setPlainText('\n'.join([tidal_urls[0], *[u for u, _ in other_entries]]))
-            else:
+        try:
+            if dlg.exec() == QDialog.Accepted and dlg.selected_urls:
+                for w in list(getattr(dlg, '_workers', ())):
+                    w.wait(1500)
+                entries = getattr(dlg, 'selected_entries', [(u, u) for u in dlg.selected_urls])
+                btitle = getattr(dlg, 'preview_title', 'Seleção') or 'Seleção'
+                all_tracks = getattr(dlg, 'tracks', []) or []
+                orig_svc, orig_url = can_submit_url(dlg.url, lossless_only=False)
+                tidal_urls = [u for u, _ in entries if 'tidal.com/track/' in u]
+                other_entries = [(u, d) for u, d in entries if 'tidal.com/track/' not in u]
+
+                if len(entries) == len(all_tracks) and len(all_tracks) > 1 and orig_svc in ('TIDAL', 'Spotify', 'YouTube Music', 'Bandcamp', 'SoundCloud'):
+                    if not other_entries or orig_svc != 'TIDAL':
+                        self._pending_tidal_batch = None
+                        self._pending_web_batch = None
+                        self._queued_display_names = {orig_url: f'{btitle} ({len(entries)} faixas)', dlg.url: f'{btitle} ({len(entries)} faixas)'}
+                        self.links.setPlainText(dlg.url)
+                        self.add_jobs()
+                        return
+
                 self._pending_tidal_batch = None
-                self._queued_display_names = {u: disp for u, disp in entries}
-                self.links.setPlainText('\n'.join(dlg.selected_urls))
-            self.add_jobs()
+                self._pending_web_batch = None
+                queued_lines: list[str] = []
+                disp_map: dict[str, str] = {}
+
+                if len(tidal_urls) > 1 and read_tidal_token_info().get('connected'):
+                    self._pending_tidal_batch = {'key': tidal_urls[0], 'title': btitle, 'urls': tidal_urls}
+                    disp_map[tidal_urls[0]] = f'{btitle} ({len(tidal_urls)} faixas)'
+                    queued_lines.append(tidal_urls[0])
+                elif tidal_urls:
+                    for u, d in entries:
+                        if 'tidal.com/track/' in u:
+                            disp_map[u] = d
+                            queued_lines.append(u)
+
+                if len(other_entries) > 1 and orig_svc in ('Spotify', 'YouTube Music', 'Bandcamp', 'SoundCloud'):
+                    other_urls_set = {u for u, _ in other_entries}
+                    sel_dicts = [dict(tr) for tr in all_tracks if str(tr.get('url') or '').strip() in other_urls_set]
+                    first_other = other_entries[0][0]
+                    self._pending_web_batch = {'key': first_other, 'svc': orig_svc, 'title': btitle, 'tracks': sel_dicts}
+                    disp_map[first_other] = f'{btitle} ({len(sel_dicts)} faixas)'
+                    queued_lines.append(first_other)
+                else:
+                    for u, d in other_entries:
+                        disp_map[u] = d
+                        queued_lines.append(u)
+
+                self._queued_display_names = disp_map
+                self.links.setPlainText('\n'.join(queued_lines))
+                self.add_jobs()
+        finally:
+            dlg.deleteLater()
 
     def download_from_omnibar(self):
         text = self.omni_input.text().strip()
@@ -3019,6 +3088,8 @@ class MainWindow(QMainWindow):
             self._queued_display_names = {}
             pending_batch = getattr(self, '_pending_tidal_batch', None)
             self._pending_tidal_batch = None
+            pending_web_batch = getattr(self, '_pending_web_batch', None)
+            self._pending_web_batch = None
             if not hasattr(self, '_batch_payloads'):
                 self._batch_payloads = {}
 
@@ -3042,6 +3113,14 @@ class MainWindow(QMainWindow):
                     disp = f"{pending_batch['title']} ({len(b_urls)} faixas)"
                     valid_items.append(('TIDAL', b_urls[0], disp, {'urls': b_urls, 'title': pending_batch['title']}))
                     continue
+                if pending_web_batch and raw == pending_web_batch.get('key'):
+                    w_tracks = list(pending_web_batch.get('tracks') or [])
+                    w_svc = pending_web_batch.get('svc') or 'Spotify'
+                    w_title = pending_web_batch.get('title') or w_svc
+                    if w_tracks:
+                        disp = f'{w_title} ({len(w_tracks)} faixas)'
+                        valid_items.append((w_svc, raw, disp, {'tracks': w_tracks, 'title': w_title}))
+                        continue
                 svc, data = can_submit_url(raw, lossless_only=(self.download_policy.currentData() == 'flac'))
                 if not svc:
                     invalid.append(raw + ': ' + data)
@@ -3250,8 +3329,9 @@ class MainWindow(QMainWindow):
                 cfg = {
                     'svc': svc,
                     'url': url,
-                    'batch_urls': batch_meta['urls'] if batch_meta else None,
-                    'batch_title': batch_meta['title'] if batch_meta else '',
+                    'batch_urls': batch_meta.get('urls') if batch_meta else None,
+                    'batch_tracks': batch_meta.get('tracks') if batch_meta else None,
+                    'batch_title': batch_meta.get('title', '') if batch_meta else '',
                     'display_name': disp,
                     'target_dir': target_dir,
                     'staging_dir': staging_dir,
@@ -3729,9 +3809,9 @@ class MainWindow(QMainWindow):
             w = job.get('worker')
             if w is not None:
                 w.abort_process_tree()
-                w.wait(1200)
+                w.wait(4000)
         for w in list(self._finishing_workers) + list(self.bg_workers):
-            w.wait(1200)
+            w.wait(4000)
         self._drain_log_queue()
         log_perf('CLEAN_EXIT')
         super().closeEvent(event)
@@ -3794,8 +3874,9 @@ def _install_crash_logger():
 
 
 def _run_frozen_tidal_verification(qa: QApplication, win: MainWindow) -> int:
-    """Exercise preview + batch NativeDownloadWorker inside frozen/live EXE and exit cleanly."""
+    """Exercise PlaylistPreviewDialog, concurrent TIDAL batch, and Spotify->TIDAL v2 matching inside EXE."""
     import tempfile
+    from PySide6.QtWidgets import QDialog
     url = 'https://tidal.com/playlist/db009366-48f6-42f6-a42d-99b16c862568'
     tmp_dir = Path(tempfile.mkdtemp(prefix='mlm_verify_frozen_'))
     try:
@@ -3803,34 +3884,48 @@ def _run_frozen_tidal_verification(qa: QApplication, win: MainWindow) -> int:
         if not tinfo.get('connected'):
             print('VERIFY_ERROR: no TIDAL token configured on host')
             return 3
-        prev = fetch_playlist_preview(
-            url,
-            tidal_token=tinfo.get('token', ''),
-            country_code=tinfo.get('country_code', 'BR'),
-        )
-        tracks = prev.get('tracks') or []
-        track_urls = [t['url'] for t in tracks[:4] if t.get('url')]
-        if not track_urls:
-            print('VERIFY_ERROR: no track URLs loaded from playlist preview')
+        win.showMinimized()
+        dlg = PlaylistPreviewDialog(win, url)
+        def poll_dlg():
+            if dlg.dl_sel_btn.isEnabled() and not dlg._workers:
+                dlg._confirm()
+            elif dlg.isVisible():
+                QTimer.singleShot(100, poll_dlg)
+        QTimer.singleShot(100, poll_dlg)
+        res_dlg = dlg.exec()
+        for w in list(getattr(dlg, '_workers', ())):
+            w.wait(2000)
+        tracks = list(getattr(dlg, 'tracks', []) or [])
+        sel_urls = list(getattr(dlg, 'selected_urls', []) or [])
+        p_title = getattr(dlg, 'preview_title', 'Tudao') or 'Tudao'
+        dlg.deleteLater()
+        if res_dlg != QDialog.Accepted or not sel_urls:
+            print('VERIFY_ERROR: preview dialog did not load/accept tracks')
             return 2
+
+        track_urls = sel_urls[:16]
         win.path_box.setText(str(tmp_dir))
         win.download_policy.setCurrentIndex(max(0, win.download_policy.findData('auto')))
         win.quality.setCurrentIndex(max(0, win.quality.findData('max')))
         win.concurrent_combo.setCurrentIndex(max(0, win.concurrent_combo.findData(4)))
-        win._pending_tidal_batch = {'key': track_urls[0], 'title': prev.get('title') or 'Tudao', 'urls': track_urls}
-        win._queued_display_names = {track_urls[0]: f"{prev.get('title') or 'Tudao'} ({len(track_urls)} faixas)"}
+        win._pending_tidal_batch = {'key': track_urls[0], 'title': p_title, 'urls': track_urls}
+        win._queued_display_names = {track_urls[0]: f'{p_title} ({len(track_urls)} faixas)'}
         win.links.setPlainText(track_urls[0])
         win.add_jobs()
-        deadline = time.monotonic() + 45.0
+        deadline = time.monotonic() + 50.0
         while time.monotonic() < deadline:
             qa.processEvents()
             win._drain_log_queue()
             if not win.active_jobs and not win.queue:
                 break
             time.sleep(0.05)
+
         flacs = list(tmp_dir.rglob('*.flac'))
-        print(f'VERIFY_FROZEN_TIDAL tracks_preview={len(tracks)} batch={len(track_urls)} downloaded_flac={len(flacs)}')
-        return 0 if flacs else 4
+        sp_prev = fetch_playlist_preview('https://open.spotify.com/playlist/6lUszg6R0pKgphRnQDKkUB')
+        sp_sample = (sp_prev.get('tracks') or [])[:12]
+        _, sp_matched = match_tracks_to_tidal_flac(sp_sample, tinfo.get('token', ''), tinfo.get('country_code', 'BR'))
+        print(f'VERIFY_FROZEN_TIDAL tracks_preview={len(tracks)} batch={len(track_urls)} downloaded_flac={len(flacs)} spotify_matched={sp_matched}/{len(sp_sample)}')
+        return 0 if (flacs and sp_matched >= 10) else 4
     finally:
         try:
             win.close()

@@ -8,6 +8,7 @@ import re
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
 from typing import Callable
 from urllib.parse import urlsplit
 
@@ -15,7 +16,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from flac_matcher import norm
-from audio_engine import log_perf, make_pooled_session, rank_tidal_candidates
+from audio_engine import log_perf, make_pooled_session, rank_tidal_candidates, search_tidal_v2_tracks
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 _SAFE_RE = re.compile(r'[\\/:*?"<>|]+')
@@ -63,6 +64,25 @@ def _try_flac_stream_pair(apis: list, track_id, want_hires: bool):
     return best_non_flac, last_err
 
 
+def _dict_to_track_ns(d: dict):
+    art = d.get('artist') or ((d.get('artists') or [{}])[0] if d.get('artists') else {})
+    alb = d.get('album') or {}
+    mm = d.get('mediaMetadata') or {}
+    return SimpleNamespace(
+        id=d.get('id'),
+        title=d.get('title') or '',
+        version=d.get('version') or '',
+        duration=d.get('duration') or 0,
+        isrc=d.get('isrc') or '',
+        audioQuality=d.get('audioQuality') or '',
+        artist=SimpleNamespace(name=art.get('name') or ''),
+        artists=[SimpleNamespace(name=a.get('name') or '') for a in (d.get('artists') or []) if isinstance(a, dict)],
+        album=SimpleNamespace(title=alb.get('title') or '', cover=alb.get('cover') or ''),
+        mediaMetadata=SimpleNamespace(tags=list(mm.get('tags') or [])),
+        trackNumber=d.get('trackNumber') or 0,
+    )
+
+
 def _fetch_best_tidal_stream(api, tr, tidal_q: str, on_log=None, secondary_api=None):
     """Fetch highest genuine FLAC stream (Hi-Res > 16-bit), checking companion tokens and TIDAL catalog releases."""
     want_flac = tidal_q in _FLAC_QUALITIES
@@ -84,8 +104,13 @@ def _fetch_best_tidal_stream(api, tr, tidal_q: str, on_log=None, secondary_api=N
     q_str = f'{art_name} {tr_title}'.strip()
     if q_str:
         try:
-            search_res = api.getSearch(q_str)
-            items = list(getattr(getattr(search_res, 'tracks', None), 'items', None) or [])
+            tok = getattr(api, '_auth_token', '')
+            if tok and isinstance(getattr(api, 'session', None), _NoCacheSession):
+                raw_items = search_tidal_v2_tracks(q_str, tok, country_code=getattr(api, 'country_code', 'BR'), limit=25, timeout=8)
+                items = [_dict_to_track_ns(it) for it in raw_items if it.get('id')]
+            else:
+                search_res = api.getSearch(q_str)
+                items = list(getattr(getattr(search_res, 'tracks', None), 'items', None) or [])
             ranked = rank_tidal_candidates(
                 items, tr_title, art_name, duration_s=tr_dur, isrc=tr_isrc, exclude_id=tr.id
             )
@@ -201,22 +226,50 @@ def _ytdlp_fallback_search(query: str, out_dir: Path, filename_stem: Path, ffmpe
 
 
 class _NoCacheSession(requests.Session):
-    """Thread-safe pooled HTTP session compatible with tiddl's `expire_after` kwarg and `from_cache`."""
+    """Per-thread isolated HTTP session compatible with tiddl's `expire_after` kwarg and `from_cache`."""
+
+    def __init__(self):
+        super().__init__()
+        self._tls = threading.local()
+        self._tls_lock = threading.Lock()
+        self._owned_sessions: list[requests.Session] = []
+
+    def _get_worker_session(self) -> requests.Session:
+        s = getattr(self._tls, 'session', None)
+        if s is None:
+            s = make_pooled_session(4)
+            s.headers.update(self.headers)
+            self._tls.session = s
+            with self._tls_lock:
+                self._owned_sessions.append(s)
+        return s
 
     def request(self, method, url, *args, **kwargs):
         kwargs.pop('expire_after', None)
-        resp = super().request(method, url, *args, **kwargs)
+        resp = self._get_worker_session().request(method, url, *args, **kwargs)
         resp.from_cache = False
         return resp
 
+    def close(self):
+        with self._tls_lock:
+            owned = list(self._owned_sessions)
+            self._owned_sessions.clear()
+        for s in owned:
+            try:
+                s.close()
+            except Exception:
+                pass
+        super().close()
+
 
 def _make_tidal_api(token: str, user_id: str, country_code: str):
-    """Instantiate TidalApi directly with shared-TLS pooled session (zero SQLite CachedSession locks)."""
+    """Instantiate TidalApi directly with per-thread TLS pooled sessions (zero shared Session/CookieJar races)."""
     from tiddl.api import TidalApi
     api = TidalApi.__new__(TidalApi)
     api.user_id = str(user_id or '')
     api.country_code = (country_code or 'BR').upper()
-    sess = make_pooled_session(16, _NoCacheSession)
+    api._auth_token = token
+    sess = make_pooled_session(8, _NoCacheSession)
     sess.headers.update({'Authorization': f'Bearer {token}', 'Accept': 'application/json'})
     api.session = sess
     return api
@@ -334,7 +387,18 @@ def download_tidal_resource_native(
     if on_progress:
         on_progress({'title': resource_title, 'cur': 0, 'total': total, 'pct': 0, 'track': '', 'speed': ''})
 
-    session = make_pooled_session(16)
+    cdn_tls = threading.local()
+    cdn_lock = threading.Lock()
+    cdn_sessions: list[requests.Session] = []
+
+    def get_cdn_session() -> requests.Session:
+        s = getattr(cdn_tls, 'session', None)
+        if s is None:
+            s = make_pooled_session(4)
+            cdn_tls.session = s
+            with cdn_lock:
+                cdn_sessions.append(s)
+        return s
 
     lock = threading.Lock()
     done_cnt = 0
@@ -351,7 +415,7 @@ def download_tidal_resource_native(
                 return cover_cache[cover_uuid]
         try:
             cov_url = f'https://resources.tidal.com/images/{cover_uuid.replace("-", "/")}/1280x1280.jpg'
-            rc = session.get(cov_url, timeout=12)
+            rc = get_cdn_session().get(cov_url, timeout=12)
             data = rc.content if rc.status_code == 200 else b''
         except Exception:
             data = b''
@@ -391,7 +455,7 @@ def download_tidal_resource_native(
             for u in urls:
                 if not _wait_if_paused(pause_ev, cancel_ev):
                     return
-                r = session.get(u, timeout=25)
+                r = get_cdn_session().get(u, timeout=25)
                 r.raise_for_status()
                 raw_bytes.extend(r.content)
             elapsed = max(0.01, time.perf_counter() - t0)
@@ -466,18 +530,19 @@ def download_tidal_resource_native(
 
     workers = max(1, min(int(threads or 8), 8))
     work_items = track_ids_todo if track_ids_todo else tracks
+    pool = ThreadPoolExecutor(max_workers=workers)
     try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(process_one, idx, it) for idx, it in enumerate(work_items, start=1)]
-            for fut in as_completed(futs):
-                if cancel_ev.is_set():
-                    break
-                try:
-                    fut.result()
-                except Exception:
-                    pass
+        futs = [pool.submit(process_one, idx, it) for idx, it in enumerate(work_items, start=1)]
+        for fut in as_completed(futs):
+            if cancel_ev.is_set():
+                break
+            try:
+                fut.result()
+            except Exception:
+                pass
     finally:
-        for obj in (session, getattr(api, 'session', None), getattr(secondary_api, 'session', None)):
+        pool.shutdown(wait=not cancel_ev.is_set(), cancel_futures=True)
+        for obj in [*cdn_sessions, getattr(api, 'session', None), getattr(secondary_api, 'session', None)]:
             if obj is not None:
                 try:
                     obj.close()

@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
@@ -67,10 +68,11 @@ def get_shared_ssl_context():
 
 
 class SharedTLSAdapter(HTTPAdapter):
-    """HTTPAdapter using a pre-initialized SSLContext so threads never race inside ssl_wrap_socket."""
+    """HTTPAdapter using a per-adapter initialized SSLContext (prevents concurrent OpenSSL state races)."""
 
     def init_poolmanager(self, *args, **kwargs):
-        kwargs['ssl_context'] = get_shared_ssl_context()
+        with _SSL_LOCK:
+            kwargs['ssl_context'] = ssl.create_default_context(cafile=certifi.where())
         return super().init_poolmanager(*args, **kwargs)
 
     def cert_verify(self, conn, url, verify, cert):
@@ -712,6 +714,33 @@ def _candidate_field(c, name: str, default=None):
     return c.get(name, default) if isinstance(c, dict) else getattr(c, name, default)
 
 
+def _candidate_artist_names(c) -> list[str]:
+    names: list[str] = []
+    c_art = _candidate_field(c, 'artist')
+    if c_art is not None:
+        n = str(_candidate_field(c_art, 'name') or '').strip()
+        if n:
+            names.append(n)
+    c_arts = _candidate_field(c, 'artists') or []
+    for a in c_arts:
+        n = str(_candidate_field(a, 'name') or '').strip()
+        if n and n not in names:
+            names.append(n)
+    return names
+
+
+def _strip_chained_suffixes(text: str) -> str:
+    cur = (text or '').strip()
+    for _ in range(4):
+        nxt = _BASE_SUFFIX_RE.sub('', cur).strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    cur = re.sub(r'\s*\((?:with|feat\.?|ft\.?)[^)]*\)\s*', ' ', cur, flags=re.I).strip()
+    cur = re.sub(r'\s*-\s*From\s+"[^"]*"\s*$', '', cur, flags=re.I).strip()
+    return cur
+
+
 def _candidate_quality_rank(c) -> int:
     """Rank TIDAL track releases: 0=HI_RES_LOSSLESS, 1=LOSSLESS, 2=other."""
     mm = _candidate_field(c, 'mediaMetadata')
@@ -743,7 +772,8 @@ def rank_tidal_candidates(candidates: list, title: str, artist: str = '', durati
     """Return matching TIDAL track candidates ordered highest lossless quality first (Hi-Res > 16-bit)."""
     isrc_u = (isrc or '').strip().upper()
     t_exact = norm(title)
-    t_base = norm(_BASE_SUFFIX_RE.sub('', title or ''))
+    t_base = norm(_strip_chained_suffixes(title or ''))
+    t_core = norm(re.split(r'\s+-\s+', _strip_chained_suffixes(title or ''), maxsplit=1)[0])
     pool = [c for c in candidates if exclude_id is None or _candidate_field(c, 'id') != exclude_id]
     pool.sort(key=_candidate_quality_rank)
 
@@ -761,25 +791,32 @@ def rank_tidal_candidates(candidates: list, title: str, artist: str = '', durati
             if str(_candidate_field(c, 'isrc') or '').strip().upper() == isrc_u:
                 add(c)
 
-    if t_exact or t_base:
-        for strict_title in (True, False):
+    if t_exact or t_base or t_core:
+        for mode in ('exact', 'base', 'core'):
             for c in pool:
                 ct_raw = str(_candidate_field(c, 'title') or '')
+                c_ver = str(_candidate_field(c, 'version') or '').strip()
+                ct_full = f'{ct_raw} - {c_ver}' if c_ver and c_ver.lower() not in ct_raw.lower() else ct_raw
                 c_alb_obj = _candidate_field(c, 'album')
                 c_alb_raw = str(_candidate_field(c_alb_obj, 'title') or '') if c_alb_obj is not None else ''
                 if _variant_mismatch(title, ct_raw) or _variant_mismatch(title, c_alb_raw):
                     continue
                 ct = norm(ct_raw)
-                ct_base = norm(_BASE_SUFFIX_RE.sub('', ct_raw))
-                title_ok = (ct == t_exact) if strict_title else (ct_base == t_base and bool(t_base))
+                ct_full_n = norm(ct_full)
+                ct_base = norm(_strip_chained_suffixes(ct_raw))
+                if mode == 'exact':
+                    title_ok = ct == t_exact or ct_full_n == t_exact
+                elif mode == 'base':
+                    title_ok = bool(t_base) and (ct == t_base or ct_base == t_base)
+                else:
+                    title_ok = bool(t_core) and (ct == t_core or ct_base == t_core)
                 if not title_ok:
                     continue
-                c_art_obj = _candidate_field(c, 'artist')
-                c_art = str(_candidate_field(c_art_obj, 'name') or '') if c_art_obj is not None else ''
-                if not _artist_matches(artist, c_art):
+                cand_names = _candidate_artist_names(c)
+                if cand_names and not any(_artist_matches(artist, cn) for cn in cand_names):
                     continue
                 c_dur = int(_candidate_field(c, 'duration') or 0)
-                max_delta = 18 if strict_title else 8
+                max_delta = 18 if mode == 'exact' else (8 if mode == 'base' else 4)
                 if duration_s == 0 or c_dur == 0 or abs(duration_s - c_dur) <= max_delta:
                     add(c)
     matches.sort(key=lambda c: (
@@ -790,8 +827,45 @@ def rank_tidal_candidates(candidates: list, title: str, artist: str = '', durati
     return matches
 
 
+_TIDAL_V2_COOLDOWN_LOCK = threading.Lock()
+_TIDAL_V2_COOLDOWN_UNTIL = 0.0
+
+
+def search_tidal_v2_tracks(query: str, tidal_token: str, country_code: str = 'BR',
+                           limit: int = 25, timeout: int = 8) -> list[dict]:
+    """Search TIDAL tracks via v2/search with per-thread pooled TLS and adaptive 429 cooldown."""
+    global _TIDAL_V2_COOLDOWN_UNTIL
+    q_clean = (query or '').strip()
+    if not q_clean or not tidal_token:
+        return []
+    cc = (country_code or 'BR').strip().upper()
+    url = f'https://api.tidal.com/v2/search/?query={quote(q_clean)}&limit={int(limit)}&countryCode={cc}&types=TRACKS'
+    sess = _get_pooled_session()
+    headers = {'Authorization': f'Bearer {tidal_token}', 'Accept': 'application/json'}
+    for attempt in range(4):
+        wait_for = _TIDAL_V2_COOLDOWN_UNTIL - time.monotonic()
+        if wait_for > 0:
+            time.sleep(min(wait_for, 12.0))
+        resp = sess.get(url, headers=headers, timeout=timeout)
+        if resp.status_code == 429:
+            ra_raw = resp.headers.get('Retry-After') or '0'
+            try:
+                ra = float(ra_raw)
+            except ValueError:
+                ra = 0.0
+            pause = min(15.0, max(2.0 * (attempt + 1), ra if 0 < ra < 20 else 0.0))
+            with _TIDAL_V2_COOLDOWN_LOCK:
+                _TIDAL_V2_COOLDOWN_UNTIL = max(_TIDAL_V2_COOLDOWN_UNTIL, time.monotonic() + pause)
+            continue
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        return list((data.get('tracks') or {}).get('items') or [])
+    return []
+
+
 def match_tracks_to_tidal_flac(tracks: list[dict], tidal_token: str, country_code: str = 'BR') -> tuple[list[dict], int]:
-    """Match Spotify/Web tracks to highest-resolution TIDAL lossless FLAC releases concurrently."""
+    """Match Spotify/Web tracks to highest-resolution TIDAL lossless FLAC releases via TIDAL v2 search."""
     if not tidal_token:
         raise ValueError('Token TIDAL necessário para buscar equivalentes FLAC.')
     cc = (country_code or 'BR').strip().upper()
@@ -805,17 +879,22 @@ def match_tracks_to_tidal_flac(tracks: list[dict], tidal_token: str, country_cod
         artist_s = str(copy.get('artist') or '')
         dur = int(copy.get('duration_s') or 0)
         primary_art = re.split(r',|&|feat\.?|ft\.?', artist_s, flags=re.I)[0].strip()
-        base_title = _BASE_SUFFIX_RE.sub('', title_s).strip()
+        base_title = _strip_chained_suffixes(title_s)
+        core_title = re.split(r'\s+-\s+', base_title, maxsplit=1)[0].strip()
         queries = []
-        for q in (f'{artist_s} {title_s}'.strip(), f'{primary_art} {base_title}'.strip()):
+        for q in (
+            f'{primary_art} {base_title}'.strip(),
+            f'{artist_s} {title_s}'.strip(),
+            f'{primary_art} {core_title}'.strip(),
+        ):
             if q and q not in queries:
                 queries.append(q)
 
         found = None
         for q_str in queries:
             try:
-                res = _tidal_get_json(f'search/tracks?query={quote(q_str)}&limit=25&countryCode={cc}', tidal_token, timeout=8)
-                ranked = rank_tidal_candidates(res.get('items') or [], title_s, artist_s, duration_s=dur, isrc=isrc)
+                items = search_tidal_v2_tracks(q_str, tidal_token, country_code=cc, limit=25, timeout=8)
+                ranked = rank_tidal_candidates(items, title_s, artist_s, duration_s=dur, isrc=isrc)
                 if ranked:
                     found = ranked[0]
                     break
@@ -832,7 +911,7 @@ def match_tracks_to_tidal_flac(tracks: list[dict], tidal_token: str, country_cod
     if len(tracks) <= 1:
         out = [match_one(t) for t in tracks]
     else:
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             out = list(pool.map(match_one, tracks))
     matched_count = sum(1 for c in out if c.get('matched_tidal'))
     return out, matched_count
