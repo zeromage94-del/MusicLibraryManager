@@ -380,14 +380,15 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
 
     if svc == 'Spotify':
         fast = _fetch_spotify_embed_preview(ident)
-        # Embed caps playlists at 100 tracks; if playlist hits 100 tracks and spotdl is available, try full fetch (25s timeout).
-        if fast and fast.get('tracks') and len(fast['tracks']) < 100:
+        if fast and fast.get('tracks'):
+            if len(fast['tracks']) >= 100:
+                fast['note'] = 'O embed público do Spotify retorna até 100 faixas por playlist sem login (limitação da API do Spotify).'
             return fast
         if spotdl_bin:
             try:
                 with tempfile.TemporaryDirectory() as tmp:
                     meta_file = Path(tmp) / 'meta.spotdl'
-                    songs = export_spotify_playlist(ident, spotdl_bin, meta_file, timeout=25)
+                    songs = export_spotify_playlist(ident, spotdl_bin, meta_file, timeout=12)
                     if songs:
                         tracks = []
                         for idx, s in enumerate(songs, start=1):
@@ -401,11 +402,9 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
                                 'quality': 'Spotify HQ (ou TIDAL FLAC)',
                                 'url': s.url or ident,
                             })
-                        return {'title': f'{(fast or {}).get("title") or "Spotify"} ({len(tracks)} faixas)', 'source': 'Spotify', 'tracks': tracks}
+                        return {'title': f'Spotify ({len(tracks)} faixas)', 'source': 'Spotify', 'tracks': tracks}
             except Exception:
                 pass
-        if fast and fast.get('tracks'):
-            return fast
         raise ValueError('Não foi possível ler a playlist do Spotify (verifique se o link é público).')
 
     if ytdlp_bin:

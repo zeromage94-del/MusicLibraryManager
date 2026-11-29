@@ -1423,6 +1423,8 @@ class PlaylistPreviewDialog(QDialog):
             self.tracks = data.get('tracks') or []
             src = data.get('source') or ''
             self.header_lbl.setText(f'{data.get("title") or src} • {len(self.tracks)} faixa(s)')
+            if data.get('note'):
+                self.status_lbl.setText(str(data['note']))
             self.match_tidal_btn.setVisible(src != 'TIDAL' and bool(tok))
             self._populate()
             self.dl_sel_btn.setEnabled(bool(self.tracks))
