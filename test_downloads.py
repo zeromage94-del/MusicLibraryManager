@@ -860,6 +860,64 @@ class DownloadConfigAndCliTests(unittest.TestCase):
         finally:
             api.session.close()
 
+    def test_cover_art_watch_mp3_poweramp_m3u8_and_curation(self):
+        import audio_engine
+        from mutagen.flac import Picture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flac_p = root / 'Artist - Track.flac'
+            sf.write(str(flac_p), np.zeros((22050, 2)), 44100, subtype='PCM_16', format='FLAC')
+            fl = FLAC(flac_p)
+            pic = Picture()
+            pic.type = 3
+            pic.mime = 'image/jpeg'
+            pic.data = b'\xff\xd8\xff\xe0FAKEJPEG'
+            fl.add_picture(pic)
+            fl.save()
+
+            cov = audio_engine.extract_embedded_cover_bytes(flac_p)
+            self.assertEqual(cov, b'\xff\xd8\xff\xe0FAKEJPEG')
+
+            m3u = audio_engine.write_poweramp_m3u8([flac_p], 'Tudao', root)
+            self.assertTrue(m3u.is_file())
+            txt = m3u.read_text(encoding='utf-8')
+            self.assertIn('#EXTM3U', txt)
+            self.assertIn('Artist - Track.flac', txt)
+
+            ffmpeg_bin = mlm_app.executable('ffmpeg')
+            if ffmpeg_bin:
+                mp3_dir = root / 'watch_mp3'
+                mp3s = audio_engine.export_compact_copy([flac_p], mp3_dir, codec='mp3', bitrate='256k', ffmpeg_bin=ffmpeg_bin)
+                self.assertEqual(len(mp3s), 1)
+                self.assertEqual(mp3s[0].suffix.lower(), '.mp3')
+
+            self.assertIn('mp3_watch', mlm_app.SPOTIFY_QUALITIES)
+
+            # Mocked TIDAL curation radio returns non-duplicate tracks
+            class FakeResp:
+                def __init__(self, status_code, payload):
+                    self.status_code = status_code
+                    self._p = payload
+                def json(self):
+                    return self._p
+
+            class FakeSess:
+                def get(self, url, headers=None, timeout=8):
+                    return FakeResp(200, {'items': [
+                        {'id': 111, 'title': 'Existing', 'artist': {'name': 'Seed'}, 'duration': 200, 'audioQuality': 'LOSSLESS'},
+                        {'id': 222, 'title': 'Recommended Song', 'artist': {'name': 'Similar Artist'}, 'album': {'title': 'Alb', 'cover': 'a-b-c'}, 'duration': 210, 'audioQuality': 'HI_RES_LOSSLESS'},
+                    ]})
+
+            with patch.object(audio_engine, '_get_pooled_session', return_value=FakeSess()):
+                sugg = audio_engine.fetch_similar_tracks_for_seeds(
+                    [{'title': 'Existing', 'artist': 'Seed', 'url': 'https://tidal.com/track/111'}],
+                    'tok', 'BR', limit=10,
+                )
+            self.assertEqual(len(sugg), 1)
+            self.assertEqual(sugg[0]['id'], '222')
+            self.assertEqual(sugg[0]['quality'], 'HI_RES_LOSSLESS')
+
 
 if __name__ == '__main__':
     unittest.main()

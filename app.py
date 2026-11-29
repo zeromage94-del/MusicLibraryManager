@@ -19,30 +19,44 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl, QThread, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QAbstractNativeEventFilter, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl, QThread, Signal
+from PySide6.QtGui import QDesktopServices, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QSlider, QStackedWidget, QTableWidget, QTableWidgetItem,
+    QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
+    QSlider, QStackedWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QHeaderView, QScrollArea, QAbstractItemView,
 )
 
 from audio_engine import (
     DownloadCache,
     apply_replaygain,
+    copy_files_to_mtp,
     copy_folder_to_device,
     export_compact_copy,
+    extract_embedded_cover_bytes,
     extract_lyrics_to_lrc,
     fetch_playlist_preview,
+    fetch_similar_tracks_for_seeds,
+    fetch_tidal_user_playlists,
+    list_mtp_subfolders,
+    list_mtp_targets,
     log_perf,
     match_tracks_to_tidal_flac,
     parse_progress_line,
+    search_tidal_v2_tracks,
     spectral_lossless_check,
+    write_poweramp_m3u8,
 )
 from playlist_api import can_submit_url
-from tidal_engine import download_tidal_resource_native, download_ytdlp_native, preload_engine_modules
+from tidal_engine import (
+    download_tidal_resource_native,
+    download_ytdlp_native,
+    fetch_tidal_online_stream_url,
+    preload_engine_modules,
+)
 
 APP = 'Music Library Manager'
 APP_ID = 'MusicLibraryManager'
@@ -60,6 +74,7 @@ SPOTIFY_QUALITIES = {
     'm4a_raw': ('m4a', 'disable', 'M4A / AAC Original (máxima qualidade sem recodificar)'),
     'opus_raw': ('opus', 'disable', 'Opus Original (máxima eficiência do YouTube Music)'),
     'mp3_320': ('mp3', '320k', 'MP3 320 kbps (compatível com qualquer aparelho)'),
+    'mp3_watch': ('mp3', '256k', '⌚ MP3 Relógio / Universal (256 kbps • Huawei Fit 5)'),
     'tidal_flac': ('m4a', 'disable', '💎 Converter p/ TIDAL FLAC (requer Token TIDAL)'),
 }
 
@@ -73,6 +88,7 @@ TAB_DOWNLOADS = 0
 TAB_HISTORY = 1
 TAB_LIBRARY = 2
 TAB_SETTINGS = 3
+TAB_EXPLORE = 4
 
 
 def normalize_tidal_url(url: str) -> str:
@@ -1109,47 +1125,51 @@ def clear_download_history(path: Path | None = None) -> None:
 
 
 QSS = '''
-QWidget { background: #121212; color: #ffffff; font-family: "Segoe UI"; font-size: 12px; }
+QWidget { background: #09090b; color: #f4f4f5; font-family: "Segoe UI"; font-size: 12px; }
 QMainWindow, QWidget#shell { background: #000000; }
-QFrame#topbar, QFrame#bottombar { background: #000000; border: none; }
-QFrame#sidebar, QFrame#mainstage, QFrame#rightpanel { background: #121212; border: 1px solid #1e1e1e; border-radius: 10px; }
-QFrame#card { background: #181818; border: 1px solid #262626; border-radius: 10px; }
-QFrame#hero { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #14532d, stop:0.55 #166534, stop:1 #113a24); border: 1px solid #1e7d45; border-radius: 12px; }
+QFrame#topbar, QFrame#bottombar { background: #050507; border-top: 1px solid #18181d; }
+QFrame#sidebar, QFrame#mainstage, QFrame#rightpanel { background: #0b0b0e; border: 1px solid #1b1b22; border-radius: 10px; }
+QFrame#card { background: #141418; border: 1px solid #22222a; border-radius: 10px; }
+QFrame#hero { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #0b242a, stop:0.55 #0e333c, stop:1 #09131a); border: 1px solid #155260; border-radius: 12px; }
 QFrame#hero QLabel, QFrame#hero QLineEdit { background: transparent; }
 QFrame#hero QLineEdit { background: rgba(0, 0, 0, 0.45); border: 1px solid rgba(255,255,255,0.2); border-radius: 18px; padding: 9px 14px; color: #ffffff; }
 QLabel { background: transparent; }
-QLabel#headline { font-size: 20px; font-weight: 800; color: #ffffff; }
-QLabel#sub { font-size: 12px; color: #b3b3b3; }
-QLabel#pill { background: #1f1f1f; border: 1px solid #2e2e2e; border-radius: 14px; padding: 5px 11px; color: #1ed760; font-weight: 600; }
+QLabel#headline { font-size: 21px; font-weight: 800; color: #ffffff; }
+QLabel#sub { font-size: 12px; color: #9ea0aa; }
+QLabel#pill { background: #102a30; border: 1px solid #195561; border-radius: 14px; padding: 5px 11px; color: #00e5ff; font-weight: 700; }
 QLabel#pillwarn { background: #261e12; border: 1px solid #6b4f1d; border-radius: 14px; padding: 5px 11px; color: #f6c96e; font-weight: 600; }
-QPushButton { border-radius: 16px; border: 1px solid #333333; background: #242424; color: #ffffff; padding: 8px 14px; font-weight: 600; }
-QPushButton:hover { background: #2f2f2f; border-color: #444444; }
-QPushButton:pressed { background: #3a3a3a; }
-QPushButton:disabled { color: #6a6a6a; background: #181818; }
-QPushButton#primary { background: #1ed760; border: 1px solid #1ed760; color: #000000; font-weight: 700; }
-QPushButton#primary:hover { background: #3be477; border-color: #3be477; }
-QPushButton#chip { border-radius: 14px; border: none; background: #232323; color: #e5e5e5; padding: 6px 12px; font-size: 12px; font-weight: 600; }
-QPushButton#chip:hover { background: #2e2e2e; }
-QPushButton#chip:checked { background: #ffffff; color: #000000; }
-QPushButton#side { text-align: left; border: none; border-radius: 8px; background: transparent; padding: 10px 12px; color: #b3b3b3; font-weight: 600; }
-QPushButton#side:hover { background: #1f1f1f; color: #ffffff; }
-QPushButton#side:checked { background: #282828; color: #1ed760; font-weight: 700; }
-QPushButton#navcircle { border-radius: 16px; border: none; background: #181818; color: #ffffff; min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px; padding: 0; font-size: 14px; font-weight: 700; }
-QPushButton#navcircle:hover { background: #282828; }
-QPushButton#navcircle:disabled { color: #555555; background: #101010; }
-QLineEdit#omnibar { background: #1f1f1f; border: 1px solid #2e2e2e; border-radius: 19px; padding: 9px 16px; color: #ffffff; font-size: 13px; }
-QLineEdit#omnibar:focus { border: 1px solid #ffffff; background: #262626; }
-QLabel#statvalue { color: #1ed760; font-size: 20px; font-weight: 800; }
-QLabel#statlabel { color: #b3b3b3; font-size: 11px; }
+QPushButton { border-radius: 16px; border: 1px solid #2a2a33; background: #1b1b21; color: #f4f4f5; padding: 8px 14px; font-weight: 600; }
+QPushButton:hover { background: #26262f; border-color: #3f3f4d; }
+QPushButton:pressed { background: #31313c; }
+QPushButton:disabled { color: #61616b; background: #141418; }
+QPushButton#primary { background: #00e5ff; border: 1px solid #00e5ff; color: #000000; font-weight: 800; }
+QPushButton#primary:hover { background: #52efff; border-color: #52efff; }
+QPushButton#chip { border-radius: 14px; border: 1px solid #262630; background: #17171d; color: #e4e4e7; padding: 6px 12px; font-size: 12px; font-weight: 600; }
+QPushButton#chip:hover { background: #24242d; border-color: #3a3a48; }
+QPushButton#chip:checked { background: #ffffff; color: #000000; border-color: #ffffff; }
+QPushButton#side { text-align: left; border: none; border-radius: 8px; background: transparent; padding: 10px 12px; color: #a1a1aa; font-weight: 600; }
+QPushButton#side:hover { background: #18181e; color: #ffffff; }
+QPushButton#side:checked { background: #1f1f27; color: #00e5ff; font-weight: 700; }
+QPushButton#navcircle { border-radius: 16px; border: none; background: #16161c; color: #ffffff; min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px; padding: 0; font-size: 14px; font-weight: 700; }
+QPushButton#navcircle:hover { background: #25252e; }
+QPushButton#navcircle:disabled { color: #52525b; background: #0e0e12; }
+QLineEdit#omnibar { background: #16161c; border: 1px solid #282832; border-radius: 19px; padding: 9px 16px; color: #ffffff; font-size: 13px; }
+QLineEdit#omnibar:focus { border: 1px solid #00e5ff; background: #1d1d25; }
+QLabel#statvalue { color: #00e5ff; font-size: 20px; font-weight: 800; }
+QLabel#statlabel { color: #9ea0aa; font-size: 11px; }
 QScrollArea { border:none; background:transparent; }
-QTableWidget::item:selected { background: #284b36; color: #ffffff; }
-QComboBox QAbstractItemView { background: #242424; selection-background-color: #1ed760; selection-color: #000000; }
-QLineEdit, QPlainTextEdit, QComboBox { background: #1a1a1a; border: 1px solid #303030; border-radius: 8px; padding: 8px 10px; selection-background-color: #1ed760; selection-color: #000000; color: #ffffff; }
+QListWidget { background: transparent; border: none; outline: none; }
+QListWidget::item { border-radius: 8px; padding: 7px 8px; color: #d4d4d8; }
+QListWidget::item:hover { background: #18181f; }
+QListWidget::item:selected { background: #122f36; color: #00e5ff; font-weight: 700; }
+QTableWidget::item:selected { background: #12333b; color: #00e5ff; }
+QComboBox QAbstractItemView { background: #1b1b22; selection-background-color: #00e5ff; selection-color: #000000; }
+QLineEdit, QPlainTextEdit, QComboBox { background: #141418; border: 1px solid #2a2a33; border-radius: 8px; padding: 8px 10px; selection-background-color: #00e5ff; selection-color: #000000; color: #ffffff; }
 QPlainTextEdit { font-family: 'Consolas'; font-size: 11px; }
-QTableWidget { background: #141414; alternate-background-color: #1a1a1a; border: 1px solid #262626; border-radius: 8px; gridline-color: #222222; }
-QHeaderView::section { background: #1c1c1c; padding: 8px; border: none; border-bottom: 1px solid #2e2e2e; font-weight: 700; color: #b3b3b3; }
-QProgressBar { background: #2a2a2a; border: 0; border-radius: 4px; height: 6px; }
-QProgressBar::chunk { background: #1ed760; border-radius: 4px; }
+QTableWidget { background: #0d0d10; alternate-background-color: #131318; border: 1px solid #202028; border-radius: 8px; gridline-color: #1b1b22; }
+QHeaderView::section { background: #141419; padding: 8px; border: none; border-bottom: 1px solid #24242d; font-weight: 700; color: #9ea0aa; }
+QProgressBar { background: #22222b; border: 0; border-radius: 4px; height: 6px; }
+QProgressBar::chunk { background: #00e5ff; border-radius: 4px; }
 QCheckBox { spacing: 9px; background: transparent; }
 '''
 
@@ -1725,6 +1745,295 @@ class PlaylistPreviewDialog(QDialog):
         self.accept()
 
 
+class _WindowsMediaKeyFilter(QAbstractNativeEventFilter):
+    """Handle global hardware keyboard media keys (Play/Pause, Next, Previous, Stop) on Windows."""
+
+    _HOTKEYS = {
+        9001: 0xB3,  # VK_MEDIA_PLAY_PAUSE
+        9002: 0xB0,  # VK_MEDIA_NEXT_TRACK
+        9003: 0xB1,  # VK_MEDIA_PREV_TRACK
+        9004: 0xB2,  # VK_MEDIA_STOP
+    }
+
+    def __init__(self, window: 'MainWindow'):
+        super().__init__()
+        self.window = window
+        self._registered: list[int] = []
+        self._hwnd: int = 0
+
+    def register(self, hwnd: int):
+        if os.name != 'nt' or not hwnd or self._registered:
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            self._hwnd = int(hwnd)
+            for hid, vk in self._HOTKEYS.items():
+                if user32.RegisterHotKey(self._hwnd, hid, 0, vk):
+                    self._registered.append(hid)
+        except Exception:
+            pass
+
+    def unregister(self):
+        if os.name != 'nt' or not self._hwnd or not self._registered:
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            for hid in self._registered:
+                user32.UnregisterHotKey(self._hwnd, hid)
+        except Exception:
+            pass
+        self._registered.clear()
+
+    def nativeEventFilter(self, eventType, message):
+        if os.name == 'nt' and bytes(eventType) == b'windows_generic_MSG':
+            try:
+                import ctypes
+                from ctypes import wintypes
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0312:  # WM_HOTKEY
+                    hid = int(msg.wParam)
+                    if hid == 9001:
+                        QTimer.singleShot(0, self.window._toggle_play_pause)
+                        return True, 0
+                    if hid == 9002:
+                        QTimer.singleShot(0, self.window._play_next_track)
+                        return True, 0
+                    if hid == 9003:
+                        QTimer.singleShot(0, self.window._play_prev_track)
+                        return True, 0
+                    if hid == 9004:
+                        QTimer.singleShot(0, self.window.player.stop)
+                        return True, 0
+            except Exception:
+                pass
+        return False, 0
+
+
+class SimilarTracksDialog(QDialog):
+    """Curated TIDAL similar tracks/artists prompt before downloading a playlist."""
+
+    def __init__(self, host: 'MainWindow', suggestions: list[dict]):
+        super().__init__(host)
+        self.suggestions = suggestions
+        self.selected_tracks: list[dict] = []
+        self.setWindowTitle('Curadoria TIDAL — Artistas e Músicas Parecidas')
+        self.resize(780, 480)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        hdr = QLabel('✨ Achei artistas e faixas parecidas que talvez você goste — posso adicionar ao download?')
+        hdr.setStyleSheet('font-size:15px; font-weight:800; color:#00e5ff;')
+        hdr.setWordWrap(True)
+        layout.addWidget(hdr)
+
+        sub = QLabel('Curadoria baseada no catálogo TIDAL para expandir sua playlist offline / Poweramp:')
+        sub.setObjectName('sub')
+        layout.addWidget(sub)
+
+        bar = QHBoxLayout()
+        chk_all = QCheckBox('Selecionar todas')
+        chk_all.setChecked(True)
+        chk_all.toggled.connect(self._toggle_all)
+        bar.addWidget(chk_all)
+        bar.addStretch()
+        layout.addLayout(bar)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(['✓', 'Faixa', 'Artista', 'Álbum', 'Qualidade'])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        for tr in suggestions:
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            chk.setCheckState(Qt.Checked)
+            chk.setData(Qt.UserRole, tr)
+            self.table.setItem(r, 0, chk)
+            self.table.setItem(r, 1, QTableWidgetItem(str(tr.get('title') or '')))
+            self.table.setItem(r, 2, QTableWidgetItem(str(tr.get('artist') or '')))
+            self.table.setItem(r, 3, QTableWidgetItem(str(tr.get('album') or '')))
+            self.table.setItem(r, 4, QTableWidgetItem(str(tr.get('quality') or 'LOSSLESS')))
+        layout.addWidget(self.table, stretch=1)
+
+        foot = QHBoxLayout()
+        b_skip = QPushButton('Pular sugestões')
+        b_skip.clicked.connect(self.reject)
+        b_add = QPushButton('✨ Adicionar Selecionadas ao Download')
+        b_add.setObjectName('primary')
+        b_add.clicked.connect(self._confirm)
+        foot.addStretch()
+        foot.addWidget(b_skip)
+        foot.addWidget(b_add)
+        layout.addLayout(foot)
+
+    def _toggle_all(self, checked: bool):
+        st = Qt.Checked if checked else Qt.Unchecked
+        for r in range(self.table.rowCount()):
+            self.table.item(r, 0).setCheckState(st)
+
+    def _confirm(self):
+        out = []
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 0)
+            if it and it.checkState() == Qt.Checked:
+                tr = it.data(Qt.UserRole)
+                if tr:
+                    out.append(tr)
+        self.selected_tracks = out
+        self.accept()
+
+
+class DeviceSendDialog(QDialog):
+    """Send library folder directly to MTP phone (e.g. Samsung S25+), USB drive, or Huawei Watch Fit 5 MP3."""
+
+    def __init__(self, host: 'MainWindow', src_dir: Path, files: list[Path]):
+        super().__init__(host)
+        self.host = host
+        self.src_dir = src_dir
+        self.files = files
+        self.mtp_targets: list[dict] = []
+        self.chosen_mode = 'mtp'  # 'mtp' | 'fs'
+        self.chosen_chain: list[str] = []
+        self.chosen_subfolder = ''
+        self.chosen_fs_dir = ''
+        self.chosen_format = 'orig'
+        self.create_m3u8 = True
+        self.setWindowTitle('📲 Enviar para Celular (S25 / MTP) • Poweramp • Relógio Fit 5')
+        self.resize(620, 460)
+        self._build()
+        self._reload_devices()
+
+    def _build(self):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        info = QLabel(f'Origem: <b>{self.src_dir.name}</b> ({len(self.files)} música(s))')
+        layout.addWidget(info)
+
+        self.rb_mtp = QRadioButton('📱 Celular Android / Dispositivo USB (MTP — ex.: S25+ de Felipe)')
+        self.rb_mtp.setChecked(True)
+        layout.addWidget(self.rb_mtp)
+
+        mtp_box = QFrame()
+        mtp_box.setObjectName('card')
+        ml = QGridLayout(mtp_box)
+        ml.setContentsMargins(10, 10, 10, 10)
+        ml.setSpacing(8)
+        ml.addWidget(QLabel('Dispositivo / Armazenamento:'), 0, 0)
+        self.dev_combo = QComboBox()
+        self.dev_combo.currentIndexChanged.connect(self._on_device_changed)
+        ml.addWidget(self.dev_combo, 0, 1)
+        ref_btn = QPushButton('🔄 Atualizar')
+        ref_btn.clicked.connect(self._reload_devices)
+        ml.addWidget(ref_btn, 0, 2)
+
+        ml.addWidget(QLabel('Pasta no Celular:'), 1, 0)
+        self.sub_combo = QComboBox()
+        ml.addWidget(self.sub_combo, 1, 1, 1, 2)
+
+        ml.addWidget(QLabel('Subpasta da playlist (opcional):'), 2, 0)
+        self.sub_name_input = QLineEdit(self.src_dir.name if self.src_dir.name.startswith('DOWNLOAD FEITO') else 'MusicLibraryManager')
+        self.sub_name_input.setPlaceholderText('Ex.: Tudao (deixe vazio para copiar direto em Music)')
+        ml.addWidget(self.sub_name_input, 2, 1, 1, 2)
+        layout.addWidget(mtp_box)
+
+        self.rb_fs = QRadioButton('📁 Pasta normal no PC / Pendrive / Cartão SD (com letra C:\\, D:\\, E:\\)')
+        layout.addWidget(self.rb_fs)
+        fs_row = QHBoxLayout()
+        self.fs_input = QLineEdit(str(self.host.settings.value('lastDeviceDir', str(Path.home()))))
+        fs_row.addWidget(self.fs_input, stretch=1)
+        fs_btn = QPushButton('Escolher Pasta...')
+        fs_btn.clicked.connect(self._pick_fs)
+        fs_row.addWidget(fs_btn)
+        layout.addLayout(fs_row)
+
+        fmt_row = QHBoxLayout()
+        fmt_row.addWidget(QLabel('Formato de envio:'))
+        self.fmt_combo = QComboBox()
+        self.fmt_combo.addItem('Manter originais (FLAC Hi-Res / M4A • ideal Poweramp)', 'orig')
+        self.fmt_combo.addItem('⌚ Converter p/ Relógio (MP3 256 kbps • Huawei Fit 5 / Universal)', 'mp3_watch')
+        self.fmt_combo.addItem('📱 Compactar p/ Celular (Opus 160 kbps • menor espaço)', 'opus')
+        fmt_row.addWidget(self.fmt_combo, stretch=1)
+        layout.addLayout(fmt_row)
+
+        self.m3u_chk = QCheckBox('🎧 Criar playlist .m3u8 (pronta para importar no Poweramp)')
+        self.m3u_chk.setChecked(True)
+        layout.addWidget(self.m3u_chk)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        b_cancel = QPushButton('Cancelar')
+        b_cancel.clicked.connect(self.reject)
+        b_send = QPushButton('📲 Enviar Agora')
+        b_send.setObjectName('primary')
+        b_send.clicked.connect(self._accept)
+        foot.addWidget(b_cancel)
+        foot.addWidget(b_send)
+        layout.addLayout(foot)
+
+    def _reload_devices(self):
+        self.dev_combo.blockSignals(True)
+        self.dev_combo.clear()
+        self.mtp_targets = list_mtp_targets()
+        if not self.mtp_targets:
+            self.dev_combo.addItem('Nenhum celular MTP detectado (desbloqueie e ative Transferência de arquivos)', [])
+            self.rb_fs.setChecked(True)
+        else:
+            for d in self.mtp_targets:
+                self.dev_combo.addItem(f'📱 {d["label"]}', d['chain'])
+            self.rb_mtp.setChecked(True)
+        self.dev_combo.blockSignals(False)
+        self._on_device_changed()
+
+    def _on_device_changed(self):
+        self.sub_combo.clear()
+        chain = self.dev_combo.currentData() or []
+        if not chain:
+            return
+        subs = list_mtp_subfolders(chain)
+        for s in subs:
+            self.sub_combo.addItem(s['name'], s['chain'])
+        mus_idx = self.sub_combo.findText('Music', Qt.MatchFixedString)
+        if mus_idx >= 0:
+            self.sub_combo.setCurrentIndex(mus_idx)
+        elif self.sub_combo.count() == 0:
+            self.sub_combo.addItem('(Raiz do armazenamento)', chain)
+
+    def _pick_fs(self):
+        d = QFileDialog.getExistingDirectory(self, 'Escolher pasta de destino', self.fs_input.text() or str(Path.home()))
+        if d:
+            self.fs_input.setText(d)
+            self.rb_fs.setChecked(True)
+
+    def _accept(self):
+        self.chosen_format = str(self.fmt_combo.currentData() or 'orig')
+        self.create_m3u8 = self.m3u_chk.isChecked()
+        if self.rb_mtp.isChecked():
+            chain = self.sub_combo.currentData() or self.dev_combo.currentData() or []
+            if not chain:
+                QMessageBox.warning(self, APP, 'Nenhum dispositivo MTP selecionado. Clique em Atualizar ou escolha uma pasta no PC.')
+                return
+            self.chosen_mode = 'mtp'
+            self.chosen_chain = list(chain)
+            self.chosen_subfolder = self.sub_name_input.text().strip()
+        else:
+            p = self.fs_input.text().strip()
+            if not p:
+                QMessageBox.warning(self, APP, 'Escolha uma pasta de destino.')
+                return
+            self.chosen_mode = 'fs'
+            self.chosen_fs_dir = p
+        self.accept()
+
+
 class NativeDownloadWorker(QThread):
     """Run TIDAL / yt-dlp / spotDL + post-processing off the UI thread with zero CMD windows."""
     progress_sig = Signal(int, dict)
@@ -1786,8 +2095,9 @@ class NativeDownloadWorker(QThread):
             else:
                 self.progress_sig.emit(self.row, d)
 
-        log_perf('JOB_START', row=self.row, svc=svc, batch=len(c.get('batch_urls') or []), url=url[:100])
-        fallback_q = 'm4a_raw' if c.get('spot_quality') == 'tidal_flac' else c.get('spot_quality', 'm4a_raw')
+        log_perf('JOB_START', row=self.row, svc=svc, batch=len(c.get('batch_urls') or c.get('batch_tracks') or []), url=url[:100])
+        fallback_q = 'mp3_watch' if c.get('spot_quality') == 'mp3_watch' else ('m4a_raw' if c.get('spot_quality') == 'tidal_flac' else c.get('spot_quality', 'm4a_raw'))
+        eff_tidal_q = 'high' if c.get('tidal_quality') == 'mp3_watch' else c.get('tidal_quality', 'max')
 
         def run_ytdlp(target_url: str, with_progress: bool = False):
             return download_ytdlp_native(
@@ -1811,7 +2121,7 @@ class NativeDownloadWorker(QThread):
                     user_id=c.get('tidal_uid', ''),
                     country_code=c.get('tidal_cc', 'BR'),
                     out_dir=staging_dir,
-                    quality=c.get('tidal_quality', 'max'),
+                    quality=eff_tidal_q,
                     covers=c.get('covers', True),
                     threads=c.get('threads', DEFAULT_THREADS),
                     rename_preset=c.get('preset', 'flat_artist'),
@@ -1893,7 +2203,7 @@ class NativeDownloadWorker(QThread):
                                     user_id=c.get('tidal_uid', ''),
                                     country_code=c.get('tidal_cc', 'BR'),
                                     out_dir=staging_dir,
-                                    quality=c.get('tidal_quality', 'max'),
+                                    quality=eff_tidal_q,
                                     covers=c.get('covers', True),
                                     threads=c.get('threads', DEFAULT_THREADS),
                                     rename_preset=c.get('preset', 'flat_artist'),
@@ -2026,6 +2336,21 @@ class NativeDownloadWorker(QThread):
                 audits.append(flac_audit(f))
             except Exception:
                 pass
+        if recent and c.get('tidal_quality') == 'mp3_watch' and svc == 'TIDAL' and ffmpeg_bin:
+            mp3_dir = target_dir / '.tmp_mp3_watch'
+            mp3s = export_compact_copy(recent, mp3_dir, codec='mp3', bitrate='256k', ffmpeg_bin=ffmpeg_bin)
+            if mp3s:
+                final_mp3s: list[Path] = []
+                for m in mp3s:
+                    dst_m = target_dir / m.name
+                    m.replace(dst_m)
+                    final_mp3s.append(dst_m)
+                for orig in recent:
+                    if orig.suffix.lower() != '.mp3':
+                        orig.unlink(missing_ok=True)
+                shutil.rmtree(mp3_dir, ignore_errors=True)
+                recent = final_mp3s
+                emit_log(f'  ⌚ {len(recent)} faixa(s) convertida(s) para MP3 256k (Huawei Fit 5 / Relógio).')
         if recent and c.get('do_compact') and ffmpeg_bin:
             comp_dir = target_dir / 'Compacto Opus (Celular)'
             comp = export_compact_copy(recent, comp_dir, codec='opus', bitrate='160k', ffmpeg_bin=ffmpeg_bin)
@@ -2184,8 +2509,8 @@ class MainWindow(QMainWindow):
         side.setSpacing(6)
 
         lib_head = QHBoxLayout()
-        title = QLabel('Sua Biblioteca')
-        title.setStyleSheet('font-size:14px; font-weight:800;')
+        title = QLabel('♦ TIDAL Hi-Fi')
+        title.setStyleSheet('font-size:15px; font-weight:900; color:#00e5ff; letter-spacing:0.4px;')
         lib_head.addWidget(title)
         lib_head.addStretch()
         tok_small = QPushButton('+ Token')
@@ -2198,8 +2523,9 @@ class MainWindow(QMainWindow):
         self.nav_indices: list[int] = []
         nav_items = [
             ('⬇  Baixar Músicas', TAB_DOWNLOADS),
-            ('🕒  Histórico', TAB_HISTORY),
+            ('🌐  Explorar TIDAL', TAB_EXPLORE),
             ('♫  Músicas Baixadas', TAB_LIBRARY),
+            ('🕒  Histórico', TAB_HISTORY),
             ('⚙  Configurações', TAB_SETTINGS),
         ]
         for label, tab_idx in nav_items:
@@ -2211,22 +2537,25 @@ class MainWindow(QMainWindow):
             self.nav_buttons.append(b)
             self.nav_indices.append(tab_idx)
 
+        pl_hdr = QLabel('TODAS AS PLAYLISTS')
+        pl_hdr.setStyleSheet('font-size:10px; font-weight:800; color:#71717a; margin-top:8px; padding-left:4px;')
+        side.addWidget(pl_hdr)
+        self.sidebar_playlists_list = QListWidget()
+        self.sidebar_playlists_list.setMaximumHeight(160)
+        self.sidebar_playlists_list.itemClicked.connect(self._on_sidebar_playlist_clicked)
+        side.addWidget(self.sidebar_playlists_list)
+
         side.addStretch()
         tip = QFrame()
         tip.setObjectName('card')
         tl = QVBoxLayout(tip)
         tl.setContentsMargins(10, 10, 10, 10)
-        tl.setSpacing(6)
-        tl.addWidget(QLabel('<b>FLAC Lossless</b>'))
-        t_flac = QLabel('TIDAL (com Token, até 24-bit/192 kHz), Qobuz, Deezer e Bandcamp.')
+        tl.setSpacing(5)
+        tl.addWidget(QLabel('<b>TIDAL + Offline Poweramp</b>'))
+        t_flac = QLabel('FLAC até 24-bit/192 kHz • MP3 256k p/ Huawei Fit 5 • Envio MTP S25+.')
         t_flac.setObjectName('sub')
         t_flac.setWordWrap(True)
         tl.addWidget(t_flac)
-        tl.addWidget(QLabel('<b>Normais (Sem login)</b>'))
-        t_hq = QLabel('Spotify, YouTube Music e SoundCloud em M4A/Opus/MP3 320k com capa.')
-        t_hq.setObjectName('sub')
-        t_hq.setWordWrap(True)
-        tl.addWidget(t_hq)
         side.addWidget(tip)
         body.addWidget(aside)
 
@@ -2251,16 +2580,17 @@ class MainWindow(QMainWindow):
         rp_hdr.setStyleSheet('font-size:13px; font-weight:800;')
         rp.addWidget(rp_hdr)
 
-        art_box = QFrame()
-        art_box.setFixedHeight(124)
-        art_box.setStyleSheet('background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #1d3b2a, stop:1 #16222f); border-radius:10px; border:1px solid #263238;')
-        al = QVBoxLayout(art_box)
+        self.art_box = QFrame()
+        self.art_box.setFixedHeight(164)
+        self.art_box.setStyleSheet('background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #0b242a, stop:1 #11131a); border-radius:10px; border:1px solid #1c3a44;')
+        al = QVBoxLayout(self.art_box)
+        al.setContentsMargins(4, 4, 4, 4)
         al.setAlignment(Qt.AlignCenter)
-        art_icon = QLabel('♫')
-        art_icon.setStyleSheet('font-size:38px; color:#1ed760;')
-        art_icon.setAlignment(Qt.AlignCenter)
-        al.addWidget(art_icon)
-        rp.addWidget(art_box)
+        self.art_cover_lbl = QLabel('♦')
+        self.art_cover_lbl.setStyleSheet('font-size:40px; color:#00e5ff;')
+        self.art_cover_lbl.setAlignment(Qt.AlignCenter)
+        al.addWidget(self.art_cover_lbl)
+        rp.addWidget(self.art_box)
 
         self.right_track_title = QLabel('Pronto para baixar')
         self.right_track_title.setStyleSheet('font-size:14px; font-weight:800;')
@@ -2318,13 +2648,19 @@ class MainWindow(QMainWindow):
 
         outer.addLayout(body, stretch=1)
 
-        # Bottom status bar
+        # Bottom TIDAL-inspired player + queue bar
         bottombar = QFrame()
         bottombar.setObjectName('bottombar')
-        bottombar.setFixedHeight(58)
+        bottombar.setFixedHeight(64)
         bb = QHBoxLayout(bottombar)
-        bb.setContentsMargins(10, 4, 10, 4)
+        bb.setContentsMargins(12, 4, 12, 4)
         bb.setSpacing(12)
+
+        self.bottom_art_thumb = QLabel('♦')
+        self.bottom_art_thumb.setFixedSize(44, 44)
+        self.bottom_art_thumb.setAlignment(Qt.AlignCenter)
+        self.bottom_art_thumb.setStyleSheet('background:#141418; border:1px solid #24242d; border-radius:6px; color:#00e5ff; font-size:18px;')
+        bb.addWidget(self.bottom_art_thumb)
 
         bl = QVBoxLayout()
         bl.setSpacing(1)
@@ -2340,6 +2676,18 @@ class MainWindow(QMainWindow):
         bc.setSpacing(4)
         bc_btns = QHBoxLayout()
         bc_btns.setAlignment(Qt.AlignCenter)
+        b_prev = QPushButton('⏮')
+        b_prev.setObjectName('navcircle')
+        b_prev.setToolTip('Faixa anterior (tecla Mídia Anterior)')
+        b_prev.clicked.connect(self._play_prev_track)
+        self.bottom_play_btn = QPushButton('▶')
+        self.bottom_play_btn.setObjectName('navcircle')
+        self.bottom_play_btn.setToolTip('Tocar / Pausar (tecla Play/Pause do teclado)')
+        self.bottom_play_btn.clicked.connect(self._toggle_play_pause)
+        b_next = QPushButton('⏭')
+        b_next.setObjectName('navcircle')
+        b_next.setToolTip('Próxima faixa (tecla Próxima Mídia)')
+        b_next.clicked.connect(self._play_next_track)
         self.bottom_speed_pill = QLabel(f'{DEFAULT_THREADS} conexões')
         self.bottom_speed_pill.setObjectName('sub')
         self.bottom_pause_btn = QPushButton('⏸ Pausar')
@@ -2351,6 +2699,10 @@ class MainWindow(QMainWindow):
         b_open = QPushButton('Abrir Pasta')
         b_open.setObjectName('chip')
         b_open.clicked.connect(self.open_folder)
+        bc_btns.addWidget(b_prev)
+        bc_btns.addWidget(self.bottom_play_btn)
+        bc_btns.addWidget(b_next)
+        bc_btns.addSpacing(8)
         bc_btns.addWidget(self.bottom_speed_pill)
         bc_btns.addWidget(self.bottom_pause_btn)
         bc_btns.addWidget(b_cancel)
@@ -2362,6 +2714,22 @@ class MainWindow(QMainWindow):
         self.bottom_progress.setFixedWidth(260)
         bc.addWidget(self.bottom_progress, alignment=Qt.AlignCenter)
         bb.addLayout(bc)
+
+        br = QHBoxLayout()
+        br.setSpacing(6)
+        vol_lbl = QLabel('🔊')
+        vol_lbl.setObjectName('sub')
+        self.bottom_vol_slider = QSlider(Qt.Horizontal)
+        self.bottom_vol_slider.setRange(0, 100)
+        self.bottom_vol_slider.setValue(85)
+        self.bottom_vol_slider.setFixedWidth(74)
+        self.bottom_vol_slider.valueChanged.connect(lambda v: self.audio_output.setVolume(v / 100.0))
+        self.bottom_quality_pill = QLabel('Hi-Fi Ready')
+        self.bottom_quality_pill.setObjectName('pill')
+        br.addWidget(vol_lbl)
+        br.addWidget(self.bottom_vol_slider)
+        br.addWidget(self.bottom_quality_pill)
+        bb.addLayout(br)
         outer.addWidget(bottombar)
 
         self.setCentralWidget(shell)
@@ -2370,8 +2738,18 @@ class MainWindow(QMainWindow):
         self._make_history()    # 1 TAB_HISTORY
         self._make_library()    # 2 TAB_LIBRARY
         self._make_settings()   # 3 TAB_SETTINGS
+        self._make_explore()    # 4 TAB_EXPLORE
         self._apply_responsive_wraps()
         self._switch(TAB_DOWNLOADS, record=False)
+
+        self._media_filter = _WindowsMediaKeyFilter(self)
+        qa_inst = QApplication.instance()
+        if qa_inst is not None:
+            qa_inst.installNativeEventFilter(self._media_filter)
+        QShortcut(QKeySequence(Qt.Key_MediaPlay), self, activated=self._toggle_play_pause)
+        QShortcut(QKeySequence(Qt.Key_MediaTogglePlayPause), self, activated=self._toggle_play_pause)
+        QShortcut(QKeySequence(Qt.Key_MediaNext), self, activated=self._play_next_track)
+        QShortcut(QKeySequence(Qt.Key_MediaPrevious), self, activated=self._play_prev_track)
 
     def _apply_responsive_wraps(self):
         for lbl in self.stack.findChildren(QLabel):
@@ -2503,6 +2881,7 @@ class MainWindow(QMainWindow):
         self.quality.addItem('FLAC Máxima Hi-Res: até 24-bit / 192 kHz (MAX)', 'max')
         self.quality.addItem('FLAC CD Lossless: 16-bit / 44,1 kHz (HIGH)', 'high')
         self.quality.addItem('AAC Alta Qualidade: 320 kbps (NORMAL)', 'normal')
+        self.quality.addItem('⌚ MP3 Relógio / Universal (256 kbps • Huawei Fit 5)', 'mp3_watch')
         self.quality.setCurrentIndex(int(self.settings.value('qualityIndex', 0)))
         self.quality.currentIndexChanged.connect(lambda: self.settings.setValue('qualityIndex', self.quality.currentIndex()))
         q_grid.addWidget(self.quality, 0, 1)
@@ -2577,6 +2956,11 @@ class MainWindow(QMainWindow):
         self.spotify_to_tidal_chk.setChecked(self.settings.value('spotifyToTidalFlac', 'false') == 'true')
         self.spotify_to_tidal_chk.toggled.connect(lambda ch: self.settings.setValue('spotifyToTidalFlac', 'true' if ch else 'false'))
         c.addWidget(self.spotify_to_tidal_chk)
+
+        self.suggest_similar_chk = QCheckBox('✨ Sugerir músicas e artistas parecidos (curadoria TIDAL) antes de baixar')
+        self.suggest_similar_chk.setChecked(self.settings.value('suggestSimilarTracks', 'true') == 'true')
+        self.suggest_similar_chk.toggled.connect(lambda ch: self.settings.setValue('suggestSimilarTracks', 'true' if ch else 'false'))
+        c.addWidget(self.suggest_similar_chk)
 
         opt_row = QHBoxLayout()
         self.preview_btn = QPushButton('🔍 Ver Faixas / Selecionar')
@@ -2711,15 +3095,44 @@ class MainWindow(QMainWindow):
         b_spec.clicked.connect(self.run_spectral_audit)
         b_comp = QPushButton('📱 Compactar (Opus)')
         b_comp.clicked.connect(self.export_compact_for_phone)
-        b_send = QPushButton('📲 Enviar Celular/USB')
+        b_watch = QPushButton('⌚ Converter p/ Relógio (MP3)')
+        b_watch.setToolTip('Converter faixas para MP3 256 kbps compatível com Huawei Watch Fit 5 e qualquer aparelho')
+        b_watch.clicked.connect(self.export_watch_mp3)
+        b_send = QPushButton('📲 Enviar Celular/USB (S25/MTP)')
         b_send.clicked.connect(self.send_to_phone_or_usb)
         b_open = QPushButton('Abrir Pasta')
         b_open.clicked.connect(self._open_library_selected_folder)
         act_bar.addWidget(b_spec, 0, 0)
         act_bar.addWidget(b_comp, 0, 1)
-        act_bar.addWidget(b_send, 1, 0)
-        act_bar.addWidget(b_open, 1, 1)
+        act_bar.addWidget(b_watch, 0, 2)
+        act_bar.addWidget(b_send, 1, 0, 1, 2)
+        act_bar.addWidget(b_open, 1, 2)
         layout.addLayout(act_bar)
+
+        self.lib_art_banner = QFrame()
+        self.lib_art_banner.setObjectName('card')
+        self.lib_art_banner.setFixedHeight(88)
+        self.lib_art_banner.setStyleSheet('QFrame#card { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #112a30, stop:1 #0d0d11); border:1px solid #1e3f47; border-radius:10px; }')
+        bl = QHBoxLayout(self.lib_art_banner)
+        bl.setContentsMargins(10, 8, 12, 8)
+        bl.setSpacing(12)
+        self.lib_banner_cover = QLabel('♫')
+        self.lib_banner_cover.setFixedSize(70, 70)
+        self.lib_banner_cover.setAlignment(Qt.AlignCenter)
+        self.lib_banner_cover.setStyleSheet('background:#141419; border:1px solid #262630; border-radius:8px; color:#00e5ff; font-size:26px;')
+        bl.addWidget(self.lib_banner_cover)
+        bt = QVBoxLayout()
+        bt.setSpacing(2)
+        self.lib_banner_title = QLabel('Selecione uma música para ver capa e detalhes')
+        self.lib_banner_title.setStyleSheet('font-size:15px; font-weight:800; color:#ffffff;')
+        self.lib_banner_sub = QLabel('Modo TIDAL Offline / Poweramp pronto')
+        self.lib_banner_sub.setObjectName('sub')
+        bt.addStretch()
+        bt.addWidget(self.lib_banner_title)
+        bt.addWidget(self.lib_banner_sub)
+        bt.addStretch()
+        bl.addLayout(bt, stretch=1)
+        layout.addWidget(self.lib_art_banner)
 
         self.lib_summary = QLabel('Selecione uma pasta ou clique em Atualizar para auditar formato, bits/kHz, espectro e capas.')
         self.lib_summary.setObjectName('sub')
@@ -2734,6 +3147,7 @@ class MainWindow(QMainWindow):
         self.lib_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.lib_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.lib_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.lib_table.itemSelectionChanged.connect(self._on_library_selection_changed)
         self.lib_table.doubleClicked.connect(self._play_selected_track)
         layout.addWidget(self.lib_table, stretch=1)
 
@@ -2826,6 +3240,76 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         scroll.setWidget(page)
         self.stack.addWidget(scroll)
+
+    def _make_explore(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        hdr_row = QHBoxLayout()
+        hdr = QLabel('Explorar TIDAL (Streaming Online + Curadoria)')
+        hdr.setObjectName('headline')
+        hdr_row.addWidget(hdr)
+        hdr_row.addStretch()
+        b_my_pl = QPushButton('🔄 Atualizar Minhas Playlists')
+        b_my_pl.clicked.connect(self._load_sidebar_tidal_playlists)
+        hdr_row.addWidget(b_my_pl)
+        layout.addLayout(hdr_row)
+
+        srow = QHBoxLayout()
+        self.explore_search_input = QLineEdit()
+        self.explore_search_input.setPlaceholderText('Buscar músicas, artistas ou álbuns no TIDAL...')
+        self.explore_search_input.returnPressed.connect(self.explore_search_tidal)
+        srow.addWidget(self.explore_search_input, stretch=1)
+        b_go = QPushButton('🔍 Buscar no TIDAL')
+        b_go.setObjectName('primary')
+        b_go.clicked.connect(self.explore_search_tidal)
+        srow.addWidget(b_go)
+        layout.addLayout(srow)
+
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(6)
+        for label in ('Rock e Indie', 'Pop', 'Hip-Hop', 'Dance & Eletrônica', 'Jazz', 'Metal', '90s', '2000s', '2010s'):
+            ch = QPushButton(label)
+            ch.setObjectName('chip')
+            ch.clicked.connect(lambda _=False, q=label: (self.explore_search_input.setText(q), self.explore_search_tidal()))
+            chips_row.addWidget(ch)
+        chips_row.addStretch()
+        layout.addLayout(chips_row)
+
+        self.explore_status_lbl = QLabel('Conecte seu Token TIDAL para explorar playlists, ouvir online e gerar recomendações.')
+        self.explore_status_lbl.setObjectName('sub')
+        layout.addWidget(self.explore_status_lbl)
+
+        self.explore_table = QTableWidget(0, 5)
+        self.explore_table.setHorizontalHeaderLabels(['✓', 'Faixa', 'Artista', 'Álbum', 'Qualidade'])
+        self.explore_table.verticalHeader().setVisible(False)
+        self.explore_table.setAlternatingRowColors(True)
+        self.explore_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.explore_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.explore_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.explore_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.explore_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
+        self.explore_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.explore_table.doubleClicked.connect(self.explore_play_selected)
+        layout.addWidget(self.explore_table, stretch=1)
+
+        foot = QHBoxLayout()
+        b_play = QPushButton('▶ Ouvir Online')
+        b_play.clicked.connect(self.explore_play_selected)
+        b_sim = QPushButton('✨ Ver Semelhantes (Rádio TIDAL)')
+        b_sim.clicked.connect(self.explore_similar_selected)
+        b_dl = QPushButton('⬇ Baixar Selecionadas (FLAC)')
+        b_dl.setObjectName('primary')
+        b_dl.clicked.connect(self.explore_download_selected)
+        foot.addWidget(b_play)
+        foot.addWidget(b_sim)
+        foot.addStretch()
+        foot.addWidget(b_dl)
+        layout.addLayout(foot)
+
+        self.stack.addWidget(page)
 
     def _current_threads(self) -> int:
         val = self.download_threads.currentData() if hasattr(self, 'download_threads') else DEFAULT_THREADS
@@ -2950,6 +3434,10 @@ class MainWindow(QMainWindow):
                 f'yt-dlp: {"OK" if ytdlp_bin else "ausente"}  •  '
                 f'FFmpeg: {"OK" if ffmpeg_bin else "ausente"}'
             )
+        if logged:
+            self._load_sidebar_tidal_playlists()
+        elif hasattr(self, 'sidebar_playlists_list'):
+            self.sidebar_playlists_list.clear()
 
     def tidal_login(self):
         dlg = TidalTokenDialog(self)
@@ -3165,6 +3653,12 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, APP, 'Links ignorados:\n' + '\n'.join(invalid[:8]))
             if count:
                 self.links.clear()
+                if (
+                    hasattr(self, 'suggest_similar_chk') and self.suggest_similar_chk.isChecked()
+                    and QApplication.platformName() != 'offscreen'
+                    and '--verify-frozen-tidal' not in sys.argv
+                ):
+                    self._maybe_offer_similar_tracks(valid_items, batch_dir, flat_mode, preset, tidal_q_label)
                 if self.pause_event.is_set():
                     self.pause_event.clear()
                     self._sync_pause_buttons()
@@ -3743,34 +4237,442 @@ class MainWindow(QMainWindow):
 
         self._run_bg(task, done)
 
+    def _maybe_offer_similar_tracks(self, valid_items: list, batch_dir: Path | None, flat_mode: bool, preset: str, q_label: str):
+        """Fetch curated TIDAL similar tracks for queued playlists and ask user if they want to add them."""
+        tinfo = read_tidal_token_info()
+        if not tinfo.get('connected'):
+            return
+        tok, cc = tinfo.get('token', ''), tinfo.get('country_code', 'BR')
+        seeds: list[dict] = []
+        for svc, data, _disp, meta in valid_items:
+            if meta and meta.get('urls'):
+                seeds.extend({'url': u, 'title': u} for u in meta['urls'][:6])
+            elif meta and meta.get('tracks'):
+                seeds.extend(meta['tracks'][:6])
+            elif '/playlist/' in data or '/album/' in data:
+                try:
+                    prev = fetch_playlist_preview(data, tidal_token=tok, country_code=cc)
+                    seeds.extend((prev.get('tracks') or [])[:6])
+                except Exception:
+                    pass
+            elif '/track/' in data:
+                seeds.append({'url': data, 'title': data})
+        if not seeds:
+            return
+        try:
+            suggestions = fetch_similar_tracks_for_seeds(seeds[:8], tok, country_code=cc, limit=15)
+        except Exception:
+            suggestions = []
+        if not suggestions:
+            return
+        dlg = SimilarTracksDialog(self, suggestions)
+        if dlg.exec() == QDialog.Accepted and dlg.selected_tracks:
+            sel_urls = [str(t['url']) for t in dlg.selected_tracks if t.get('url')]
+            if sel_urls:
+                root = self.choose_base()
+                target_dir = batch_dir if batch_dir is not None else (root / 'TIDAL')
+                row = self.table.rowCount()
+                disp = f'✨ Curadoria TIDAL ({len(sel_urls)} faixas)'
+                self.table.insertRow(row)
+                for col, value in enumerate(['TIDAL', disp, q_label, 'Na fila']):
+                    self.table.setItem(row, col, QTableWidgetItem(value))
+                self._batch_payloads[row] = {'urls': sel_urls, 'title': 'Curadoria TIDAL'}
+                self.queue.append(('TIDAL', sel_urls[0], row, target_dir, flat_mode, q_label, preset, 0, disp))
+                self._update_queue_summary()
+
+    def _load_sidebar_tidal_playlists(self):
+        if not hasattr(self, 'sidebar_playlists_list'):
+            return
+        info = read_tidal_token_info()
+        tok, uid, cc = info.get('token', ''), info.get('user_id', ''), info.get('country_code', 'BR')
+        if not tok or not uid:
+            self.sidebar_playlists_list.clear()
+            return
+
+        def task():
+            return fetch_tidal_user_playlists(tok, uid, cc)
+
+        def done(pls, err):
+            if err or pls is None:
+                return
+            self.sidebar_playlists_list.clear()
+            for pl in pls:
+                it = QListWidgetItem(f'♫ {pl["title"]}  ({pl["tracks_count"]})')
+                it.setData(Qt.UserRole, pl)
+                self.sidebar_playlists_list.addItem(it)
+
+        self._run_bg(task, done)
+
+    def _on_sidebar_playlist_clicked(self, item: QListWidgetItem):
+        pl = item.data(Qt.UserRole) or {}
+        if not pl.get('url'):
+            return
+        self._switch(TAB_EXPLORE)
+        self.explore_status_lbl.setText(f'Carregando playlist "{pl["title"]}" do TIDAL...')
+        info = read_tidal_token_info()
+        tok, cc = info.get('token', ''), info.get('country_code', 'BR')
+
+        def task():
+            return fetch_playlist_preview(pl['url'], tidal_token=tok, country_code=cc)
+
+        def done(data, err):
+            if err or not data:
+                self.explore_status_lbl.setText('Erro ao carregar playlist: ' + str(err))
+                return
+            tracks = data.get('tracks') or []
+            self._populate_explore_table(tracks)
+            self.explore_status_lbl.setText(f'{pl["title"]} • {len(tracks)} faixa(s) carregadas do TIDAL')
+
+        self._run_bg(task, done)
+
+    def _populate_explore_table(self, tracks: list[dict]):
+        if not hasattr(self, 'explore_table'):
+            return
+        self.explore_table.setUpdatesEnabled(False)
+        try:
+            self.explore_table.setRowCount(0)
+            for tr in tracks:
+                r = self.explore_table.rowCount()
+                self.explore_table.insertRow(r)
+                chk = QTableWidgetItem()
+                chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                chk.setCheckState(Qt.Checked)
+                chk.setData(Qt.UserRole, tr)
+                self.explore_table.setItem(r, 0, chk)
+                self.explore_table.setItem(r, 1, QTableWidgetItem(str(tr.get('title') or '')))
+                self.explore_table.setItem(r, 2, QTableWidgetItem(str(tr.get('artist') or '')))
+                self.explore_table.setItem(r, 3, QTableWidgetItem(str(tr.get('album') or '')))
+                self.explore_table.setItem(r, 4, QTableWidgetItem(str(tr.get('quality') or 'LOSSLESS')))
+        finally:
+            self.explore_table.setUpdatesEnabled(True)
+
+    def explore_search_tidal(self):
+        q = self.explore_search_input.text().strip()
+        if not q:
+            return
+        info = read_tidal_token_info()
+        tok, cc = info.get('token', ''), info.get('country_code', 'BR')
+        if not tok:
+            QMessageBox.information(self, APP, 'Conecte seu Token TIDAL primeiro para buscar e ouvir online.')
+            return
+        self.explore_status_lbl.setText(f'Buscando "{q}" no TIDAL...')
+
+        def task():
+            items = search_tidal_v2_tracks(q, tok, country_code=cc, limit=30, timeout=8)
+            out = []
+            for idx, tr in enumerate(items, start=1):
+                tid = tr.get('id')
+                if not tid:
+                    continue
+                art_n = str((tr.get('artist') or {}).get('name') or '')
+                if not art_n and tr.get('artists'):
+                    art_n = ', '.join(str(a.get('name') or '') for a in tr['artists'] if a.get('name'))
+                alb = tr.get('album') or {}
+                out.append({
+                    'index': idx,
+                    'id': str(tid),
+                    'title': str(tr.get('title') or ''),
+                    'artist': art_n,
+                    'album': str(alb.get('title') or ''),
+                    'duration_s': int(tr.get('duration') or 0),
+                    'quality': str(tr.get('audioQuality') or 'LOSSLESS'),
+                    'url': f'https://tidal.com/track/{tid}',
+                })
+            return out
+
+        def done(tracks, err):
+            if err or tracks is None:
+                self.explore_status_lbl.setText('Erro na busca TIDAL: ' + str(err))
+                return
+            self._populate_explore_table(tracks)
+            self.explore_status_lbl.setText(f'{len(tracks)} faixa(s) encontradas no TIDAL para "{q}"')
+
+        self._run_bg(task, done)
+
+    def explore_play_selected(self):
+        r = self.explore_table.currentRow()
+        if r < 0:
+            return
+        it = self.explore_table.item(r, 0)
+        tr = (it.data(Qt.UserRole) or {}) if it else {}
+        u = str(tr.get('url') or '')
+        tid = u.rstrip('/').split('/')[-1].split('?')[0]
+        if not tid.isdigit():
+            return
+        info = read_tidal_token_info()
+        tok, cc = info.get('token', ''), info.get('country_code', 'BR')
+        if not tok:
+            return
+        title_disp = f"{tr.get('artist', '')} - {tr.get('title', '')}".strip(' -')
+        self.explore_status_lbl.setText(f'Conectando stream online: {title_disp}...')
+
+        def task():
+            return fetch_tidal_online_stream_url(tid, tok, cc, quality='HIGH')
+
+        def done(res, err):
+            if err or not res:
+                self.explore_status_lbl.setText('Stream indisponível: ' + str(err))
+                return
+            stream_url, aq = res
+            self.player.setSource(QUrl(stream_url))
+            self.player.play()
+            self.player_track_lbl.setText(f'Online: {title_disp}')
+            self.bottom_title.setText(title_disp)
+            self.bottom_sub.setText(f'Streaming TIDAL Online • {aq}')
+            if hasattr(self, 'bottom_quality_pill'):
+                self.bottom_quality_pill.setText(aq)
+            self.explore_status_lbl.setText(f'▶ Tocando online: {title_disp} ({aq})')
+
+        self._run_bg(task, done)
+
+    def explore_similar_selected(self):
+        r = self.explore_table.currentRow()
+        it = self.explore_table.item(r, 0) if r >= 0 else None
+        if not it:
+            QMessageBox.information(self, APP, 'Selecione uma música na lista para buscar semelhantes.')
+            return
+        tr = it.data(Qt.UserRole) or {}
+        info = read_tidal_token_info()
+        tok, cc = info.get('token', ''), info.get('country_code', 'BR')
+        if not tok:
+            return
+        self.explore_status_lbl.setText('Gerando rádio de músicas semelhantes no TIDAL...')
+
+        def task():
+            return fetch_similar_tracks_for_seeds([tr], tok, country_code=cc, limit=25)
+
+        def done(res, err):
+            if err or not res:
+                self.explore_status_lbl.setText('Sem recomendações no momento.')
+                return
+            self._populate_explore_table(res)
+            self.explore_status_lbl.setText(f'✨ {len(res)} músicas semelhantes recomendadas pelo TIDAL!')
+
+        self._run_bg(task, done)
+
+    def explore_download_selected(self):
+        urls = []
+        for r in range(self.explore_table.rowCount()):
+            it = self.explore_table.item(r, 0)
+            if it and it.checkState() == Qt.Checked:
+                tr = it.data(Qt.UserRole) or {}
+                if tr.get('url'):
+                    urls.append(str(tr['url']))
+        if not urls:
+            QMessageBox.information(self, APP, 'Marque ao menos uma faixa para baixar.')
+            return
+        self._pending_tidal_batch = {'key': urls[0], 'title': 'Explorar TIDAL', 'urls': urls}
+        self._queued_display_names = {urls[0]: f'Explorar TIDAL ({len(urls)} faixas)'}
+        self.links.setPlainText(urls[0])
+        self._switch(TAB_DOWNLOADS)
+        self.add_jobs()
+
+    def export_watch_mp3(self):
+        if not self.scan_rows:
+            QMessageBox.information(self, APP, 'Nenhuma música listada para converter.')
+            return
+        ffmpeg_bin = executable('ffmpeg')
+        if not ffmpeg_bin:
+            QMessageBox.warning(self, APP, 'FFmpeg necessário para converter para MP3.')
+            return
+        dest = QFileDialog.getExistingDirectory(self, 'Escolher pasta de saída (MP3 256k p/ Huawei Watch Fit 5)', str(self.base))
+        if not dest:
+            return
+        files = [Path(r[6]) for r in self.scan_rows]
+        self.lib_summary.setText(f'Convertendo {len(files)} faixa(s) para MP3 256 kbps (Huawei Fit 5)...')
+
+        def task():
+            return export_compact_copy(files, Path(dest), codec='mp3', bitrate='256k', ffmpeg_bin=ffmpeg_bin)
+
+        def done(res, err):
+            if err:
+                QMessageBox.warning(self, APP, str(err))
+                return
+            self.lib_summary.setText(f'{len(res or [])} música(s) MP3 (Relógio) prontas em: {dest}')
+            QMessageBox.information(self, APP, f'⌚ {len(res or [])} arquivo(s) MP3 256k salvos em:\n{dest}')
+
+        self._run_bg(task, done)
+
     def send_to_phone_or_usb(self):
         folder_str = self.lib_folder_combo.currentData() if hasattr(self, 'lib_folder_combo') else str(self.base)
         src = Path(folder_str or str(self.base))
         if not src.exists():
             QMessageBox.warning(self, APP, 'Pasta de origem não encontrada.')
             return
-        last_dev = str(self.settings.value('lastDeviceDir', str(Path.home())))
-        dest = QFileDialog.getExistingDirectory(self, 'Selecionar pasta do Celular / Pendrive / Cartão SD', last_dev)
-        if not dest:
+        src_files = sorted(
+            (p for p in src.rglob('*') if p.is_file() and p.suffix.lower() in AUDIO_DOWNLOAD_EXTS and not p.name.startswith('.')),
+            key=lambda p: p.name.lower(),
+        )
+        if not src_files:
+            QMessageBox.information(self, APP, 'Nenhum arquivo de áudio encontrado nesta pasta.')
             return
-        self.settings.setValue('lastDeviceDir', dest)
-        try:
-            copied, skipped = copy_folder_to_device(src, Path(dest))
-            QMessageBox.information(self, APP, f'Envio concluído!\n\nCopiadas: {copied}\nJá existentes: {skipped}\nDestino: {dest}')
-        except Exception as exc:
-            QMessageBox.warning(self, APP, str(exc))
 
-    def _play_selected_track(self):
-        r = self.lib_table.currentRow()
-        if r < 0:
+        dlg = DeviceSendDialog(self, src, src_files)
+        if dlg.exec() != QDialog.Accepted:
             return
+        fmt = dlg.chosen_format
+        ffmpeg_bin = executable('ffmpeg')
+        if fmt in ('mp3_watch', 'opus') and not ffmpeg_bin:
+            QMessageBox.warning(self, APP, 'FFmpeg necessário para converter antes do envio.')
+            return
+
+        self.lib_summary.setText(f'Preparando envio de {len(src_files)} faixa(s) para o dispositivo...')
+
+        def task():
+            t0 = time.perf_counter()
+            tmp_conv: Path | None = None
+            send_files = src_files
+            try:
+                if fmt == 'mp3_watch':
+                    tmp_conv = Path(tempfile.mkdtemp(prefix='mlm_send_mp3_'))
+                    send_files = export_compact_copy(src_files, tmp_conv, codec='mp3', bitrate='256k', ffmpeg_bin=ffmpeg_bin)
+                elif fmt == 'opus':
+                    tmp_conv = Path(tempfile.mkdtemp(prefix='mlm_send_opus_'))
+                    send_files = export_compact_copy(src_files, tmp_conv, codec='opus', bitrate='160k', ffmpeg_bin=ffmpeg_bin)
+
+                m3u_extra: Path | None = None
+                if dlg.create_m3u8 and send_files:
+                    m3u_dir = tmp_conv if tmp_conv else Path(tempfile.mkdtemp(prefix='mlm_m3u_'))
+                    if tmp_conv is None:
+                        tmp_conv = m3u_dir
+                    m3u_extra = write_poweramp_m3u8(send_files, src.name, m3u_dir)
+
+                if dlg.chosen_mode == 'mtp':
+                    mtp_list = [*send_files, m3u_extra] if (m3u_extra and m3u_extra.is_file()) else send_files
+                    copied, skipped = copy_files_to_mtp(mtp_list, dlg.chosen_chain, dlg.chosen_subfolder)
+                    dest_label = ' / '.join(dlg.chosen_chain + ([dlg.chosen_subfolder] if dlg.chosen_subfolder else []))
+                else:
+                    dest_p = Path(dlg.chosen_fs_dir)
+                    self.settings.setValue('lastDeviceDir', dlg.chosen_fs_dir)
+                    dest_p.mkdir(parents=True, exist_ok=True)
+                    copied, skipped = 0, 0
+                    for p in send_files:
+                        target = dest_p / p.name
+                        if target.is_file() and target.stat().st_size == p.stat().st_size:
+                            skipped += 1
+                            continue
+                        shutil.copy2(p, target)
+                        copied += 1
+                    if dlg.create_m3u8:
+                        write_poweramp_m3u8([dest_p / p.name for p in send_files], src.name, dest_p)
+                    dest_label = str(dest_p)
+                log_perf('DEVICE_SEND', mode=dlg.chosen_mode, fmt=fmt, copied=copied, skipped=skipped, ms=int((time.perf_counter() - t0) * 1000))
+                return copied, skipped, dest_label
+            finally:
+                if tmp_conv is not None:
+                    shutil.rmtree(tmp_conv, ignore_errors=True)
+
+        def done(res, err):
+            if err or not res:
+                self.lib_summary.setText('Erro no envio: ' + str(err))
+                QMessageBox.warning(self, APP, 'Falha ao enviar para o dispositivo:\n' + str(err))
+                return
+            copied, skipped, dest_label = res
+            self.lib_summary.setText(f'Envio concluído: {copied} copiada(s), {skipped} já existente(s) em {dest_label}')
+            QMessageBox.information(self, APP, f'Envio concluído!\n\nCopiadas: {copied}\nJá existentes: {skipped}\nDestino: {dest_label}')
+
+        self._run_bg(task, done)
+
+    def _update_cover_visuals(self, filepath: Path, title: str = '', artist: str = '', meta_line: str = ''):
+        cov_bytes = extract_embedded_cover_bytes(filepath)
+        pix = QPixmap()
+        if cov_bytes:
+            pix.loadFromData(cov_bytes)
+        if not pix.isNull():
+            # Sample average color for TIDAL-style tinted background in Músicas Baixadas
+            img = pix.toImage().scaled(8, 8, Qt.IgnoreAspectRatio, Qt.FastTransformation)
+            r_sum = g_sum = b_sum = 0
+            for y in range(8):
+                for x in range(8):
+                    col = img.pixelColor(x, y)
+                    r_sum += col.red()
+                    g_sum += col.green()
+                    b_sum += col.blue()
+            r_bg = max(12, min(72, (r_sum // 64) // 2))
+            g_bg = max(14, min(72, (g_sum // 64) // 2))
+            b_bg = max(18, min(78, (b_sum // 64) // 2))
+            if hasattr(self, 'lib_art_banner'):
+                self.lib_art_banner.setStyleSheet(
+                    f'QFrame#card {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgb({r_bg},{g_bg},{b_bg}), stop:1 #0b0b0f); border:1px solid rgba(255,255,255,0.14); border-radius:10px; }}'
+                )
+            if hasattr(self, 'lib_banner_cover'):
+                self.lib_banner_cover.setPixmap(pix.scaled(70, 70, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+            if hasattr(self, 'art_cover_lbl'):
+                self.art_cover_lbl.setPixmap(pix.scaled(152, 152, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            if hasattr(self, 'bottom_art_thumb'):
+                self.bottom_art_thumb.setPixmap(pix.scaled(42, 42, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+        else:
+            if hasattr(self, 'lib_banner_cover'):
+                self.lib_banner_cover.setPixmap(QPixmap())
+                self.lib_banner_cover.setText('♫')
+            if hasattr(self, 'art_cover_lbl'):
+                self.art_cover_lbl.setPixmap(QPixmap())
+                self.art_cover_lbl.setText('♦')
+            if hasattr(self, 'bottom_art_thumb'):
+                self.bottom_art_thumb.setPixmap(QPixmap())
+                self.bottom_art_thumb.setText('♦')
+
+        if hasattr(self, 'lib_banner_title') and title:
+            self.lib_banner_title.setText(f'{title}' + (f'  •  {artist}' if artist and artist != '—' else ''))
+        if hasattr(self, 'lib_banner_sub') and meta_line:
+            self.lib_banner_sub.setText(meta_line)
+
+    def _on_library_selection_changed(self):
+        r = self.lib_table.currentRow()
+        if r < 0 or r >= self.lib_table.rowCount():
+            return
+        it0 = self.lib_table.item(r, 0)
+        if not it0:
+            return
+        p_str = it0.data(Qt.UserRole) or ''
+        if not p_str:
+            return
+        p = Path(p_str)
+        title = it0.text()
+        artist = self.lib_table.item(r, 1).text() if self.lib_table.item(r, 1) else ''
+        fmt = self.lib_table.item(r, 2).text() if self.lib_table.item(r, 2) else ''
+        qual = self.lib_table.item(r, 3).text() if self.lib_table.item(r, 3) else ''
+        size = self.lib_table.item(r, 6).text() if self.lib_table.item(r, 6) else ''
+        self._update_cover_visuals(p, title=title, artist=artist, meta_line=f'{fmt} • {qual} • {size}')
+
+    def _play_library_row(self, r: int):
+        if r < 0 or r >= self.lib_table.rowCount():
+            return
+        self.lib_table.selectRow(r)
         it = self.lib_table.item(r, 0)
         path_str = it.data(Qt.UserRole) if it else ''
         if not path_str or not Path(path_str).is_file():
             return
+        p = Path(path_str)
+        artist = self.lib_table.item(r, 1).text() if self.lib_table.item(r, 1) else ''
+        fmt = self.lib_table.item(r, 2).text() if self.lib_table.item(r, 2) else ''
+        qual = self.lib_table.item(r, 3).text() if self.lib_table.item(r, 3) else ''
         self.player.setSource(QUrl.fromLocalFile(path_str))
         self.player.play()
-        self.player_track_lbl.setText(f'Tocando: {it.text()}')
+        disp = f'{artist} - {it.text()}' if artist and artist != '—' else it.text()
+        self.player_track_lbl.setText(f'Tocando: {disp}')
+        self.bottom_title.setText(it.text())
+        self.bottom_sub.setText(artist if artist and artist != '—' else p.parent.name)
+        if hasattr(self, 'bottom_quality_pill'):
+            self.bottom_quality_pill.setText(f'{fmt} {qual}'.strip())
+        self._update_cover_visuals(p, title=it.text(), artist=artist, meta_line=f'Tocando agora • {fmt} • {qual}')
+
+    def _play_selected_track(self):
+        self._play_library_row(self.lib_table.currentRow())
+
+    def _play_next_track(self):
+        if not hasattr(self, 'lib_table') or self.lib_table.rowCount() == 0:
+            return
+        cur = self.lib_table.currentRow()
+        nxt = (cur + 1) % self.lib_table.rowCount()
+        self._play_library_row(nxt)
+
+    def _play_prev_track(self):
+        if not hasattr(self, 'lib_table') or self.lib_table.rowCount() == 0:
+            return
+        cur = self.lib_table.currentRow()
+        prv = (cur - 1) % self.lib_table.rowCount()
+        self._play_library_row(prv)
 
     def _toggle_play_pause(self):
         if self.player.playbackState() == QMediaPlayer.PlayingState:
@@ -3790,7 +4692,10 @@ class MainWindow(QMainWindow):
         self.player_slider.setRange(0, max(0, dur_ms))
 
     def _on_player_state(self, state):
-        self.play_btn.setText('⏸' if state == QMediaPlayer.PlayingState else '▶')
+        icon = '⏸' if state == QMediaPlayer.PlayingState else '▶'
+        self.play_btn.setText(icon)
+        if hasattr(self, 'bottom_play_btn'):
+            self.bottom_play_btn.setText(icon)
 
     def _open_library_selected_folder(self):
         folder_str = self.lib_folder_combo.currentData() if hasattr(self, 'lib_folder_combo') else str(self.base)
@@ -3798,7 +4703,14 @@ class MainWindow(QMainWindow):
         if p.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if hasattr(self, '_media_filter') and QApplication.platformName() != 'offscreen':
+            self._media_filter.register(int(self.winId()))
+
     def closeEvent(self, event):
+        if hasattr(self, '_media_filter'):
+            self._media_filter.unregister()
         self.shutting_down = True
         log_perf('APP_CLOSING', active=len(self.active_jobs), queued=len(self.queue))
         self.pause_event.clear()

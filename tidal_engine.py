@@ -275,6 +275,24 @@ def _make_tidal_api(token: str, user_id: str, country_code: str):
     return api
 
 
+def fetch_tidal_online_stream_url(track_id: int | str, token: str, country_code: str = 'BR', quality: str = 'HIGH') -> tuple[str, str]:
+    """Resolve a direct playable TIDAL audio URL and quality label for online streaming."""
+    from tiddl.download import parseTrackStream
+    api = _make_tidal_api(token, '', country_code)
+    try:
+        for q in (quality, 'HIGH', 'LOW'):
+            try:
+                st = api.getTrackStream(int(track_id), quality=q)
+                urls, _ = parseTrackStream(st)
+                if urls and len(urls) == 1:
+                    return urls[0], str(getattr(st, 'audioQuality', q))
+            except Exception:
+                continue
+        raise RuntimeError('Stream online indisponível para esta faixa.')
+    finally:
+        api.session.close()
+
+
 def download_tidal_resource_native(
     url: str,
     token: str,
@@ -623,7 +641,8 @@ def download_ytdlp_native(
         fmt = 'bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio/best'
     else:
         fmt = 'bestaudio/best'
-        post.insert(0, {'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '320'})
+        mp3_q = '256' if quality_key == 'mp3_watch' else '320'
+        post.insert(0, {'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': mp3_q})
 
     opts = {
         'quiet': True,

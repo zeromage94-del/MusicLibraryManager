@@ -293,35 +293,49 @@ def extract_lyrics_to_lrc(filepath: Path) -> Path | None:
 
 def export_compact_copy(files: list[Path], dest_dir: Path, codec: str = 'opus',
                         bitrate: str = '160k', ffmpeg_bin: str | None = None) -> list[Path]:
-    """Transcode selected audio files into a compact mobile-ready folder keeping tags and cover."""
+    """Transcode selected audio files concurrently into mobile/watch-ready format keeping tags and cover."""
     if not ffmpeg_bin:
         raise ValueError('FFmpeg não encontrado para conversão compacta.')
     dest_dir.mkdir(parents=True, exist_ok=True)
-    ext = '.opus' if codec == 'opus' else '.m4a'
-    enc = 'libopus' if codec == 'opus' else 'aac'
-    created: list[Path] = []
-    for src in files:
-        if not src.is_file() or src.suffix.lower() not in AUDIO_EXTS:
-            continue
+    c_low = (codec or 'opus').lower()
+    if c_low == 'mp3':
+        ext, enc = '.mp3', 'libmp3lame'
+        extra = ['-ar', '44100', '-id3v2_version', '3']
+    elif c_low == 'opus':
+        ext, enc = '.opus', 'libopus'
+        extra = []
+    else:
+        ext, enc = '.m4a', 'aac'
+        extra = []
+
+    todo = [src for src in files if src.is_file() and src.suffix.lower() in AUDIO_EXTS]
+
+    def convert_one(src: Path) -> Path | None:
         out = dest_dir / f'{src.stem}{ext}'
         if out.exists() and out.stat().st_size > 0:
-            created.append(out)
-            continue
+            return out
         cmd = [
             ffmpeg_bin, '-y', '-v', 'error', '-i', str(src),
             '-map', '0:a', '-map', '0:v?',
             '-c:a', enc, '-b:a', bitrate,
-            '-c:v', 'copy',
+            *extra,
+            '-c:v', 'mjpeg' if c_low == 'mp3' else 'copy',
             '-map_metadata', '0',
             str(out),
         ]
         res = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
-        if res.returncode != 0 or not out.is_file():
-            # Fallback audio-only without video/cover stream if container rejects copy
-            cmd_fb = [ffmpeg_bin, '-y', '-v', 'error', '-i', str(src), '-vn', '-c:a', enc, '-b:a', bitrate, '-map_metadata', '0', str(out)]
+        if res.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+            cmd_fb = [ffmpeg_bin, '-y', '-v', 'error', '-i', str(src), '-vn', '-c:a', enc, '-b:a', bitrate, *extra, '-map_metadata', '0', str(out)]
             subprocess.run(cmd_fb, capture_output=True, creationflags=NO_WINDOW)
         if out.is_file() and out.stat().st_size > 0:
-            created.append(out)
+            return out
+        return None
+
+    if len(todo) <= 1:
+        created = [p for p in (convert_one(s) for s in todo) if p is not None]
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
+            created = [p for p in pool.map(convert_one, todo) if p is not None]
     return created
 
 
@@ -997,3 +1011,394 @@ def copy_folder_to_device(src_dir: Path, dest_dir: Path) -> tuple[int, int]:
         shutil.copy2(p, target)
         copied += 1
     return copied, skipped
+
+
+def extract_embedded_cover_bytes(filepath: Path) -> bytes:
+    """Extract embedded album art bytes from FLAC/MP4/MP3/Ogg/Opus or sibling folder image."""
+    if not filepath.is_file():
+        return b''
+    ext = filepath.suffix.lower()
+    try:
+        if ext == '.flac':
+            from mutagen.flac import FLAC
+            pics = getattr(FLAC(filepath), 'pictures', None) or []
+            if pics and getattr(pics[0], 'data', None):
+                return bytes(pics[0].data)
+        elif ext in ('.m4a', '.mp4'):
+            from mutagen.mp4 import MP4
+            covr = (MP4(filepath).tags or {}).get('covr') or []
+            if covr:
+                return bytes(covr[0])
+        elif ext == '.mp3':
+            from mutagen.id3 import ID3
+            id3 = ID3(filepath)
+            apics = id3.getall('APIC')
+            if apics and getattr(apics[0], 'data', None):
+                return bytes(apics[0].data)
+        else:
+            from mutagen import File
+            tag = File(filepath)
+            if tag and tag.tags:
+                import base64 as _b64
+                from mutagen.flac import Picture
+                mbp = tag.tags.get('metadata_block_picture') or []
+                if mbp:
+                    pic = Picture(_b64.b64decode(mbp[0]))
+                    if getattr(pic, 'data', None):
+                        return bytes(pic.data)
+    except Exception:
+        pass
+    for cand in (filepath.with_suffix('.jpg'), filepath.with_suffix('.png'), filepath.parent / 'cover.jpg', filepath.parent / 'folder.jpg'):
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand.read_bytes()
+        except OSError:
+            pass
+    return b''
+
+
+def _run_powershell_sta_json(script_body: str, timeout: int = 120):
+    """Execute a hidden Windows PowerShell STA script and parse stdout JSON cleanly."""
+    if os.name != 'nt':
+        return None
+    full_script = '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n' + script_body
+    with tempfile.NamedTemporaryFile('w', suffix='.ps1', encoding='utf-8-sig', delete=False) as tf:
+        tf.write(full_script)
+        ps_path = Path(tf.name)
+    try:
+        proc = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', str(ps_path)],
+            capture_output=True, text=True, encoding='utf-8', errors='replace',
+            timeout=timeout, creationflags=NO_WINDOW,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or f'PowerShell rc={proc.returncode}').strip())
+        out = (proc.stdout or '').strip()
+        return json.loads(out) if out else None
+    finally:
+        ps_path.unlink(missing_ok=True)
+
+
+_MTP_RESOLVE_PS = r"""
+function Resolve-MtpFolder([string[]]$chain) {
+  $sh = New-Object -ComObject Shell.Application
+  $cur = $sh.NameSpace(17)
+  foreach ($seg in $chain) {
+    if (-not $cur) { return $null }
+    $match = $null
+    foreach ($it in $cur.Items()) {
+      if ($it.Name -eq $seg -and $it.IsFolder) { $match = $it; break }
+    }
+    if (-not $match) { return $null }
+    $cur = $match.GetFolder
+  }
+  return $cur
+}
+"""
+
+
+def list_mtp_targets() -> list[dict]:
+    """List connected Windows MTP portable devices and their storage chains (e.g. S25+ -> Armazenamento interno)."""
+    if os.name != 'nt':
+        return []
+    ps = r"""
+$sh = New-Object -ComObject Shell.Application
+$ns = $sh.NameSpace(17)
+$out = @()
+if ($ns) {
+  foreach ($dev in $ns.Items()) {
+    $p = [string]$dev.Path
+    if ($p -like '::*' -or $p -like '*usb#*') {
+      $f = $dev.GetFolder
+      if ($f) {
+        $stors = @($f.Items())
+        if ($stors.Count -gt 0) {
+          foreach ($s in $stors) {
+            if ($s.IsFolder) {
+              $out += [pscustomobject]@{
+                device = [string]$dev.Name
+                storage = [string]$s.Name
+                label = "$($dev.Name) — $($s.Name)"
+                chain = @([string]$dev.Name, [string]$s.Name)
+              }
+            }
+          }
+        } else {
+          $out += [pscustomobject]@{
+            device = [string]$dev.Name
+            storage = ''
+            label = [string]$dev.Name
+            chain = @([string]$dev.Name)
+          }
+        }
+      }
+    }
+  }
+}
+ConvertTo-Json -InputObject @($out) -Compress
+"""
+    data = _run_powershell_sta_json(ps, timeout=20)
+    if not data:
+        return []
+    if isinstance(data, dict):
+        return [data]
+    return [d for d in data if isinstance(d, dict) and d.get('chain')]
+
+
+def list_mtp_subfolders(chain: list[str]) -> list[dict]:
+    """Return immediate subfolders inside a Windows MTP device path chain."""
+    if os.name != 'nt' or not chain:
+        return []
+    ps_items = ', '.join(json.dumps(str(s), ensure_ascii=False) for s in chain)
+    ps = _MTP_RESOLVE_PS + f"""
+[string[]]$chain = @({ps_items})
+$cur = Resolve-MtpFolder $chain
+$out = @()
+if ($cur) {{
+  foreach ($it in $cur.Items()) {{
+    if ($it.IsFolder -and -not $it.Name.StartsWith('.')) {{
+      $out += [pscustomobject]@{{ name = [string]$it.Name; chain = @($chain) + @([string]$it.Name) }}
+    }}
+  }}
+}}
+$out = $out | Sort-Object name
+ConvertTo-Json -InputObject @($out) -Compress
+"""
+    data = _run_powershell_sta_json(ps, timeout=20)
+    if not data:
+        return []
+    if isinstance(data, dict):
+        return [data]
+    return [d for d in data if isinstance(d, dict) and d.get('chain')]
+
+
+def copy_files_to_mtp(files: list[Path], dest_chain: list[str], subfolder_name: str = '') -> tuple[int, int]:
+    """Copy audio files to a Windows MTP phone/device folder chain via Shell COM without duplicates."""
+    if os.name != 'nt':
+        raise RuntimeError('Cópia MTP direta disponível apenas no Windows.')
+    valid = [p for p in files if p.is_file() and p.suffix.lower() in (AUDIO_EXTS | {'.m3u8', '.m3u'})]
+    if not valid:
+        return 0, 0
+    stage_dir = Path(tempfile.mkdtemp(prefix='mlm_mtp_stage_'))
+    try:
+        staged_names: list[str] = []
+        for p in valid:
+            dst_f = stage_dir / p.name
+            if not dst_f.exists():
+                try:
+                    os.link(p, dst_f)
+                except OSError:
+                    shutil.copy2(p, dst_f)
+                staged_names.append(p.name)
+
+        ps_items = ', '.join(json.dumps(str(s), ensure_ascii=False) for s in dest_chain)
+        sub_json = json.dumps((subfolder_name or '').strip(), ensure_ascii=False)
+        stage_json = json.dumps(str(stage_dir), ensure_ascii=False)
+        ps = _MTP_RESOLVE_PS + f"""
+$sh = New-Object -ComObject Shell.Application
+[string[]]$chain = @({ps_items})
+$subName = {sub_json}
+$stagePath = {stage_json}
+$dest = Resolve-MtpFolder $chain
+if (-not $dest) {{ throw "Dispositivo MTP não acessível. Desbloqueie o celular e deixe em Transferência de arquivos (MTP)." }}
+if ($subName -ne '') {{
+  $existingSub = $null
+  foreach ($it in $dest.Items()) {{
+    if ($it.IsFolder -and $it.Name -eq $subName) {{ $existingSub = $it; break }}
+  }}
+  if (-not $existingSub) {{
+    $dest.NewFolder($subName)
+    for ($w = 0; $w -lt 25 -and -not $existingSub; $w++) {{
+      Start-Sleep -Milliseconds 150
+      foreach ($it in $dest.Items()) {{
+        if ($it.IsFolder -and $it.Name -eq $subName) {{ $existingSub = $it; break }}
+      }}
+    }}
+  }}
+  if (-not $existingSub) {{ throw "Não foi possível criar/abrir subpasta '$subName' no dispositivo." }}
+  $dest = $existingSub.GetFolder
+}}
+$existing = @{{}}
+foreach ($it in $dest.Items()) {{
+  if (-not $it.IsFolder) {{ $existing[$it.Name.ToLowerInvariant()] = $true }}
+}}
+$srcNs = $sh.NameSpace($stagePath)
+$copied = 0
+$skipped = 0
+$toCopy = @()
+foreach ($it in $srcNs.Items()) {{
+  $k = $it.Name.ToLowerInvariant()
+  $base = [System.IO.Path]::GetFileNameWithoutExtension($it.Name).ToLowerInvariant()
+  if ($existing.ContainsKey($k) -or $existing.ContainsKey($base)) {{
+    $skipped++
+  }} else {{
+    $toCopy += $it
+  }}
+}}
+foreach ($it in $toCopy) {{
+  # 0x0614 = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI
+  $dest.CopyHere($it, 0x0614)
+  $copied++
+}}
+if ($copied -gt 0) {{
+  $expected = $existing.Count + $copied
+  for ($w = 0; $w -lt 80; $w++) {{
+    $curCount = (@($dest.Items() | Where-Object {{ -not $_.IsFolder }})).Count
+    if ($curCount -ge $expected) {{ break }}
+    Start-Sleep -Milliseconds 300
+  }}
+}}
+[pscustomobject]@{{ copied = $copied; skipped = $skipped }} | ConvertTo-Json -Compress
+"""
+        res = _run_powershell_sta_json(ps, timeout=max(120, len(staged_names) * 4))
+        if isinstance(res, dict):
+            return int(res.get('copied') or 0), int(res.get('skipped') or 0)
+        return 0, 0
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def fetch_tidal_user_playlists(tidal_token: str, user_id: str, country_code: str = 'BR', limit: int = 30) -> list[dict]:
+    """Fetch the signed-in user's TIDAL playlists."""
+    if not tidal_token or not user_id:
+        return []
+    cc = (country_code or 'BR').strip().upper()
+    sess = _get_pooled_session()
+    r = sess.get(
+        f'https://api.tidal.com/v1/users/{user_id}/playlists?countryCode={cc}&limit={int(limit)}',
+        headers={'Authorization': f'Bearer {tidal_token}', 'Accept': 'application/json'},
+        timeout=10,
+    )
+    if r.status_code != 200:
+        return []
+    items = (r.json() or {}).get('items') or []
+    out: list[dict] = []
+    for pl in items:
+        uid = str(pl.get('uuid') or '')
+        if not uid:
+            continue
+        sq = str(pl.get('squareImage') or pl.get('image') or '')
+        cov_url = f'https://resources.tidal.com/images/{sq.replace("-", "/")}/320x320.jpg' if sq else ''
+        out.append({
+            'uuid': uid,
+            'title': str(pl.get('title') or 'Playlist TIDAL'),
+            'tracks_count': int(pl.get('numberOfTracks') or 0),
+            'url': f'https://tidal.com/playlist/{uid}',
+            'cover_url': cov_url,
+        })
+    return out
+
+
+def fetch_similar_tracks_for_seeds(seed_tracks: list[dict], tidal_token: str, country_code: str = 'BR',
+                                   limit: int = 18) -> list[dict]:
+    """Return curated similar tracks/artists using TIDAL track radio for a playlist or track list."""
+    if not tidal_token or not seed_tracks:
+        return []
+    cc = (country_code or 'BR').strip().upper()
+    existing_keys = {
+        (norm(str(t.get('artist') or '')), norm(str(t.get('title') or '')))
+        for t in seed_tracks
+        if t.get('title')
+    }
+    existing_ids: set[str] = set()
+    seed_ids: list[str] = []
+    for t in seed_tracks:
+        u = str(t.get('url') or '')
+        if 'tidal.com/track/' in u:
+            tid = u.rstrip('/').split('/')[-1].split('?')[0]
+            if tid.isdigit():
+                existing_ids.add(tid)
+                if len(seed_ids) < 4 and len(seed_ids) < len(seed_tracks):
+                    seed_ids.append(tid)
+
+    # Spread picks across playlist if many TIDAL tracks exist
+    if len(existing_ids) > 4:
+        tidal_all = [str(t.get('url', '')).rstrip('/').split('/')[-1].split('?')[0] for t in seed_tracks if 'tidal.com/track/' in str(t.get('url', ''))]
+        tidal_all = [x for x in tidal_all if x.isdigit()]
+        step = max(1, len(tidal_all) // 4)
+        seed_ids = [tidal_all[i] for i in range(0, len(tidal_all), step)][:4]
+
+    # If seeds came from Spotify/Web, resolve up to 3 seeds via TIDAL v2 search
+    if not seed_ids:
+        step = max(1, len(seed_tracks) // 3)
+        for t in [seed_tracks[i] for i in range(0, len(seed_tracks), step)][:3]:
+            q = f"{t.get('artist', '')} {t.get('title', '')}".strip()
+            if not q:
+                continue
+            try:
+                items = search_tidal_v2_tracks(q, tidal_token, country_code=cc, limit=10, timeout=8)
+                ranked = rank_tidal_candidates(items, str(t.get('title') or ''), str(t.get('artist') or ''), duration_s=int(t.get('duration_s') or 0))
+                if ranked and ranked[0].get('id'):
+                    tid = str(ranked[0]['id'])
+                    existing_ids.add(tid)
+                    seed_ids.append(tid)
+            except Exception:
+                continue
+
+    if not seed_ids:
+        return []
+
+    def load_radio(tid: str) -> list[dict]:
+        try:
+            r = _get_pooled_session().get(
+                f'https://api.tidal.com/v1/tracks/{tid}/radio?countryCode={cc}&limit=16',
+                headers={'Authorization': f'Bearer {tidal_token}', 'Accept': 'application/json'},
+                timeout=8,
+            )
+            return list((r.json() or {}).get('items') or []) if r.status_code == 200 else []
+        except Exception:
+            return []
+
+    with ThreadPoolExecutor(max_workers=min(4, len(seed_ids))) as pool:
+        pages = list(pool.map(load_radio, seed_ids))
+
+    suggestions: list[dict] = []
+    seen_out: set[str] = set()
+    for page in pages:
+        for tr in page:
+            tid = str(tr.get('id') or '')
+            if not tid or tid in existing_ids or tid in seen_out:
+                continue
+            title_s = str(tr.get('title') or '').strip()
+            art_s = str((tr.get('artist') or {}).get('name') or '').strip()
+            if not art_s and tr.get('artists'):
+                art_s = str((tr['artists'][0] or {}).get('name') or '').strip()
+            key = (norm(art_s), norm(title_s))
+            if not title_s or key in existing_keys:
+                continue
+            seen_out.add(tid)
+            existing_keys.add(key)
+            alb = tr.get('album') or {}
+            cov_id = str(alb.get('cover') or '')
+            suggestions.append({
+                'id': tid,
+                'title': title_s,
+                'artist': art_s,
+                'album': str(alb.get('title') or ''),
+                'duration_s': int(tr.get('duration') or 0),
+                'quality': str(tr.get('audioQuality') or 'LOSSLESS'),
+                'url': f'https://tidal.com/track/{tid}',
+                'cover_url': f'https://resources.tidal.com/images/{cov_id.replace("-", "/")}/320x320.jpg' if cov_id else '',
+            })
+            if len(suggestions) >= limit:
+                return suggestions
+    return suggestions
+
+
+def write_poweramp_m3u8(files: list[Path], playlist_name: str, dest_dir: Path) -> Path:
+    """Write a Poweramp-friendly UTF-8 .m3u8 playlist referencing relative audio files."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r'[\\/:*?"<>|]+', '', (playlist_name or 'Playlist').strip()) or 'Playlist'
+    out = dest_dir / f'{safe}.m3u8'
+    lines = ['#EXTM3U', f'#PLAYLIST:{safe}']
+    for p in files:
+        if not p.is_file() or p.suffix.lower() not in AUDIO_EXTS:
+            continue
+        try:
+            rel = p.relative_to(dest_dir).as_posix()
+        except ValueError:
+            rel = p.name
+        lines.append(f'#EXTINF:-1,{p.stem}')
+        lines.append(rel)
+    out.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return out
