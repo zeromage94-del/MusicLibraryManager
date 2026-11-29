@@ -16,22 +16,57 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 import threading
 
+import certifi
 import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
 import soundfile as sf
+import ssl
 
 _STD_URLOPEN = urlopen
 _HTTP_TLS = threading.local()
+_SSL_LOCK = threading.Lock()
+_SHARED_SSL_CTX = None
+
+
+def get_shared_ssl_context():
+    """Create one shared SSLContext with certifi loaded once (prevents concurrent OpenSSL CA reloads)."""
+    global _SHARED_SSL_CTX
+    if _SHARED_SSL_CTX is None:
+        with _SSL_LOCK:
+            if _SHARED_SSL_CTX is None:
+                ctx = ssl.create_default_context(cafile=certifi.where())
+                _SHARED_SSL_CTX = ctx
+    return _SHARED_SSL_CTX
+
+
+class SharedTLSAdapter(HTTPAdapter):
+    """HTTPAdapter using a pre-initialized SSLContext so threads never race inside ssl_wrap_socket."""
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs['ssl_context'] = get_shared_ssl_context()
+        return super().init_poolmanager(*args, **kwargs)
+
+    def cert_verify(self, conn, url, verify, cert):
+        if verify is True:
+            conn.cert_reqs = 'CERT_REQUIRED'
+            conn.ca_certs = None
+            return
+        super().cert_verify(conn, url, verify, cert)
+
+
+def make_pooled_session(pool_size: int = 8, session_cls=requests.Session) -> requests.Session:
+    s = session_cls()
+    ad = SharedTLSAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    s.mount('https://', ad)
+    s.mount('http://', ad)
+    return s
 
 
 def _get_pooled_session() -> requests.Session:
     s = getattr(_HTTP_TLS, 'session', None)
     if s is None:
-        s = requests.Session()
-        ad = HTTPAdapter(pool_connections=8, pool_maxsize=8)
-        s.mount('https://', ad)
-        s.mount('http://', ad)
+        s = make_pooled_session(8)
         _HTTP_TLS.session = s
     return s
 

@@ -15,7 +15,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from flac_matcher import norm
-from audio_engine import rank_tidal_candidates
+from audio_engine import make_pooled_session, rank_tidal_candidates
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 _SAFE_RE = re.compile(r'[\\/:*?"<>|]+')
@@ -50,10 +50,11 @@ def _fetch_best_tidal_stream(api, tr, tidal_q: str, on_log=None, secondary_api=N
 
     want_hires = tidal_q == 'HI_RES_LOSSLESS'
     stream, orig_err = _try_flac_stream_pair(apis, tr.id, want_hires)
-    if stream is not None and getattr(stream, 'audioQuality', '') in _FLAC_QUALITIES:
+    cur_aq = getattr(stream, 'audioQuality', '') if stream is not None else ''
+    if cur_aq == 'HI_RES_LOSSLESS' or (cur_aq == 'LOSSLESS' and not want_hires):
         return stream, tr
 
-    # Track release returned HIGH or failed — search TIDAL catalog for genuine FLAC release
+    # Track release returned HIGH, failed, or 16-bit when 24-bit is requested — search TIDAL catalog for best FLAC
     art_name = getattr(getattr(tr, 'artist', None), 'name', '') or ''
     tr_title = getattr(tr, 'title', '') or ''
     tr_isrc = str(getattr(tr, 'isrc', '') or '').strip().upper()
@@ -67,14 +68,22 @@ def _fetch_best_tidal_stream(api, tr, tidal_q: str, on_log=None, secondary_api=N
                 items, tr_title, art_name, duration_s=tr_dur, isrc=tr_isrc, exclude_id=tr.id
             )
             for cand in ranked[:8]:
+                # If we already hold 16-bit LOSSLESS, only try catalog candidates tagged Hi-Res
+                if cur_aq == 'LOSSLESS' and want_hires:
+                    tags = getattr(getattr(cand, 'mediaMetadata', None), 'tags', None) or []
+                    if 'HIRES_LOSSLESS' not in tags and getattr(cand, 'audioQuality', '') != 'HI_RES_LOSSLESS':
+                        break
                 s_up, _ = _try_flac_stream_pair(apis, cand.id, want_hires)
-                if s_up is not None and getattr(s_up, 'audioQuality', '') in _FLAC_QUALITIES:
+                up_aq = getattr(s_up, 'audioQuality', '') if s_up is not None else ''
+                if up_aq in _FLAC_QUALITIES and (cur_aq not in _FLAC_QUALITIES or up_aq == 'HI_RES_LOSSLESS'):
                     if on_log:
-                        on_log(f'  💎 Upgrade p/ FLAC no catálogo TIDAL: {art_name} - {tr_title} ({s_up.audioQuality})')
+                        on_log(f'  💎 Upgrade p/ FLAC no catálogo TIDAL: {art_name} - {tr_title} ({up_aq})')
                     return s_up, cand
         except Exception:
             pass
 
+    if cur_aq in _FLAC_QUALITIES:
+        return stream, tr
     if stream is None and orig_err is not None:
         raise orig_err
     return stream, tr
@@ -180,16 +189,12 @@ class _NoCacheSession(requests.Session):
 
 
 def _make_tidal_api(token: str, user_id: str, country_code: str):
+    """Instantiate TidalApi directly with shared-TLS pooled session (zero SQLite CachedSession locks)."""
     from tiddl.api import TidalApi
-    api = TidalApi(token=token, user_id=str(user_id or ''), country_code=(country_code or 'BR').upper(), omit_cache=True)
-    try:
-        api.session.close()
-    except Exception:
-        pass
-    sess = _NoCacheSession()
-    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
-    sess.mount('https://', adapter)
-    sess.mount('http://', adapter)
+    api = TidalApi.__new__(TidalApi)
+    api.user_id = str(user_id or '')
+    api.country_code = (country_code or 'BR').upper()
+    sess = make_pooled_session(16, _NoCacheSession)
     sess.headers.update({'Authorization': f'Bearer {token}', 'Accept': 'application/json'})
     api.session = sess
     return api
@@ -213,10 +218,12 @@ def download_tidal_resource_native(
     on_progress: Callable[[dict], None] | None = None,
     on_log: Callable[[str], None] | None = None,
     secondary_token: str = '',
+    extra_urls: list[str] | None = None,
+    custom_title: str = '',
 ) -> dict:
-    """Download TIDAL track/album/playlist/mix directly in-process using pooled HTTP + ThreadPoolExecutor."""
+    """Download TIDAL track/album/playlist/mix/batch directly in-process using shared-TLS HTTP + ThreadPoolExecutor."""
     from tiddl.download import parseTrackStream
-    from tiddl.metadata import Cover, addMetadata
+    from tiddl.metadata import addMetadata
 
     pause_ev = pause_event or threading.Event()
     cancel_ev = cancel_event or threading.Event()
@@ -238,62 +245,74 @@ def download_tidal_resource_native(
         if secondary_token and secondary_token != token
         else None
     )
-    parts = [s for s in urlsplit(url.strip()).path.split('/') if s]
-    if parts and parts[0].lower() in ('browse', 'view'):
-        parts = parts[1:]
-    if len(parts) < 2:
-        raise ValueError(f'URL TIDAL inválida: {url}')
-    kind, res_id = parts[0].lower(), parts[1]
 
     tracks = []
-    resource_title = ''
+    track_ids_todo: list[int] = []
+    resource_title = custom_title or ''
     album_artist = ''
     playlist_title = ''
 
-    if kind == 'track':
-        tr = api.getTrack(int(res_id))
-        tracks = [tr]
-        art = getattr(getattr(tr, 'artist', None), 'name', '')
-        resource_title = f'{art} - {tr.title}' if art else tr.title
-    elif kind == 'album':
-        alb = api.getAlbum(int(res_id))
-        resource_title = alb.title
-        album_artist = getattr(getattr(alb, 'artist', None), 'name', '')
-        offset = 0
-        while offset < 1000:
-            page = api.getAlbumItems(int(res_id), limit=100, offset=offset)
-            items = [it.item for it in (page.items or []) if hasattr(it, 'item')]
-            tracks.extend(items)
-            if len(items) < 100:
-                break
-            offset += 100
-    elif kind == 'playlist':
-        pl = api.getPlaylist(res_id)
-        playlist_title = pl.title
-        resource_title = pl.title
-        offset = 0
-        while offset < 10000:
-            page = api.getPlaylistItems(res_id, limit=100, offset=offset)
-            items = [it.item for it in (page.items or []) if hasattr(it, 'item')]
-            tracks.extend(items)
-            if len(items) < 100:
-                break
-            offset += 100
-    elif kind == 'mix':
-        page = api.getMixItems(res_id)
-        tracks = [it.item for it in (page.items or []) if hasattr(it, 'item')]
-        resource_title = f'Mix {res_id}'
+    if extra_urls:
+        for u in extra_urls:
+            segs = [s for s in urlsplit(str(u).strip()).path.split('/') if s]
+            if segs and segs[0].lower() in ('browse', 'view'):
+                segs = segs[1:]
+            if len(segs) >= 2 and segs[0].lower() == 'track':
+                try:
+                    track_ids_todo.append(int(segs[1]))
+                except ValueError:
+                    pass
+        if not resource_title:
+            resource_title = f'TIDAL ({len(track_ids_todo)} faixas)'
     else:
-        raise ValueError(f'Tipo TIDAL não suportado: {kind}')
+        parts = [s for s in urlsplit(url.strip()).path.split('/') if s]
+        if parts and parts[0].lower() in ('browse', 'view'):
+            parts = parts[1:]
+        if len(parts) < 2:
+            raise ValueError(f'URL TIDAL inválida: {url}')
+        kind, res_id = parts[0].lower(), parts[1]
 
-    total = len(tracks)
+        if kind == 'track':
+            tr = api.getTrack(int(res_id))
+            tracks = [tr]
+            art = getattr(getattr(tr, 'artist', None), 'name', '')
+            resource_title = resource_title or (f'{art} - {tr.title}' if art else tr.title)
+        elif kind == 'album':
+            alb = api.getAlbum(int(res_id))
+            resource_title = resource_title or alb.title
+            album_artist = getattr(getattr(alb, 'artist', None), 'name', '')
+            offset = 0
+            while offset < 1000:
+                page = api.getAlbumItems(int(res_id), limit=100, offset=offset)
+                items = [it.item for it in (page.items or []) if hasattr(it, 'item')]
+                tracks.extend(items)
+                if len(items) < 100:
+                    break
+                offset += 100
+        elif kind == 'playlist':
+            pl = api.getPlaylist(res_id)
+            playlist_title = pl.title
+            resource_title = resource_title or pl.title
+            offset = 0
+            while offset < 10000:
+                page = api.getPlaylistItems(res_id, limit=100, offset=offset)
+                items = [it.item for it in (page.items or []) if hasattr(it, 'item')]
+                tracks.extend(items)
+                if len(items) < 100:
+                    break
+                offset += 100
+        elif kind == 'mix':
+            page = api.getMixItems(res_id)
+            tracks = [it.item for it in (page.items or []) if hasattr(it, 'item')]
+            resource_title = resource_title or f'Mix {res_id}'
+        else:
+            raise ValueError(f'Tipo TIDAL não suportado: {kind}')
+
+    total = len(track_ids_todo) if track_ids_todo else len(tracks)
     if on_progress:
         on_progress({'title': resource_title, 'cur': 0, 'total': total, 'pct': 0, 'track': '', 'speed': ''})
 
-    session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
-    session.mount('https://', adapter)
-    session.mount('http://', adapter)
+    session = make_pooled_session(16)
 
     lock = threading.Lock()
     done_cnt = 0
@@ -309,16 +328,30 @@ def download_tidal_resource_native(
             if cover_uuid in cover_cache:
                 return cover_cache[cover_uuid]
         try:
-            data = Cover(cover_uuid, size=1280).content
+            cov_url = f'https://resources.tidal.com/images/{cover_uuid.replace("-", "/")}/1280x1280.jpg'
+            rc = session.get(cov_url, timeout=12)
+            data = rc.content if rc.status_code == 200 else b''
         except Exception:
             data = b''
         with cover_lock:
             cover_cache[cover_uuid] = data
         return data
 
-    def process_one(idx: int, tr) -> None:
+    def process_one(idx: int, item) -> None:
         nonlocal done_cnt
         if not _wait_if_paused(pause_ev, cancel_ev):
+            return
+        try:
+            tr = api.getTrack(int(item)) if isinstance(item, int) else item
+        except Exception as exc:
+            with lock:
+                done_cnt += 1
+                failed_items.append({'url': f'https://tidal.com/track/{item}', 'title': str(item), 'error': str(exc)})
+                pct = int(done_cnt * 100 / max(1, total))
+                if on_log:
+                    on_log(f'  ✖ [{done_cnt}/{total}] Track {item}: {exc}')
+                if on_progress:
+                    on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': str(item), 'speed': 'Erro'})
             return
         art_name = getattr(getattr(tr, 'artist', None), 'name', '') or ''
         tr_title = getattr(tr, 'title', '') or f'Track {idx}'
@@ -396,9 +429,10 @@ def download_tidal_resource_native(
                     on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': display, 'speed': 'Erro'})
 
     workers = max(1, min(int(threads or 8), 8))
+    work_items = track_ids_todo if track_ids_todo else tracks
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(process_one, idx, tr) for idx, tr in enumerate(tracks, start=1)]
+            futs = [pool.submit(process_one, idx, it) for idx, it in enumerate(work_items, start=1)]
             for fut in as_completed(futs):
                 if cancel_ev.is_set():
                     break

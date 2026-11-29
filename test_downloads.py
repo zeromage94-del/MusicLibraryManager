@@ -702,6 +702,31 @@ class DownloadConfigAndCliTests(unittest.TestCase):
             self.assertEqual(info2['hires_token'], t_old)
             self.assertEqual(info2['token'], t_new)
 
+        # 5) 16-bit LOSSLESS playlist track upgrades to 24-bit HI_RES_LOSSLESS when catalog has Hi-Res release
+        lo_tr = SimpleNamespace(id=301, title='Track Z', artist=SimpleNamespace(name='Artist Z'), duration=200, isrc='USZ301', audioQuality='LOSSLESS')
+        hr_tr = SimpleNamespace(
+            id=302, title='Track Z', artist=SimpleNamespace(name='Artist Z'), duration=200, isrc='USZ301',
+            audioQuality='HI_RES_LOSSLESS', mediaMetadata=SimpleNamespace(tags=['HIRES_LOSSLESS']),
+        )
+
+        class HiResUpgradeApi:
+            def getTrackStream(self, tid, quality='HI_RES_LOSSLESS'):
+                return SimpleNamespace(audioQuality='HI_RES_LOSSLESS' if tid == 302 else 'LOSSLESS')
+            def getSearch(self, q):
+                return SimpleNamespace(tracks=SimpleNamespace(items=[lo_tr, hr_tr]))
+
+        st24, ch24 = tidal_engine._fetch_best_tidal_stream(HiResUpgradeApi(), lo_tr, 'HI_RES_LOSSLESS')
+        self.assertEqual(ch24.id, 302)
+        self.assertEqual(st24.audioQuality, 'HI_RES_LOSSLESS')
+
+        # 6) _make_tidal_api uses SharedTLSAdapter (zero SQLite CachedSession) and sets from_cache=False
+        api_obj = tidal_engine._make_tidal_api('tok', '1', 'BR')
+        try:
+            self.assertIsInstance(api_obj.session, tidal_engine._NoCacheSession)
+            self.assertIsInstance(api_obj.session.get_adapter('https://api.tidal.com'), audio_engine.SharedTLSAdapter)
+        finally:
+            api_obj.session.close()
+
 
 if __name__ == '__main__':
     unittest.main()

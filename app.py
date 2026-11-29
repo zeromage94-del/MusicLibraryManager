@@ -1622,7 +1622,8 @@ class PlaylistPreviewDialog(QDialog):
                 return
             self.tracks = data.get('tracks') or []
             src = data.get('source') or ''
-            self.header_lbl.setText(f'{data.get("title") or src} • {len(self.tracks)} faixa(s)')
+            self.preview_title = str(data.get('title') or src)
+            self.header_lbl.setText(f'{self.preview_title} • {len(self.tracks)} faixa(s)')
             if data.get('note'):
                 self.status_lbl.setText(str(data['note']))
             self.match_tidal_btn.setVisible(src != 'TIDAL' and bool(tok))
@@ -1798,6 +1799,8 @@ class NativeDownloadWorker(QThread):
                     on_progress=lambda d: self.progress_sig.emit(self.row, d),
                     on_log=self.log_sig.emit,
                     secondary_token=c.get('tidal_hires_token', ''),
+                    extra_urls=c.get('batch_urls'),
+                    custom_title=c.get('batch_title', ''),
                 )
                 result_title = res.get('title') or result_title
                 failed_items = res.get('failed') or []
@@ -2935,8 +2938,17 @@ class MainWindow(QMainWindow):
         dlg = PlaylistPreviewDialog(self, raw_links[0])
         if dlg.exec() == QDialog.Accepted and dlg.selected_urls:
             entries = getattr(dlg, 'selected_entries', [(u, u) for u in dlg.selected_urls])
-            self._queued_display_names = {u: disp for u, disp in entries}
-            self.links.setPlainText('\n'.join(dlg.selected_urls))
+            tidal_urls = [u for u, _ in entries if 'tidal.com/track/' in u]
+            other_entries = [(u, d) for u, d in entries if 'tidal.com/track/' not in u]
+            if len(tidal_urls) > 1 and read_tidal_token_info().get('connected'):
+                btitle = getattr(dlg, 'preview_title', 'Seleção TIDAL') or 'Seleção TIDAL'
+                self._pending_tidal_batch = {'key': tidal_urls[0], 'title': btitle, 'urls': tidal_urls}
+                self._queued_display_names = {tidal_urls[0]: f'{btitle} ({len(tidal_urls)} faixas)', **{u: d for u, d in other_entries}}
+                self.links.setPlainText('\n'.join([tidal_urls[0], *[u for u, _ in other_entries]]))
+            else:
+                self._pending_tidal_batch = None
+                self._queued_display_names = {u: disp for u, disp in entries}
+                self.links.setPlainText('\n'.join(dlg.selected_urls))
             self.add_jobs()
 
     def download_from_omnibar(self):
@@ -2973,12 +2985,31 @@ class MainWindow(QMainWindow):
 
             name_map = getattr(self, '_queued_display_names', {})
             self._queued_display_names = {}
+            pending_batch = getattr(self, '_pending_tidal_batch', None)
+            self._pending_tidal_batch = None
+            if not hasattr(self, '_batch_payloads'):
+                self._batch_payloads = {}
 
             skip_dupes = hasattr(self, 'skip_existing_chk') and self.skip_existing_chk.isChecked()
             invalid = []
             valid_items = []
             skipped = 0
             for raw in dict.fromkeys(raw_links):
+                if pending_batch and raw == pending_batch.get('key'):
+                    b_urls = list(pending_batch['urls'])
+                    if skip_dupes:
+                        filtered = []
+                        for bu in b_urls:
+                            if self.download_cache.has_valid(f'TIDAL:{bu}'):
+                                skipped += 1
+                            else:
+                                filtered.append(bu)
+                        b_urls = filtered
+                    if not b_urls:
+                        continue
+                    disp = f"{pending_batch['title']} ({len(b_urls)} faixas)"
+                    valid_items.append(('TIDAL', b_urls[0], disp, {'urls': b_urls, 'title': pending_batch['title']}))
+                    continue
                 svc, data = can_submit_url(raw, lossless_only=(self.download_policy.currentData() == 'flac'))
                 if not svc:
                     invalid.append(raw + ': ' + data)
@@ -2989,7 +3020,7 @@ class MainWindow(QMainWindow):
                         skipped += 1
                         continue
                 disp = name_map.get(raw) or name_map.get(data) or data
-                valid_items.append((svc, data, disp))
+                valid_items.append((svc, data, disp, None))
 
             batch_dir = make_download_batch_dir(root) if (valid_items and flat_mode) else None
             if batch_dir is not None:
@@ -3002,13 +3033,15 @@ class MainWindow(QMainWindow):
             count = 0
             self.table.setUpdatesEnabled(False)
             try:
-                for svc, data, disp in valid_items:
+                for svc, data, disp, batch_meta in valid_items:
                     target_dir = batch_dir if batch_dir is not None else (root / svc)
                     q_label = tidal_q_label if svc == 'TIDAL' else ('FLAC/Best' if svc in ('Qobuz', 'Deezer', 'Bandcamp') else spot_q_label)
                     row = self.table.rowCount()
                     self.table.insertRow(row)
                     for col, value in enumerate([svc, disp, q_label, 'Na fila']):
                         self.table.setItem(row, col, QTableWidgetItem(value))
+                    if batch_meta is not None:
+                        self._batch_payloads[row] = batch_meta
                     self.queue.append((svc, data, row, target_dir, flat_mode, q_label, preset, 0, disp))
                     count += 1
             finally:
@@ -3151,9 +3184,12 @@ class MainWindow(QMainWindow):
                         args = build_spotdl_download_args(url, spot_quality, ffmpeg_bin, threads=threads, flat_mode=flat_mode, rename_preset=preset)
 
                 cancel_ev = threading.Event()
+                batch_meta = getattr(self, '_batch_payloads', {}).pop(row, None)
                 cfg = {
                     'svc': svc,
                     'url': url,
+                    'batch_urls': batch_meta['urls'] if batch_meta else None,
+                    'batch_title': batch_meta['title'] if batch_meta else '',
                     'display_name': disp,
                     'target_dir': target_dir,
                     'staging_dir': staging_dir,
