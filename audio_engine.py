@@ -1,7 +1,7 @@
 """Audio analysis, ReplayGain, LRC extraction, compact export, playlist preview, and ISRC matching."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 import json
 import os
 import re
@@ -615,9 +615,11 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
         kind, res_id = parts[0].lower(), parts[1]
         tracks: list[dict] = []
         title = f'TIDAL {kind}'
+        hero_cov = ''
         if kind == 'playlist':
             meta = _tidal_get_json(f'playlists/{res_id}?countryCode={cc}', tidal_token)
             title = str(meta.get('title') or title)
+            hero_cov = _tidal_img_url(str(meta.get('squareImage') or meta.get('image') or ''), 640)
             offset = 0
             while offset < 10000:
                 page = _tidal_get_json(f'playlists/{res_id}/items?countryCode={cc}&limit=100&offset={offset}', tidal_token)
@@ -626,15 +628,17 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
                     t = entry.get('item') or entry
                     if not t.get('id'):
                         continue
+                    alb = t.get('album') or {}
                     tracks.append({
                         'index': idx,
                         'title': str(t.get('title') or ''),
                         'artist': str((t.get('artist') or {}).get('name') or ''),
-                        'album': str((t.get('album') or {}).get('title') or ''),
+                        'album': str(alb.get('title') or ''),
                         'duration_s': int(t.get('duration') or 0),
                         'isrc': str(t.get('isrc') or ''),
                         'quality': str(t.get('audioQuality') or ''),
                         'url': f'https://tidal.com/track/{t["id"]}',
+                        'cover_url': _tidal_img_url(str(alb.get('cover') or ''), 160),
                     })
                 if len(items) < 100:
                     break
@@ -642,6 +646,8 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
         elif kind == 'album':
             meta = _tidal_get_json(f'albums/{res_id}?countryCode={cc}', tidal_token)
             title = str(meta.get('title') or title)
+            hero_cov = _tidal_img_url(str(meta.get('cover') or ''), 640)
+            cov_small = _tidal_img_url(str(meta.get('cover') or ''), 160)
             page = _tidal_get_json(f'albums/{res_id}/tracks?countryCode={cc}&limit=100', tidal_token)
             for idx, t in enumerate(page.get('items') or [], start=1):
                 tracks.append({
@@ -653,21 +659,47 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
                     'isrc': str(t.get('isrc') or ''),
                     'quality': str(t.get('audioQuality') or ''),
                     'url': f'https://tidal.com/track/{t["id"]}',
+                    'cover_url': cov_small,
                 })
         elif kind == 'track':
             t = _tidal_get_json(f'tracks/{res_id}?countryCode={cc}', tidal_token)
+            alb = t.get('album') or {}
             title = str(t.get('title') or title)
+            hero_cov = _tidal_img_url(str(alb.get('cover') or ''), 640)
             tracks.append({
                 'index': 1,
                 'title': title,
                 'artist': str((t.get('artist') or {}).get('name') or ''),
-                'album': str((t.get('album') or {}).get('title') or ''),
+                'album': str(alb.get('title') or ''),
                 'duration_s': int(t.get('duration') or 0),
                 'isrc': str(t.get('isrc') or ''),
                 'quality': str(t.get('audioQuality') or ''),
                 'url': f'https://tidal.com/track/{t["id"]}',
+                'cover_url': _tidal_img_url(str(alb.get('cover') or ''), 160),
             })
-        return {'title': title, 'source': 'TIDAL', 'tracks': tracks}
+        elif kind == 'mix':
+            page = _tidal_get_json(f'mixes/{res_id}/items?countryCode={cc}&limit=100', tidal_token)
+            title = f'Mix TIDAL {res_id[:8]}'
+            for idx, entry in enumerate(page.get('items') or [], start=1):
+                t = entry.get('item') or entry
+                if not t.get('id'):
+                    continue
+                alb = t.get('album') or {}
+                cov_u = _tidal_img_url(str(alb.get('cover') or ''), 160)
+                if not hero_cov and cov_u:
+                    hero_cov = _tidal_img_url(str(alb.get('cover') or ''), 640)
+                tracks.append({
+                    'index': idx,
+                    'title': str(t.get('title') or ''),
+                    'artist': str((t.get('artist') or {}).get('name') or ''),
+                    'album': str(alb.get('title') or ''),
+                    'duration_s': int(t.get('duration') or 0),
+                    'isrc': str(t.get('isrc') or ''),
+                    'quality': str(t.get('audioQuality') or ''),
+                    'url': f'https://tidal.com/track/{t["id"]}',
+                    'cover_url': cov_u,
+                })
+        return {'title': title, 'source': 'TIDAL', 'tracks': tracks, 'cover_url': hero_cov}
 
     if svc == 'Spotify':
         fast = _fetch_spotify_embed_preview(ident)
@@ -878,14 +910,22 @@ def search_tidal_v2_tracks(query: str, tidal_token: str, country_code: str = 'BR
     return []
 
 
-def match_tracks_to_tidal_flac(tracks: list[dict], tidal_token: str, country_code: str = 'BR') -> tuple[list[dict], int]:
+def match_tracks_to_tidal_flac(
+    tracks: list[dict],
+    tidal_token: str,
+    country_code: str = 'BR',
+    cancel_event: threading.Event | None = None,
+) -> tuple[list[dict], int]:
     """Match Spotify/Web tracks to highest-resolution TIDAL lossless FLAC releases via TIDAL v2 search."""
     if not tidal_token:
         raise ValueError('Token TIDAL necessário para buscar equivalentes FLAC.')
     cc = (country_code or 'BR').strip().upper()
+    cancel_ev = cancel_event or threading.Event()
 
     def match_one(item: dict) -> dict:
         copy = dict(item)
+        if cancel_ev.is_set():
+            return copy
         if str(copy.get('url', '')).startswith('https://tidal.com/'):
             return copy
         isrc = str(copy.get('isrc') or '').strip().upper()
@@ -906,6 +946,8 @@ def match_tracks_to_tidal_flac(tracks: list[dict], tidal_token: str, country_cod
 
         found = None
         for q_str in queries:
+            if cancel_ev.is_set():
+                return copy
             try:
                 items = search_tidal_v2_tracks(q_str, tidal_token, country_code=cc, limit=25, timeout=8)
                 ranked = rank_tidal_candidates(items, title_s, artist_s, duration_s=dur, isrc=isrc)
@@ -925,8 +967,25 @@ def match_tracks_to_tidal_flac(tracks: list[dict], tidal_token: str, country_cod
     if len(tracks) <= 1:
         out = [match_one(t) for t in tracks]
     else:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            out = list(pool.map(match_one, tracks))
+        pool = ThreadPoolExecutor(max_workers=4)
+        out = [dict(t) for t in tracks]
+        try:
+            fut_to_idx = {pool.submit(match_one, t): i for i, t in enumerate(tracks)}
+            pending = set(fut_to_idx.keys())
+            while pending:
+                if cancel_ev.is_set():
+                    for pf in pending:
+                        pf.cancel()
+                    break
+                done_set, pending = futures_wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                for fut in done_set:
+                    idx = fut_to_idx[fut]
+                    try:
+                        out[idx] = fut.result()
+                    except Exception:
+                        pass
+        finally:
+            pool.shutdown(wait=not cancel_ev.is_set(), cancel_futures=True)
     matched_count = sum(1 for c in out if c.get('matched_tidal'))
     return out, matched_count
 
@@ -1289,39 +1348,56 @@ def fetch_tidal_user_playlists(tidal_token: str, user_id: str, country_code: str
     return out
 
 
+def _track_dedupe_keys(artist: str, title: str) -> set[tuple[str, str]]:
+    """Produce exact and base normalized keys to guarantee zero duplicate song recommendations."""
+    a_full = norm(artist or '')
+    a_prim = norm(re.split(r',|&|feat\.?|ft\.?', artist or '', flags=re.I)[0])
+    t_full = norm(title or '')
+    t_base = norm(_strip_chained_suffixes(title or ''))
+    t_core = norm(re.split(r'\s+-\s+', _strip_chained_suffixes(title or ''), maxsplit=1)[0])
+    keys: set[tuple[str, str]] = set()
+    for a in (a_full, a_prim):
+        if not a:
+            continue
+        for t in (t_full, t_base, t_core):
+            if t:
+                keys.add((a, t))
+    if not keys and t_core:
+        keys.add(('', t_core))
+    return keys
+
+
 def fetch_similar_tracks_for_seeds(seed_tracks: list[dict], tidal_token: str, country_code: str = 'BR',
-                                   limit: int = 18) -> list[dict]:
-    """Return curated similar tracks/artists using TIDAL track radio for a playlist or track list."""
+                                   limit: int = 20, extra_exclude_tracks: list[dict] | None = None) -> list[dict]:
+    """Return strictly non-duplicate curated tracks/artists using TIDAL radio for all seeds & local library."""
     if not tidal_token or not seed_tracks:
         return []
     cc = (country_code or 'BR').strip().upper()
-    existing_keys = {
-        (norm(str(t.get('artist') or '')), norm(str(t.get('title') or '')))
-        for t in seed_tracks
-        if t.get('title')
-    }
+    existing_keys: set[tuple[str, str]] = set()
     existing_ids: set[str] = set()
-    seed_ids: list[str] = []
-    for t in seed_tracks:
+    all_known = list(seed_tracks) + list(extra_exclude_tracks or [])
+    for t in all_known:
+        existing_keys.update(_track_dedupe_keys(str(t.get('artist') or ''), str(t.get('title') or '')))
         u = str(t.get('url') or '')
         if 'tidal.com/track/' in u:
             tid = u.rstrip('/').split('/')[-1].split('?')[0]
             if tid.isdigit():
                 existing_ids.add(tid)
-                if len(seed_ids) < 4 and len(seed_ids) < len(seed_tracks):
-                    seed_ids.append(tid)
+        if t.get('id') and str(t.get('id')).isdigit():
+            existing_ids.add(str(t['id']))
 
-    # Spread picks across playlist if many TIDAL tracks exist
-    if len(existing_ids) > 4:
-        tidal_all = [str(t.get('url', '')).rstrip('/').split('/')[-1].split('?')[0] for t in seed_tracks if 'tidal.com/track/' in str(t.get('url', ''))]
-        tidal_all = [x for x in tidal_all if x.isdigit()]
-        step = max(1, len(tidal_all) // 4)
-        seed_ids = [tidal_all[i] for i in range(0, len(tidal_all), step)][:4]
-
-    # If seeds came from Spotify/Web, resolve up to 3 seeds via TIDAL v2 search
-    if not seed_ids:
-        step = max(1, len(seed_tracks) // 3)
-        for t in [seed_tracks[i] for i in range(0, len(seed_tracks), step)][:3]:
+    tidal_all = [
+        str(t.get('url', '')).rstrip('/').split('/')[-1].split('?')[0]
+        for t in seed_tracks if 'tidal.com/track/' in str(t.get('url', ''))
+    ]
+    tidal_all = [x for x in tidal_all if x.isdigit()]
+    seed_ids: list[str] = []
+    if tidal_all:
+        step = max(1, len(tidal_all) // 5)
+        seed_ids = [tidal_all[i] for i in range(0, len(tidal_all), step)][:5]
+    else:
+        step = max(1, len(seed_tracks) // 4)
+        for t in [seed_tracks[i] for i in range(0, len(seed_tracks), step)][:4]:
             q = f"{t.get('artist', '')} {t.get('title', '')}".strip()
             if not q:
                 continue
@@ -1341,7 +1417,7 @@ def fetch_similar_tracks_for_seeds(seed_tracks: list[dict], tidal_token: str, co
     def load_radio(tid: str) -> list[dict]:
         try:
             r = _get_pooled_session().get(
-                f'https://api.tidal.com/v1/tracks/{tid}/radio?countryCode={cc}&limit=16',
+                f'https://api.tidal.com/v1/tracks/{tid}/radio?countryCode={cc}&limit=25',
                 headers={'Authorization': f'Bearer {tidal_token}', 'Accept': 'application/json'},
                 timeout=8,
             )
@@ -1349,7 +1425,7 @@ def fetch_similar_tracks_for_seeds(seed_tracks: list[dict], tidal_token: str, co
         except Exception:
             return []
 
-    with ThreadPoolExecutor(max_workers=min(4, len(seed_ids))) as pool:
+    with ThreadPoolExecutor(max_workers=min(5, len(seed_ids))) as pool:
         pages = list(pool.map(load_radio, seed_ids))
 
     suggestions: list[dict] = []
@@ -1363,11 +1439,11 @@ def fetch_similar_tracks_for_seeds(seed_tracks: list[dict], tidal_token: str, co
             art_s = str((tr.get('artist') or {}).get('name') or '').strip()
             if not art_s and tr.get('artists'):
                 art_s = str((tr['artists'][0] or {}).get('name') or '').strip()
-            key = (norm(art_s), norm(title_s))
-            if not title_s or key in existing_keys:
+            t_keys = _track_dedupe_keys(art_s, title_s)
+            if not title_s or (t_keys & existing_keys):
                 continue
             seen_out.add(tid)
-            existing_keys.add(key)
+            existing_keys.update(t_keys)
             alb = tr.get('album') or {}
             cov_id = str(alb.get('cover') or '')
             suggestions.append({
@@ -1378,11 +1454,206 @@ def fetch_similar_tracks_for_seeds(seed_tracks: list[dict], tidal_token: str, co
                 'duration_s': int(tr.get('duration') or 0),
                 'quality': str(tr.get('audioQuality') or 'LOSSLESS'),
                 'url': f'https://tidal.com/track/{tid}',
-                'cover_url': f'https://resources.tidal.com/images/{cov_id.replace("-", "/")}/320x320.jpg' if cov_id else '',
+                'cover_url': f'https://resources.tidal.com/images/{cov_id.replace("-", "/")}/160x160.jpg' if cov_id else '',
             })
             if len(suggestions) >= limit:
                 return suggestions
     return suggestions
+
+
+def _tidal_img_url(uuid_str: str, size: int = 320) -> str:
+    s = (uuid_str or '').strip()
+    return f'https://resources.tidal.com/images/{s.replace("-", "/")}/{size}x{size}.jpg' if s else ''
+
+
+def fetch_tidal_page_feed(page_path: str, tidal_token: str, country_code: str = 'BR') -> dict:
+    """Fetch official TIDAL Desktop page feeds (home, explore, genre_dance_electronic, genre_indierock, etc.)."""
+    if not tidal_token:
+        return {'title': '', 'playlists': [], 'mixes': [], 'tracks': [], 'albums': []}
+    cc = (country_code or 'BR').strip().upper()
+    clean_p = (page_path or 'pages/home').lstrip('/')
+    url = f'https://api.tidal.com/v1/{clean_p}?countryCode={cc}&deviceType=DESKTOP&locale=pt_BR'
+    r = _get_pooled_session().get(url, headers={'Authorization': f'Bearer {tidal_token}', 'Accept': 'application/json'}, timeout=10)
+    if r.status_code != 200:
+        return {'title': clean_p, 'playlists': [], 'mixes': [], 'tracks': [], 'albums': []}
+    data = r.json() or {}
+    playlists, mixes, tracks, albums = [], [], [], []
+    seen_p, seen_m, seen_t, seen_a = set(), set(), set(), set()
+    for row in data.get('rows') or []:
+        for mod in row.get('modules') or []:
+            m_title = str(mod.get('title') or '')
+            items = ((mod.get('pagedList') or {}).get('items')) or []
+            m_type = str(mod.get('type') or '')
+            for it in items:
+                if m_type == 'PLAYLIST_LIST' or it.get('uuid'):
+                    uid = str(it.get('uuid') or '')
+                    if uid and uid not in seen_p:
+                        seen_p.add(uid)
+                        playlists.append({
+                            'uuid': uid,
+                            'title': str(it.get('title') or 'Playlist TIDAL'),
+                            'subtitle': m_title or str(it.get('description') or ''),
+                            'tracks_count': int(it.get('numberOfTracks') or 0),
+                            'url': f'https://tidal.com/playlist/{uid}',
+                            'cover_url': _tidal_img_url(it.get('squareImage') or it.get('image') or '', 320),
+                        })
+                elif m_type == 'MIX_LIST' or (it.get('id') and 'mix' in str(it.get('mixType') or m_title).lower()):
+                    mid = str(it.get('id') or '')
+                    if mid and mid not in seen_m:
+                        seen_m.add(mid)
+                        imgs = it.get('images') or {}
+                        cov = (imgs.get('SMALL') or imgs.get('MEDIUM') or {}).get('url') or ''
+                        mixes.append({
+                            'id': mid,
+                            'title': str(it.get('title') or 'My Mix'),
+                            'subtitle': str(it.get('subTitle') or m_title),
+                            'url': f'https://tidal.com/mix/{mid}',
+                            'cover_url': cov,
+                        })
+                elif m_type == 'TRACK_LIST':
+                    tid = str(it.get('id') or '')
+                    if tid and tid not in seen_t:
+                        seen_t.add(tid)
+                        art_s = str((it.get('artist') or {}).get('name') or '')
+                        if not art_s and it.get('artists'):
+                            art_s = str((it['artists'][0] or {}).get('name') or '')
+                        alb = it.get('album') or {}
+                        tracks.append({
+                            'id': tid,
+                            'title': str(it.get('title') or ''),
+                            'artist': art_s,
+                            'album': str(alb.get('title') or ''),
+                            'duration_s': int(it.get('duration') or 0),
+                            'quality': str(it.get('audioQuality') or 'LOSSLESS'),
+                            'url': f'https://tidal.com/track/{tid}',
+                            'cover_url': _tidal_img_url(alb.get('cover') or '', 160),
+                        })
+                elif m_type == 'ALBUM_LIST':
+                    aid = str(it.get('id') or '')
+                    if aid and aid not in seen_a:
+                        seen_a.add(aid)
+                        art_s = str((it.get('artist') or {}).get('name') or '')
+                        if not art_s and it.get('artists'):
+                            art_s = str((it['artists'][0] or {}).get('name') or '')
+                        albums.append({
+                            'id': aid,
+                            'title': str(it.get('title') or ''),
+                            'artist': art_s,
+                            'url': f'https://tidal.com/album/{aid}',
+                            'cover_url': _tidal_img_url(it.get('cover') or '', 320),
+                        })
+    return {
+        'title': str(data.get('title') or clean_p),
+        'playlists': playlists,
+        'mixes': mixes,
+        'tracks': tracks,
+        'albums': albums,
+    }
+
+
+def fetch_curated_discovery_playlist(category: str, tidal_token: str, country_code: str = 'BR',
+                                     exclude_tracks: list[dict] | None = None, limit: int = 35) -> dict:
+    """Build a fresh, deduplicated TIDAL FLAC playlist by genre, global hits, new releases, or local seeds."""
+    if not tidal_token:
+        raise ValueError('Conecte o Token TIDAL primeiro para gerar playlists com curadoria.')
+    cc = (country_code or 'BR').strip().upper()
+    existing_keys: set[tuple[str, str]] = set()
+    existing_ids: set[str] = set()
+    for t in (exclude_tracks or []):
+        existing_keys.update(_track_dedupe_keys(str(t.get('artist') or ''), str(t.get('title') or '')))
+        u = str(t.get('url') or '')
+        if 'tidal.com/track/' in u:
+            existing_ids.add(u.rstrip('/').split('/')[-1].split('?')[0])
+
+    cat_map = {
+        'eletronica': ('Eletrônica • Mais Ouvidas & Lançamentos', 'pages/genre_dance_electronic', 106),
+        'rock_indie': ('Rock & Indie • Melhores Atuais & Mundo', 'pages/genre_indierock', 152),
+        'mpb_brasil': ('MPB & Brasil • Destaques & Novidades', 'pages/genre_local', 0),
+        'lancamentos': ('Lançamentos da Semana (TIDAL New)', 'pages/explore_new_music', 0),
+        'top_mundo': ('Top Mundo • Mais Ouvidas Agora', 'pages/explore_top_music', 0),
+        'hires': ('Hi-Res 24-bit Master • Curadoria TIDAL', 'pages/hires', 0),
+    }
+    label, tidal_page, deezer_genre = cat_map.get(category, ('Mix TIDAL Personalizado', 'pages/home', 0))
+    raw_candidates: list[dict] = []
+
+    if category == 'gosto_pessoal' and exclude_tracks:
+        sugg = fetch_similar_tracks_for_seeds(exclude_tracks, tidal_token, cc, limit=limit, extra_exclude_tracks=exclude_tracks)
+        return {'title': 'Para Você • Artistas Parecidos (Zero Repetidas)', 'source': 'TIDAL', 'tracks': sugg, 'playlists': [], 'mixes': [], 'filtered_out': 0}
+
+    feed = fetch_tidal_page_feed(tidal_page, tidal_token, cc)
+    raw_candidates.extend(feed.get('tracks') or [])
+    # Expand top 2 official TIDAL editorial playlists in that category
+    for pl in (feed.get('playlists') or [])[:2]:
+        try:
+            prev = fetch_playlist_preview(pl['url'], tidal_token=tidal_token, country_code=cc)
+            raw_candidates.extend((prev.get('tracks') or [])[:20])
+        except Exception:
+            pass
+    if not raw_candidates and feed.get('mixes'):
+        try:
+            mp = fetch_playlist_preview(feed['mixes'][0]['url'], tidal_token=tidal_token, country_code=cc)
+            raw_candidates.extend(mp.get('tracks') or [])
+        except Exception:
+            pass
+
+    # Enrich with global chart tracks matched to TIDAL FLAC (gives fresh current global hits!)
+    if deezer_genre or category in ('top_mundo', 'eletronica', 'rock_indie'):
+        try:
+            r_dz = _get_pooled_session().get(f'https://api.deezer.com/chart/{deezer_genre}/tracks?limit=20', timeout=6)
+            if r_dz.status_code == 200:
+                dz_items = [
+                    {
+                        'title': str(x.get('title') or ''),
+                        'artist': str((x.get('artist') or {}).get('name') or ''),
+                        'duration_s': int(x.get('duration') or 0),
+                        'url': '',
+                    }
+                    for x in ((r_dz.json() or {}).get('data') or [])
+                ]
+                matched, _ = match_tracks_to_tidal_flac(dz_items[:15], tidal_token, cc)
+                raw_candidates.extend([m for m in matched if m.get('matched_tidal')])
+        except Exception:
+            pass
+
+    final_tracks: list[dict] = []
+    filtered_out = 0
+    for idx, tr in enumerate(raw_candidates, start=1):
+        u = str(tr.get('url') or '')
+        tid = u.rstrip('/').split('/')[-1].split('?')[0] if 'tidal.com/track/' in u else str(tr.get('id') or '')
+        if not tid or tid in existing_ids:
+            if tid and tid in existing_ids:
+                filtered_out += 1
+            continue
+        title_s = str(tr.get('title') or '').strip()
+        art_s = str(tr.get('artist') or '').strip()
+        keys = _track_dedupe_keys(art_s, title_s)
+        if not title_s or (keys & existing_keys):
+            if title_s and (keys & existing_keys):
+                filtered_out += 1
+            continue
+        existing_ids.add(tid)
+        existing_keys.update(keys)
+        final_tracks.append({
+            'index': len(final_tracks) + 1,
+            'id': tid,
+            'title': title_s,
+            'artist': art_s,
+            'album': str(tr.get('album') or ''),
+            'duration_s': int(tr.get('duration_s') or 0),
+            'quality': str(tr.get('quality') or 'LOSSLESS'),
+            'url': f'https://tidal.com/track/{tid}',
+            'cover_url': str(tr.get('cover_url') or ''),
+        })
+        if len(final_tracks) >= limit:
+            break
+    return {
+        'title': label,
+        'source': 'TIDAL',
+        'tracks': final_tracks,
+        'playlists': list(feed.get('playlists') or []),
+        'mixes': list(feed.get('mixes') or []),
+        'filtered_out': filtered_out,
+    }
 
 
 def write_poweramp_m3u8(files: list[Path], playlist_name: str, dest_dir: Path) -> Path:

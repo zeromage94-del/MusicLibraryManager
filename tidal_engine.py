@@ -1,7 +1,7 @@
 """Native in-process download engine for TIDAL FLAC and Web/YouTube Music (zero CMD windows)."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 import os
 from pathlib import Path
 import re
@@ -465,7 +465,11 @@ def download_tidal_resource_native(
 
         try:
             t_track0 = time.perf_counter()
+            if cancel_ev.is_set():
+                return
             stream, active_tr = _fetch_best_tidal_stream(api, tr, tidal_q, on_log=on_log, secondary_api=secondary_api)
+            if cancel_ev.is_set():
+                return
             api_ms = int((time.perf_counter() - t_track0) * 1000)
             urls, ext = parseTrackStream(stream)
             raw_bytes = bytearray()
@@ -473,9 +477,13 @@ def download_tidal_resource_native(
             for u in urls:
                 if not _wait_if_paused(pause_ev, cancel_ev):
                     return
-                r = get_cdn_session().get(u, timeout=25)
-                r.raise_for_status()
-                raw_bytes.extend(r.content)
+                with get_cdn_session().get(u, timeout=25, stream=True) as r:
+                    r.raise_for_status()
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if cancel_ev.is_set():
+                            return
+                        if chunk:
+                            raw_bytes.extend(chunk)
             elapsed = max(0.01, time.perf_counter() - t0)
             dl_ms = int(elapsed * 1000)
             mbps = (len(raw_bytes) * 8) / (elapsed * 1_000_000)
@@ -485,16 +493,21 @@ def download_tidal_resource_native(
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.exists():
                 dest = dest.with_name(f'{dest.stem} ({active_tr.id}){dest.suffix}')
+            if cancel_ev.is_set():
+                return
             dest.write_bytes(bytes(raw_bytes))
 
             t_tag0 = time.perf_counter()
-            if target_ext == '.flac':
+            if target_ext == '.flac' and not cancel_ev.is_set():
                 unwrap_flac_no_window(dest, ffmpeg_bin)
 
+            if cancel_ev.is_set():
+                return
             cov_bytes = get_cover_bytes(getattr(getattr(active_tr, 'album', None), 'cover', '') or '')
             lyrics_txt = ''
             try:
-                lyrics_txt = api.getLyrics(active_tr.id).subtitles or ''
+                if not cancel_ev.is_set():
+                    lyrics_txt = api.getLyrics(active_tr.id).subtitles or ''
             except Exception:
                 lyrics_txt = ''
             try:
@@ -520,6 +533,8 @@ def download_tidal_resource_native(
                 if on_progress:
                     on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': display, 'speed': f'{mbps:.1f} Mbps'})
         except Exception as exc:
+            if cancel_ev.is_set():
+                return
             err_msg = str(exc)
             log_perf('TRACK_ERR', track=f'"{display}"', tid=getattr(tr, 'id', ''), err=f'"{err_msg[:180]}"')
             # Optional fallback on TIDAL 404 / unavailable
@@ -550,22 +565,26 @@ def download_tidal_resource_native(
     work_items = track_ids_todo if track_ids_todo else tracks
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
-        futs = [pool.submit(process_one, idx, it) for idx, it in enumerate(work_items, start=1)]
-        for fut in as_completed(futs):
+        pending = {pool.submit(process_one, idx, it) for idx, it in enumerate(work_items, start=1)}
+        while pending:
             if cancel_ev.is_set():
+                for pf in pending:
+                    pf.cancel()
                 break
-            try:
-                fut.result()
-            except Exception:
-                pass
+            done_set, pending = futures_wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+            for fut in done_set:
+                try:
+                    fut.result()
+                except Exception:
+                    pass
     finally:
-        pool.shutdown(wait=not cancel_ev.is_set(), cancel_futures=True)
         for obj in [*cdn_sessions, getattr(api, 'session', None), getattr(secondary_api, 'session', None)]:
             if obj is not None:
                 try:
                     obj.close()
                 except Exception:
                     pass
+        pool.shutdown(wait=not cancel_ev.is_set(), cancel_futures=True)
     return {
         'title': resource_title,
         'total': total,
@@ -659,9 +678,13 @@ def download_ytdlp_native(
         opts['ffmpeg_location'] = str(Path(ffmpeg_bin).resolve().parent)
 
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if isinstance(info, dict) and info.get('title'):
-            title_holder[0] = str(info['title'])
+        try:
+            info = ydl.extract_info(url, download=True)
+            if isinstance(info, dict) and info.get('title'):
+                title_holder[0] = str(info['title'])
+        except Exception as exc:
+            if not cancel_ev.is_set() and 'cancel' not in str(exc).lower():
+                raise
 
     exts = {'.flac', '.m4a', '.opus', '.mp3', '.ogg', '.wav'}
     final_files = [p for p in out_dir.rglob('*') if p.is_file() and p.suffix.lower() in exts and p.stat().st_size > 0]

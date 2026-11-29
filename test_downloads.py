@@ -918,6 +918,111 @@ class DownloadConfigAndCliTests(unittest.TestCase):
             self.assertEqual(sugg[0]['id'], '222')
             self.assertEqual(sugg[0]['quality'], 'HI_RES_LOSSLESS')
 
+    def test_zero_duplicate_extra_exclude_curated_genres_and_cancel_unlock(self):
+        import threading
+        import audio_engine
+
+        # 1. Extra exclude catches alternate releases/remasters already in playlist or disk
+        class FakeSess:
+            def get(self, url, headers=None, timeout=8):
+                return type('R', (), {
+                    'status_code': 200,
+                    'json': lambda _s: {'items': [
+                        {'id': 901, 'title': 'Fences (Remastered)', 'artist': {'name': 'Phoenix'}, 'duration': 220, 'audioQuality': 'LOSSLESS'},
+                        {'id': 902, 'title': 'Lasso', 'artist': {'name': 'Phoenix'}, 'duration': 170, 'audioQuality': 'LOSSLESS'},
+                        {'id': 903, 'title': 'Midnight Pretenders', 'artist': {'name': 'Tomoko Aran'}, 'album': {'title': 'Fuyukukan', 'cover': '1-2-3'}, 'duration': 340, 'audioQuality': 'HI_RES_LOSSLESS'},
+                    ]}
+                })()
+
+        with patch.object(audio_engine, '_get_pooled_session', return_value=FakeSess()):
+            sugg = audio_engine.fetch_similar_tracks_for_seeds(
+                [{'title': 'Lisztomania', 'artist': 'Phoenix', 'url': 'https://tidal.com/track/100'}],
+                'tok', 'BR', limit=10,
+                extra_exclude_tracks=[
+                    {'title': 'Fences', 'artist': 'Phoenix', 'id': '555'},
+                    {'title': 'Lasso - Radio Edit', 'artist': 'Phoenix', 'id': '556'},
+                ],
+            )
+        self.assertEqual([t['id'] for t in sugg], ['903'])
+
+        # 2. Curated genre feed excludes owned tracks (fully hermetic offline test)
+        fake_feed = {
+            'title': 'Eletrônica',
+            'playlists': [],
+            'mixes': [],
+            'tracks': [
+                {'id': '902', 'title': 'Lasso', 'artist': 'Phoenix', 'album': 'Wolfgang', 'quality': 'LOSSLESS', 'url': 'https://tidal.com/track/902'},
+                {'id': '999', 'title': 'Genesis', 'artist': 'Justice', 'album': 'Cross', 'quality': 'LOSSLESS', 'url': 'https://tidal.com/track/999'},
+            ],
+            'albums': [],
+        }
+        with patch.object(audio_engine, 'fetch_tidal_page_feed', return_value=fake_feed), \
+             patch.object(audio_engine, '_get_pooled_session', side_effect=OSError('offline')):
+            curated = audio_engine.fetch_curated_discovery_playlist(
+                'eletronica', 'tok', 'BR',
+                exclude_tracks=[{'title': 'Lasso', 'artist': 'Phoenix'}],
+                limit=10,
+            )
+        self.assertEqual([t['id'] for t in curated['tracks']], ['999'])
+        self.assertEqual(curated['filtered_out'], 1)
+
+        # 3. Cancelled match_tracks_to_tidal_flac exits early without HTTP calls
+        ev_cancel = threading.Event()
+        ev_cancel.set()
+        with patch.object(audio_engine, 'search_tidal_v2_tracks', side_effect=AssertionError('Should not search when cancelled')):
+            out, cnt = audio_engine.match_tracks_to_tidal_flac(
+                [{'title': 'A', 'artist': 'B', 'url': 'https://open.spotify.com/track/1'}],
+                'tok', 'BR', cancel_event=ev_cancel,
+            )
+        self.assertEqual(cnt, 0)
+        self.assertEqual(len(out), 1)
+
+    def test_poweramp_waveform_and_cancel_frees_slot_immediately(self):
+        import threading
+        from PySide6.QtWidgets import QApplication, QTableWidgetItem
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(mlm_app.MainWindow, '_refresh_deps', lambda self: None), \
+                 patch.object(mlm_app.MainWindow, 'refresh_history', lambda self: None):
+                win = mlm_app.MainWindow()
+                try:
+                    win.path_box.setText(tmp)
+                    self.assertTrue(hasattr(win, 'now_playing_page'))
+                    self.assertTrue(hasattr(win, 'np_waveform'))
+                    self.assertTrue(hasattr(win, 'lib_waveform'))
+                    self.assertTrue(hasattr(win, 'explore_hero'))
+                    win.np_waveform.set_progress(30000, 120000)
+
+                    # Simulate active job + queued job and verify cancel frees slot immediately
+                    ev = threading.Event()
+                    win.table.setRowCount(2)
+                    for r, st in ((0, 'Baixando...'), (1, 'Na fila')):
+                        win.table.setItem(r, 0, QTableWidgetItem('TIDAL'))
+                        win.table.setItem(r, 1, QTableWidgetItem(f'Track {r}'))
+                        win.table.setItem(r, 2, QTableWidgetItem('FLAC'))
+                        win.table.setItem(r, 3, QTableWidgetItem(st))
+                    win.active_jobs[0] = {'worker': None, 'cancel': ev, 'svc': 'TIDAL', 'url': 'u0', 'disp': 'Tudao'}
+                    win.queue.append(('Spotify', 'u1', 1, tmp, True, 'FLAC', 'flat_artist', 0, 'Top indies'))
+
+                    win.cancel()
+                    self.assertTrue(ev.is_set())
+                    self.assertEqual(len(win.active_jobs), 0)
+                    self.assertIn(0, win._cancelling_jobs)
+                    self.assertEqual(len(win.queue), 0)
+                    self.assertEqual(win.table.item(0, 3).text(), 'Cancelando...')
+                    self.assertEqual(win.table.item(1, 3).text(), 'Cancelado')
+
+                    # Late worker completion clears _cancelling_jobs and sets Cancelado
+                    win._on_worker_finished(0, {
+                        'exit_code': 130, 'cancelled': True, 'title': 'Tudao',
+                        'files': [], 'failed': [], 'audits': [],
+                        'target_dir': Path(tmp), 'svc': 'TIDAL', 'url': 'u0',
+                    })
+                    self.assertEqual(win.table.item(0, 3).text(), 'Cancelado')
+                    self.assertNotIn(0, win._cancelling_jobs)
+                finally:
+                    win.close()
+
 
 if __name__ == '__main__':
     unittest.main()
