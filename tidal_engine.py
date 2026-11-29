@@ -1,0 +1,414 @@
+"""Native in-process download engine for TIDAL FLAC and Web/YouTube Music (zero CMD windows)."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+import time
+from typing import Callable
+from urllib.parse import urlsplit
+
+import requests
+from requests.adapters import HTTPAdapter
+
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+_SAFE_RE = re.compile(r'[\\/:*?"<>|]+')
+
+
+def _safe_name(text: str) -> str:
+    cleaned = _SAFE_RE.sub('', (text or '').strip())
+    return re.sub(r'\s+', ' ', cleaned).strip() or 'Unknown'
+
+
+def _wait_if_paused(pause_event: threading.Event, cancel_event: threading.Event) -> bool:
+    """Block cleanly while paused; return False if cancelled."""
+    while pause_event.is_set():
+        if cancel_event.is_set():
+            return False
+        time.sleep(0.15)
+    return not cancel_event.is_set()
+
+
+def unwrap_flac_no_window(filepath: Path, ffmpeg_bin: str | None) -> None:
+    """Unwrap ISO BMFF / MP4-wrapped FLAC (ftypiso8) to native fLaC with zero CMD window."""
+    if filepath.suffix.lower() != '.flac' or not filepath.is_file() or not ffmpeg_bin:
+        return
+    try:
+        if filepath.read_bytes()[:4] == b'fLaC':
+            return
+    except OSError:
+        return
+    tmp = filepath.with_name(f'.unwrap_{filepath.stem}_{threading.get_ident()}.flac')
+    ok = False
+    for codec_args in (['-c:a', 'copy'], ['-c:a', 'flac']):
+        res = subprocess.run(
+            [ffmpeg_bin, '-y', '-v', 'error', '-i', str(filepath), '-vn', *codec_args, '-f', 'flac', str(tmp)],
+            capture_output=True,
+            creationflags=NO_WINDOW,
+        )
+        if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+            ok = True
+            break
+    if ok:
+        tmp.replace(filepath)
+    elif tmp.exists():
+        tmp.unlink(missing_ok=True)
+
+
+def _tidal_track_filename(track, idx: int, total: int, preset: str, playlist_title: str = '') -> Path:
+    artist = _safe_name(getattr(getattr(track, 'artist', None), 'name', '') or 'Unknown')
+    title = _safe_name(getattr(track, 'title', '') or f'Track {idx}')
+    album = _safe_name(getattr(getattr(track, 'album', None), 'title', '') or 'Unknown Album')
+    tnum = int(getattr(track, 'trackNumber', 0) or idx)
+    if preset == 'flat_numbered':
+        pad = max(2, len(str(max(1, total))))
+        return Path(f'{idx:0{pad}d} - {artist} - {title}')
+    if preset == 'organized':
+        if playlist_title:
+            return Path(_safe_name(playlist_title)) / f'{idx:02d}. {artist} - {title}'
+        return Path(artist) / album / f'{tnum:02d}. {title}'
+    return Path(f'{artist} - {title}')
+
+
+def _ytdlp_fallback_search(query: str, out_dir: Path, filename_stem: Path, ffmpeg_bin: str | None,
+                           quality_key: str = 'm4a_raw') -> Path | None:
+    """Fallback to YouTube Music / SoundCloud via in-process yt-dlp when TIDAL returns 404."""
+    try:
+        import yt_dlp
+    except ImportError:
+        return None
+    out_tpl = str(out_dir / f'{filename_stem}.%(ext)s')
+    opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'noplaylist': True,
+        'default_search': 'ytsearch1',
+        'format': 'bestaudio[ext=m4a]/bestaudio/best' if quality_key == 'm4a_raw' else 'bestaudio/best',
+        'outtmpl': out_tpl,
+        'postprocessors': [
+            {'key': 'FFmpegMetadata', 'add_metadata': True},
+            {'key': 'FFmpegThumbnailsConvertor', 'format': 'jpg'},
+            {'key': 'EmbedThumbnail'},
+        ],
+    }
+    if ffmpeg_bin:
+        opts['ffmpeg_location'] = str(Path(ffmpeg_bin).resolve().parent)
+    if quality_key == 'mp3_320':
+        opts['postprocessors'].insert(0, {'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '320'})
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([query])
+    for ext in ('.m4a', '.mp3', '.opus', '.webm', '.ogg'):
+        cand = out_dir / f'{filename_stem}{ext}'
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    return None
+
+
+def download_tidal_resource_native(
+    url: str,
+    token: str,
+    user_id: str,
+    country_code: str,
+    out_dir: Path,
+    quality: str = 'max',
+    covers: bool = True,
+    threads: int = 8,
+    rename_preset: str = 'flat_artist',
+    ffmpeg_bin: str | None = None,
+    fallback_404: bool = True,
+    spot_quality: str = 'm4a_raw',
+    pause_event: threading.Event | None = None,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[dict], None] | None = None,
+    on_log: Callable[[str], None] | None = None,
+) -> dict:
+    """Download TIDAL track/album/playlist/mix directly in-process using pooled HTTP + ThreadPoolExecutor."""
+    from tiddl.api import TidalApi
+    from tiddl.download import parseTrackStream
+    from tiddl.metadata import Cover, addMetadata
+
+    pause_ev = pause_event or threading.Event()
+    cancel_ev = cancel_event or threading.Event()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    q_map = {
+        'max': 'HI_RES_LOSSLESS',
+        'master': 'HI_RES_LOSSLESS',
+        'high': 'LOSSLESS',
+        'normal': 'HIGH',
+        'low': 'LOW',
+    }
+    tidal_q = q_map.get((quality or 'max').lower(), 'HI_RES_LOSSLESS')
+
+    api = TidalApi(token=token, user_id=str(user_id or ''), country_code=(country_code or 'BR').upper())
+    parts = [s for s in urlsplit(url.strip()).path.split('/') if s]
+    if parts and parts[0].lower() in ('browse', 'view'):
+        parts = parts[1:]
+    if len(parts) < 2:
+        raise ValueError(f'URL TIDAL inválida: {url}')
+    kind, res_id = parts[0].lower(), parts[1]
+
+    tracks = []
+    resource_title = ''
+    album_artist = ''
+    playlist_title = ''
+
+    if kind == 'track':
+        tr = api.getTrack(int(res_id))
+        tracks = [tr]
+        art = getattr(getattr(tr, 'artist', None), 'name', '')
+        resource_title = f'{art} - {tr.title}' if art else tr.title
+    elif kind == 'album':
+        alb = api.getAlbum(int(res_id))
+        resource_title = alb.title
+        album_artist = getattr(getattr(alb, 'artist', None), 'name', '')
+        offset = 0
+        while offset < 1000:
+            page = api.getAlbumItems(int(res_id), limit=100, offset=offset)
+            items = [it.item for it in (page.items or []) if hasattr(it, 'item')]
+            tracks.extend(items)
+            if len(items) < 100:
+                break
+            offset += 100
+    elif kind == 'playlist':
+        pl = api.getPlaylist(res_id)
+        playlist_title = pl.title
+        resource_title = pl.title
+        offset = 0
+        while offset < 2000:
+            page = api.getPlaylistItems(res_id, limit=100, offset=offset)
+            items = [it.item for it in (page.items or []) if hasattr(it, 'item')]
+            tracks.extend(items)
+            if len(items) < 100:
+                break
+            offset += 100
+    elif kind == 'mix':
+        page = api.getMixItems(res_id)
+        tracks = [it.item for it in (page.items or []) if hasattr(it, 'item')]
+        resource_title = f'Mix {res_id}'
+    else:
+        raise ValueError(f'Tipo TIDAL não suportado: {kind}')
+
+    total = len(tracks)
+    if on_progress:
+        on_progress({'title': resource_title, 'cur': 0, 'total': total, 'pct': 0, 'track': '', 'speed': ''})
+
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+    session.mount('https://', adapter)
+    session.mount('http://', adapter)
+
+    lock = threading.Lock()
+    done_cnt = 0
+    ok_files: list[Path] = []
+    failed_items: list[dict] = []
+    cover_cache: dict[str, bytes] = {}
+    cover_lock = threading.Lock()
+
+    def get_cover_bytes(cover_uuid: str) -> bytes:
+        if not covers or not cover_uuid:
+            return b''
+        with cover_lock:
+            if cover_uuid in cover_cache:
+                return cover_cache[cover_uuid]
+        try:
+            data = Cover(cover_uuid, size=1280).content
+        except Exception:
+            data = b''
+        with cover_lock:
+            cover_cache[cover_uuid] = data
+        return data
+
+    def process_one(idx: int, tr) -> None:
+        nonlocal done_cnt
+        if not _wait_if_paused(pause_ev, cancel_ev):
+            return
+        art_name = getattr(getattr(tr, 'artist', None), 'name', '') or ''
+        tr_title = getattr(tr, 'title', '') or f'Track {idx}'
+        display = f'{art_name} - {tr_title}' if art_name else tr_title
+        rel_stem = _tidal_track_filename(tr, idx, total, rename_preset, playlist_title=playlist_title)
+
+        try:
+            stream = api.getTrackStream(tr.id, quality=tidal_q)
+            urls, ext = parseTrackStream(stream)
+            raw_bytes = bytearray()
+            t0 = time.perf_counter()
+            for u in urls:
+                if not _wait_if_paused(pause_ev, cancel_ev):
+                    return
+                r = session.get(u, timeout=25)
+                r.raise_for_status()
+                raw_bytes.extend(r.content)
+            elapsed = max(0.01, time.perf_counter() - t0)
+            mbps = (len(raw_bytes) * 8) / (elapsed * 1_000_000)
+
+            target_ext = '.flac' if getattr(stream, 'audioQuality', '') in ('LOSSLESS', 'HI_RES_LOSSLESS') else ext
+            dest = (out_dir / rel_stem).with_suffix(target_ext)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                dest = dest.with_name(f'{dest.stem} ({tr.id}){dest.suffix}')
+            dest.write_bytes(bytes(raw_bytes))
+
+            if target_ext == '.flac':
+                unwrap_flac_no_window(dest, ffmpeg_bin)
+
+            cov_bytes = get_cover_bytes(getattr(getattr(tr, 'album', None), 'cover', '') or '')
+            lyrics_txt = ''
+            try:
+                lyrics_txt = api.getLyrics(tr.id).subtitles or ''
+            except Exception:
+                lyrics_txt = ''
+            try:
+                addMetadata(dest, tr, cover_data=cov_bytes, album_artist=album_artist or art_name, lyrics=lyrics_txt)
+            except Exception as exc:
+                if on_log:
+                    on_log(f'  Aviso metadados ({display}): {exc}')
+
+            with lock:
+                done_cnt += 1
+                ok_files.append(dest)
+                pct = int(done_cnt * 100 / max(1, total))
+                if on_log:
+                    on_log(f'  ✓ [{done_cnt}/{total}] {display} ({mbps:.1f} Mbps)')
+                if on_progress:
+                    on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': display, 'speed': f'{mbps:.1f} Mbps'})
+        except Exception as exc:
+            err_msg = str(exc)
+            # Optional fallback on TIDAL 404 / unavailable
+            if fallback_404 and ('404' in err_msg or 'not found' in err_msg.lower() or '2001' in err_msg):
+                if on_log:
+                    on_log(f'  ↻ TIDAL 404 em "{display}" — buscando alternativa HQ...')
+                alt = _ytdlp_fallback_search(f'{art_name} {tr_title}'.strip(), out_dir, rel_stem, ffmpeg_bin, quality_key=spot_quality)
+                if alt is not None:
+                    with lock:
+                        done_cnt += 1
+                        ok_files.append(alt)
+                        pct = int(done_cnt * 100 / max(1, total))
+                        if on_log:
+                            on_log(f'  ✓ [{done_cnt}/{total}] {display} (via alternativa HQ)')
+                        if on_progress:
+                            on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': display, 'speed': 'Alt HQ'})
+                    return
+            with lock:
+                done_cnt += 1
+                failed_items.append({'url': f'https://tidal.com/track/{tr.id}', 'title': display, 'error': err_msg})
+                pct = int(done_cnt * 100 / max(1, total))
+                if on_log:
+                    on_log(f'  ✖ [{done_cnt}/{total}] {display}: {err_msg}')
+                if on_progress:
+                    on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': display, 'speed': 'Erro'})
+
+    workers = max(1, min(int(threads or 8), 8))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(process_one, idx, tr) for idx, tr in enumerate(tracks, start=1)]
+        for fut in as_completed(futs):
+            if cancel_ev.is_set():
+                break
+            try:
+                fut.result()
+            except Exception:
+                pass
+
+    session.close()
+    return {
+        'title': resource_title,
+        'total': total,
+        'files': ok_files,
+        'failed': failed_items,
+        'cancelled': cancel_ev.is_set(),
+    }
+
+
+def download_ytdlp_native(
+    url: str,
+    svc: str,
+    out_dir: Path,
+    quality_key: str = 'm4a_raw',
+    rename_preset: str = 'flat_artist',
+    ffmpeg_bin: str | None = None,
+    pause_event: threading.Event | None = None,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[dict], None] | None = None,
+    on_log: Callable[[str], None] | None = None,
+) -> dict:
+    """Download YouTube Music / Bandcamp / SoundCloud directly via yt-dlp Python API (zero CMD windows)."""
+    import yt_dlp
+
+    pause_ev = pause_event or threading.Event()
+    cancel_ev = cancel_event or threading.Event()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if rename_preset == 'flat_numbered':
+        tpl = '%(playlist_index,track_number)02d - %(artist,uploader)s - %(title)s.%(ext)s'
+    elif rename_preset == 'organized':
+        tpl = '%(uploader,artist)s/%(album,playlist_title)s/%(playlist_index,track_number)02d - %(title)s.%(ext)s'
+    else:
+        tpl = '%(artist,uploader)s - %(title)s.%(ext)s'
+
+    downloaded_files: list[Path] = []
+    title_holder = [svc]
+
+    def hook(d):
+        if cancel_ev.is_set():
+            raise yt_dlp.utils.DownloadCancelled('Cancelado pelo usuário')
+        _wait_if_paused(pause_ev, cancel_ev)
+        if cancel_ev.is_set():
+            raise yt_dlp.utils.DownloadCancelled('Cancelado pelo usuário')
+        st = d.get('status')
+        info = d.get('info_dict') or {}
+        tr_name = str(info.get('title') or '')
+        if st == 'downloading':
+            tot_b = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+            dl_b = d.get('downloaded_bytes') or 0
+            pct = int(dl_b * 100 / tot_b) if tot_b > 0 else 0
+            spd = d.get('speed') or 0
+            spd_str = f'{spd / (1024 * 1024):.1f} MB/s' if spd else ''
+            if on_progress:
+                on_progress({'title': title_holder[0], 'cur': 0, 'total': 0, 'pct': pct, 'track': tr_name, 'speed': spd_str})
+        elif st == 'finished':
+            fp = d.get('filename')
+            if fp:
+                downloaded_files.append(Path(fp))
+            if on_log and tr_name:
+                on_log(f'  ✓ {tr_name}')
+
+    post = [
+        {'key': 'FFmpegMetadata', 'add_metadata': True},
+        {'key': 'FFmpegThumbnailsConvertor', 'format': 'jpg'},
+        {'key': 'EmbedThumbnail'},
+    ]
+    if svc == 'Bandcamp':
+        fmt = 'flac/bestaudio/best'
+    elif quality_key == 'm4a_raw':
+        fmt = 'bestaudio[ext=m4a]/bestaudio/best'
+    elif quality_key == 'opus_raw':
+        fmt = 'bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio/best'
+    else:
+        fmt = 'bestaudio/best'
+        post.insert(0, {'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '320'})
+
+    opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'ignoreerrors': True,
+        'yes_playlist': True,
+        'concurrent_fragment_downloads': 4,
+        'format': fmt,
+        'outtmpl': str(out_dir / tpl),
+        'postprocessors': post,
+        'progress_hooks': [hook],
+    }
+    if ffmpeg_bin:
+        opts['ffmpeg_location'] = str(Path(ffmpeg_bin).resolve().parent)
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if isinstance(info, dict) and info.get('title'):
+            title_holder[0] = str(info['title'])
+
+    exts = {'.flac', '.m4a', '.opus', '.mp3', '.ogg', '.wav'}
+    final_files = [p for p in out_dir.rglob('*') if p.is_file() and p.suffix.lower() in exts and p.stat().st_size > 0]
+    return {'title': title_holder[0], 'total': len(final_files), 'files': final_files, 'failed': [], 'cancelled': cancel_ev.is_set()}

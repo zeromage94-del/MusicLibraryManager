@@ -267,38 +267,38 @@ class DownloadConfigAndCliTests(unittest.TestCase):
 
                         launched = []
 
-                        class FakeProcess:
-                            MergedChannels = 1
-                            NotRunning = 0
+                        class FakeWorker:
+                            def __init__(self, row, cfg, parent=None):
+                                self.progress_sig = type('Sig', (), {'connect': lambda *a: None})()
+                                self.log_sig = type('Sig', (), {'connect': lambda *a: None})()
+                                self.finished_sig = type('Sig', (), {'connect': lambda *a: None})()
+                                self.cfg = cfg
 
-                            def __init__(self, parent=None):
-                                self.readyReadStandardOutput = type('Sig', (), {'connect': lambda *a: None})()
-                                self.errorOccurred = type('Sig', (), {'connect': lambda *a: None})()
-                                self.finished = type('Sig', (), {'connect': lambda *a: None})()
-                                self.rec = {}
+                            def start(self):
+                                launched.append(self.cfg)
 
-                            def setProgram(self, p): self.rec['program'] = p
-                            def setArguments(self, a): self.rec['args'] = a
-                            def setWorkingDirectory(self, d): self.rec['cwd'] = d
-                            def setProcessChannelMode(self, m): pass
-                            def setProcessEnvironment(self, e): self.rec['env'] = e
-                            def start(self): launched.append(self.rec)
-                            def state(self): return 0
+                            def abort_process_tree(self):
+                                pass
 
-                        with patch.object(mlm_app, 'QProcess', FakeProcess):
+                            def wait(self, ms=0):
+                                pass
+
+                        with patch.object(mlm_app, 'NativeDownloadWorker', FakeWorker):
                             win._start_next()
-                            win.active = None
-                            win._start_next()
-                            win.active = None
 
                         self.assertEqual(len(launched), 2)
-                        self.assertTrue(launched[0]['program'].lower().endswith(('tiddl.exe', 'tiddl')))
-                        self.assertIn('download', launched[0]['args'])
+                        self.assertEqual(launched[0]['svc'], 'TIDAL')
+                        self.assertEqual(launched[1]['svc'], 'Spotify')
                         self.assertTrue(launched[1]['program'].lower().endswith(('spotdl.exe', 'spotdl')))
                         self.assertEqual(launched[1]['args'][launched[1]['args'].index('--format') + 1], 'm4a')
                         self.assertEqual(launched[1]['args'][launched[1]['args'].index('--bitrate') + 1], 'disable')
-                        self.assertEqual(launched[0]['env'].value('PYTHONIOENCODING'), 'utf-8')
-                        self.assertEqual(launched[1]['env'].value('PYTHONIOENCODING'), 'utf-8')
+                        self.assertEqual(launched[1]['env']['PYTHONIOENCODING'], 'utf-8')
+
+                        win.toggle_pause_queue()
+                        self.assertTrue(win.pause_event.is_set())
+                        win.cancel()
+                        self.assertFalse(win.pause_event.is_set())
+                        self.assertTrue(all(j['cancel'].is_set() for j in win.active_jobs.values()))
                 finally:
                     if win is not None:
                         win.shutting_down = True

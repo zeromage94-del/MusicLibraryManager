@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
@@ -42,11 +45,11 @@ def _read_pcm_slice(filepath: Path, ffmpeg_bin: str | None = None, max_seconds: 
             ffmpeg_bin, '-y', '-v', 'error', '-ss', '15', '-t', str(max_seconds),
             '-i', str(filepath), '-ac', '1', '-f', 'wav', str(wav),
         ]
-        res = subprocess.run(cmd, capture_output=True)
+        res = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
         if res.returncode != 0 or not wav.is_file() or wav.stat().st_size < 1000:
             # Short track fallback from 0s
             cmd[5] = '0'
-            res = subprocess.run(cmd, capture_output=True)
+            res = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
         if res.returncode != 0 or not wav.is_file():
             raise ValueError('Falha ao decodificar áudio para análise espectral.')
         data, sr = sf.read(str(wav), dtype='float32', always_2d=True)
@@ -116,7 +119,7 @@ def apply_replaygain(filepath: Path, ffmpeg_bin: str | None = None, target_lufs:
     if not ffmpeg_bin or not filepath.is_file():
         return None
     cmd = [ffmpeg_bin, '-nostats', '-i', str(filepath), '-af', 'ebur128=peak=true', '-f', 'null', '-']
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=45, errors='replace')
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=45, errors='replace', creationflags=NO_WINDOW)
     text = (res.stderr or '') + '\n' + (res.stdout or '')
     m_i = re.findall(r'I:\s*(-?\d+(?:\.\d+)?)\s*LUFS', text)
     m_p = re.findall(r'Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS', text)
@@ -218,11 +221,11 @@ def export_compact_copy(files: list[Path], dest_dir: Path, codec: str = 'opus',
             '-map_metadata', '0',
             str(out),
         ]
-        res = subprocess.run(cmd, capture_output=True)
+        res = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
         if res.returncode != 0 or not out.is_file():
             # Fallback audio-only without video/cover stream if container rejects copy
             cmd_fb = [ffmpeg_bin, '-y', '-v', 'error', '-i', str(src), '-vn', '-c:a', enc, '-b:a', bitrate, '-map_metadata', '0', str(out)]
-            subprocess.run(cmd_fb, capture_output=True)
+            subprocess.run(cmd_fb, capture_output=True, creationflags=NO_WINDOW)
         if out.is_file() and out.stat().st_size > 0:
             created.append(out)
     return created
@@ -337,7 +340,7 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
     if ytdlp_bin:
         res = subprocess.run(
             [ytdlp_bin, '--flat-playlist', '--dump-single-json', '--no-warnings', ident],
-            capture_output=True, text=True, timeout=60, errors='replace',
+            capture_output=True, text=True, timeout=60, errors='replace', creationflags=NO_WINDOW,
         )
         if res.returncode == 0 and res.stdout.strip():
             data = json.loads(res.stdout)

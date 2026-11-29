@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -37,9 +38,11 @@ from audio_engine import (
     spectral_lossless_check,
 )
 from playlist_api import can_submit_url
+from tidal_engine import download_tidal_resource_native, download_ytdlp_native
 
 APP = 'Music Library Manager'
 APP_ID = 'MusicLibraryManager'
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 AUDIO_DOWNLOAD_EXTS = frozenset({'.flac', '.m4a', '.opus', '.mp3', '.ogg', '.wav'})
 DEFAULT_THREADS = 8
@@ -85,7 +88,7 @@ def detect_tiddl_major(tiddl_bin: str | None = None) -> int:
     bin_path = tiddl_bin or executable('tiddl')
     if bin_path:
         try:
-            proc = subprocess.run([bin_path, '--version'], capture_output=True, text=True, timeout=6, errors='replace')
+            proc = subprocess.run([bin_path, '--version'], capture_output=True, text=True, timeout=6, errors='replace', creationflags=NO_WINDOW)
             m = re.search(r'(\d+)\.\d+', (proc.stdout or '') + (proc.stderr or ''))
             if m:
                 return int(m.group(1))
@@ -501,6 +504,7 @@ def repair_flac_container_if_needed(audio_path: Path, ffmpeg_bin: str | None = N
         res = subprocess.run(
             [ffmpeg, '-y', '-v', 'error', '-i', str(audio_path), '-vn', *codec_args, '-f', 'flac', str(tmp)],
             capture_output=True,
+            creationflags=NO_WINDOW,
         )
         if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
             ok = True
@@ -837,7 +841,7 @@ def _ffprobe_audit(filepath: Path) -> tuple[str, str, str, str] | None:
     try:
         res = subprocess.run(
             [ffp, '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(filepath)],
-            capture_output=True, text=True, timeout=8, errors='replace',
+            capture_output=True, text=True, timeout=8, errors='replace', creationflags=NO_WINDOW,
         )
         if res.returncode != 0 or not res.stdout.strip():
             return None
@@ -1476,19 +1480,211 @@ class PlaylistPreviewDialog(QDialog):
         self._run_bg(task, done)
 
     def _confirm(self):
-        urls: list[str] = []
+        entries: list[tuple[str, str]] = []
+        seen: set[str] = set()
         for r in range(self.table.rowCount()):
             it = self.table.item(r, 0)
             if it and it.checkState() == Qt.Checked:
                 tr = it.data(Qt.UserRole) or {}
                 u = str(tr.get('url') or '').strip()
-                if u:
-                    urls.append(u)
-        self.selected_urls = list(dict.fromkeys(urls))
+                if u and u not in seen:
+                    seen.add(u)
+                    title = str(tr.get('title') or '').strip()
+                    art = str(tr.get('artist') or '').strip()
+                    disp = f'{art} - {title}' if (art and title) else (title or u)
+                    entries.append((u, disp))
+        self.selected_entries = entries
+        self.selected_urls = [u for u, _ in entries]
         if not self.selected_urls:
             QMessageBox.information(self, APP, 'Selecione ao menos uma faixa.')
             return
         self.accept()
+
+
+class NativeDownloadWorker(QThread):
+    """Run TIDAL / yt-dlp / spotDL + post-processing off the UI thread with zero CMD windows."""
+    progress_sig = Signal(int, dict)
+    log_sig = Signal(str)
+    finished_sig = Signal(int, dict)
+
+    def __init__(self, row: int, cfg: dict, parent=None):
+        super().__init__(parent)
+        self.row = row
+        self.cfg = cfg
+        self.proc: subprocess.Popen | None = None
+
+    def abort_process_tree(self):
+        p = self.proc
+        if p is not None and p.poll() is None:
+            try:
+                if os.name == 'nt':
+                    subprocess.run(
+                        ['taskkill', '/F', '/T', '/PID', str(p.pid)],
+                        capture_output=True, creationflags=NO_WINDOW, timeout=4,
+                    )
+                else:
+                    p.kill()
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+    def run(self):
+        c = self.cfg
+        svc = c['svc']
+        url = c['url']
+        target_dir = Path(c['target_dir'])
+        staging_dir = Path(c['staging_dir'])
+        flat_mode = c['flat_mode']
+        pause_ev = c['pause_event']
+        cancel_ev = c['cancel_event']
+        ffmpeg_bin = c.get('ffmpeg_bin')
+
+        exit_code = 0
+        result_title = c.get('display_name') or url
+        failed_items: list[dict] = []
+        recent: list[Path] = []
+
+        try:
+            if svc == 'TIDAL' and c.get('tidal_token'):
+                res = download_tidal_resource_native(
+                    url=url,
+                    token=c['tidal_token'],
+                    user_id=c.get('tidal_uid', ''),
+                    country_code=c.get('tidal_cc', 'BR'),
+                    out_dir=staging_dir,
+                    quality=c.get('tidal_quality', 'max'),
+                    covers=c.get('covers', True),
+                    threads=c.get('threads', DEFAULT_THREADS),
+                    rename_preset=c.get('preset', 'flat_artist'),
+                    ffmpeg_bin=ffmpeg_bin,
+                    fallback_404=c.get('fallback_404', True),
+                    spot_quality=c.get('spot_quality', 'm4a_raw'),
+                    pause_event=pause_ev,
+                    cancel_event=cancel_ev,
+                    on_progress=lambda d: self.progress_sig.emit(self.row, d),
+                    on_log=self.log_sig.emit,
+                )
+                result_title = res.get('title') or result_title
+                failed_items = res.get('failed') or []
+                recent = res.get('files') or []
+                if res.get('cancelled'):
+                    exit_code = 130
+                elif failed_items and not recent:
+                    exit_code = 1
+            elif svc in ('Bandcamp', 'SoundCloud', 'YouTube Music'):
+                try:
+                    res = download_ytdlp_native(
+                        url=url,
+                        svc=svc,
+                        out_dir=staging_dir,
+                        quality_key=c.get('spot_quality', 'm4a_raw'),
+                        rename_preset=c.get('preset', 'flat_artist'),
+                        ffmpeg_bin=ffmpeg_bin,
+                        pause_event=pause_ev,
+                        cancel_event=cancel_ev,
+                        on_progress=lambda d: self.progress_sig.emit(self.row, d),
+                        on_log=self.log_sig.emit,
+                    )
+                    result_title = res.get('title') or result_title
+                    recent = res.get('files') or []
+                    if res.get('cancelled'):
+                        exit_code = 130
+                except Exception as exc:
+                    if cancel_ev.is_set():
+                        exit_code = 130
+                    else:
+                        exit_code = 1
+                        self.log_sig.emit(f'Erro {svc}: {exc}')
+            else:
+                # spotdl / streamrip hidden subprocess (CREATE_NO_WINDOW)
+                cmd = [c['program'], *c['args']]
+                self.proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(staging_dir),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    env=c['env'],
+                    creationflags=NO_WINDOW,
+                )
+                assert self.proc.stdout is not None
+                for raw_line in iter(self.proc.stdout.readline, b''):
+                    if cancel_ev.is_set():
+                        self.abort_process_tree()
+                        exit_code = 130
+                        break
+                    line = ANSI.sub('', raw_line.decode('utf-8', 'replace')).strip()
+                    if not line:
+                        continue
+                    self.log_sig.emit(line)
+                    prog = parse_progress_line(line)
+                    if prog['pct'] is not None or prog['track'] or prog['speed']:
+                        self.progress_sig.emit(self.row, {
+                            'title': result_title,
+                            'cur': prog['item_cur'] or 0,
+                            'total': prog['item_tot'] or 0,
+                            'pct': prog['pct'],
+                            'track': prog['track'],
+                            'speed': prog['speed'],
+                        })
+                if exit_code == 0:
+                    exit_code = self.proc.wait()
+                if cancel_ev.is_set():
+                    exit_code = 130
+        except Exception as exc:
+            exit_code = 1
+            self.log_sig.emit(f'ERRO: {exc}')
+
+        # Post-processing completely off UI thread
+        if flat_mode and staging_dir != target_dir and staging_dir.exists():
+            moved, embedded_cov = flatten_audio_batch(staging_dir, target_dir)
+            recent = moved
+            if moved:
+                self.log_sig.emit(f'  ✓ {len(moved)} faixa(s) pronta(s) em: {target_dir}')
+                if embedded_cov:
+                    self.log_sig.emit(f'  ✓ Capa incorporada em {embedded_cov} arquivo(s).')
+        elif not recent and target_dir.exists():
+            exts = {'.flac'} if svc in ('TIDAL', 'Qobuz', 'Deezer') else AUDIO_DOWNLOAD_EXTS
+            recent = [
+                f for f in target_dir.rglob('*')
+                if f.is_file() and f.suffix.lower() in exts and f.stat().st_mtime >= c['started_at'] - 2
+            ]
+            for f in recent:
+                repair_flac_container_if_needed(f, ffmpeg_bin=ffmpeg_bin)
+
+        audits = []
+        for f in recent:
+            if c.get('do_rg'):
+                apply_replaygain(f, ffmpeg_bin=ffmpeg_bin)
+            if c.get('do_lrc'):
+                extract_lyrics_to_lrc(f)
+        for f in recent[:12]:
+            try:
+                audits.append(flac_audit(f))
+            except Exception:
+                pass
+        if recent and c.get('do_compact') and ffmpeg_bin:
+            comp_dir = target_dir / 'Compacto Opus (Celular)'
+            comp = export_compact_copy(recent, comp_dir, codec='opus', bitrate='160k', ffmpeg_bin=ffmpeg_bin)
+            if comp:
+                self.log_sig.emit(f'  ✓ {len(comp)} cópia(s) compacta(s) Opus 160k em: {comp_dir}')
+
+        self.finished_sig.emit(self.row, {
+            'exit_code': exit_code,
+            'cancelled': cancel_ev.is_set(),
+            'title': result_title,
+            'files': recent,
+            'failed': failed_items,
+            'audits': audits,
+            'target_dir': target_dir,
+            'svc': svc,
+            'url': url,
+            'q_label': c.get('q_label', ''),
+            'flat_mode': flat_mode,
+            'preset': c.get('preset', 'flat_artist'),
+            'retry_cnt': c.get('retry_cnt', 0),
+        })
 
 
 class MainWindow(QMainWindow):
@@ -1509,6 +1705,7 @@ class MainWindow(QMainWindow):
 
         self.queue: list[tuple] = []
         self.active_jobs: dict[int, dict] = {}
+        self.pause_event = threading.Event()
         self.bg_workers: set[BgWorker] = set()
         self.download_cache = DownloadCache(app_data() / 'download_cache.json')
         self.last_download_dir: Path | None = None
@@ -1768,13 +1965,17 @@ class MainWindow(QMainWindow):
         bc_btns.setAlignment(Qt.AlignCenter)
         self.bottom_speed_pill = QLabel(f'{DEFAULT_THREADS} conexões')
         self.bottom_speed_pill.setObjectName('sub')
-        b_cancel = QPushButton('Cancelar')
+        self.bottom_pause_btn = QPushButton('⏸ Pausar')
+        self.bottom_pause_btn.setObjectName('chip')
+        self.bottom_pause_btn.clicked.connect(self.toggle_pause_queue)
+        b_cancel = QPushButton('✖ Cancelar')
         b_cancel.setObjectName('chip')
         b_cancel.clicked.connect(self.cancel)
         b_open = QPushButton('Abrir Pasta')
         b_open.setObjectName('chip')
         b_open.clicked.connect(self.open_folder)
         bc_btns.addWidget(self.bottom_speed_pill)
+        bc_btns.addWidget(self.bottom_pause_btn)
         bc_btns.addWidget(b_cancel)
         bc_btns.addWidget(b_open)
         bc.addLayout(bc_btns)
@@ -1982,6 +2183,11 @@ class MainWindow(QMainWindow):
         self.skip_existing_chk.toggled.connect(lambda ch: self.settings.setValue('skipDuplicates', 'true' if ch else 'false'))
         c.addWidget(self.skip_existing_chk)
 
+        self.fallback_404_chk = QCheckBox('Se faixa TIDAL der 404, buscar alternativa em Alta Qualidade')
+        self.fallback_404_chk.setChecked(self.settings.value('fallback404', 'true') == 'true')
+        self.fallback_404_chk.toggled.connect(lambda ch: self.settings.setValue('fallback404', 'true' if ch else 'false'))
+        c.addWidget(self.fallback_404_chk)
+
         opt_row = QHBoxLayout()
         self.preview_btn = QPushButton('🔍 Ver Faixas / Selecionar')
         self.preview_btn.clicked.connect(self.open_playlist_preview)
@@ -1998,13 +2204,16 @@ class MainWindow(QMainWindow):
         hdr = QHBoxLayout()
         hdr.addWidget(QLabel('<b>Fila de downloads ao vivo</b>'))
         hdr.addStretch()
-        self.cancel_btn = QPushButton('Cancelar tarefa')
+        self.pause_btn = QPushButton('⏸ Pausar Fila')
+        self.pause_btn.clicked.connect(self.toggle_pause_queue)
+        hdr.addWidget(self.pause_btn)
+        self.cancel_btn = QPushButton('✖ Cancelar Agora')
         self.cancel_btn.clicked.connect(self.cancel)
         hdr.addWidget(self.cancel_btn)
         q.addLayout(hdr)
 
         self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(['Origem', 'Link', 'Qualidade', 'Status'])
+        self.table.setHorizontalHeaderLabels(['Origem', 'Música / Playlist', 'Qualidade', 'Status'])
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -2048,19 +2257,33 @@ class MainWindow(QMainWindow):
         b_view = QPushButton('Ver Músicas')
         b_view.clicked.connect(self._view_selected_history_tracks)
         top.addWidget(b_view)
+        b_retry = QPushButton('↻ Rebaixar Falhas')
+        b_retry.clicked.connect(self._retry_selected_history_failures)
+        top.addWidget(b_retry)
         b_clear = QPushButton('Limpar')
         b_clear.clicked.connect(self._clear_history_clicked)
         top.addWidget(b_clear)
         layout.addLayout(top)
 
-        self.history_table = QTableWidget(0, 6)
-        self.history_table.setHorizontalHeaderLabels(['Data / Hora', 'Origem', 'Pasta', 'Faixas', 'Qualidade', 'Status'])
+        filt = QHBoxLayout()
+        self.hist_search = QLineEdit()
+        self.hist_search.setPlaceholderText('Filtrar por música, playlist, origem ou pasta...')
+        self.hist_search.textChanged.connect(self._apply_history_filter)
+        filt.addWidget(self.hist_search, stretch=1)
+        self.hist_status_filter = QComboBox()
+        self.hist_status_filter.addItems(['Todos', 'Concluído', 'Parcial / Falha'])
+        self.hist_status_filter.currentIndexChanged.connect(self._apply_history_filter)
+        filt.addWidget(self.hist_status_filter)
+        layout.addLayout(filt)
+
+        self.history_table = QTableWidget(0, 7)
+        self.history_table.setHorizontalHeaderLabels(['Data / Hora', 'Origem', 'Música / Playlist', 'Pasta', 'Faixas', 'Qualidade', 'Status'])
         self.history_table.verticalHeader().setVisible(False)
         self.history_table.setAlternatingRowColors(True)
         self.history_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.history_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.history_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.history_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        self.history_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         self.history_table.doubleClicked.connect(lambda: self._view_selected_history_tracks())
         layout.addWidget(self.history_table, stretch=1)
 
@@ -2331,23 +2554,23 @@ class MainWindow(QMainWindow):
         dlg.exec()
         self._refresh_deps()
 
-    def make_process_env(self, svc: str = '') -> QProcessEnvironment:
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert('PYTHONIOENCODING', 'utf-8')
-        env.insert('PYTHONUTF8', '1')
+    def make_env_dict(self, svc: str = '') -> dict[str, str]:
+        env = os.environ.copy()
+        env['PYTHONIOENCODING'] = 'utf-8'
+        env['PYTHONUTF8'] = '1'
         extra_dirs = [str(Path(sys.executable).resolve().parent)]
         ffmpeg_bin = executable('ffmpeg')
         if ffmpeg_bin:
             extra_dirs.append(str(Path(ffmpeg_bin).resolve().parent))
-        current_path = env.value('PATH', '')
+        cur = env.get('PATH', '')
         prefix = os.pathsep.join(d for d in dict.fromkeys(extra_dirs) if d)
         if prefix:
-            env.insert('PATH', prefix + (os.pathsep + current_path if current_path else ''))
+            env['PATH'] = prefix + (os.pathsep + cur if cur else '')
         if svc == 'TIDAL':
-            env.insert('TIDDL_PATH', str(app_data() / 'tiddl'))
+            env['TIDDL_PATH'] = str(app_data() / 'tiddl')
             custom_auth = get_tiddl_auth_client()
             if custom_auth:
-                env.insert('TIDDL_AUTH', custom_auth)
+                env['TIDDL_AUTH'] = custom_auth
         return env
 
     def prepare_tiddl(self, root: Path, tiddl_bin: str | None = None,
@@ -2374,6 +2597,8 @@ class MainWindow(QMainWindow):
             return
         dlg = PlaylistPreviewDialog(self, raw_links[0])
         if dlg.exec() == QDialog.Accepted and dlg.selected_urls:
+            entries = getattr(dlg, 'selected_entries', [(u, u) for u in dlg.selected_urls])
+            self._queued_display_names = {u: disp for u, disp in entries}
             self.links.setPlainText('\n'.join(dlg.selected_urls))
             self.add_jobs()
 
@@ -2409,6 +2634,9 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, APP, 'Cole ao menos um link.')
                 return
 
+            name_map = getattr(self, '_queued_display_names', {})
+            self._queued_display_names = {}
+
             skip_dupes = hasattr(self, 'skip_existing_chk') and self.skip_existing_chk.isChecked()
             invalid = []
             valid_items = []
@@ -2423,7 +2651,8 @@ class MainWindow(QMainWindow):
                     if cached:
                         skipped += 1
                         continue
-                valid_items.append((svc, data))
+                disp = name_map.get(raw) or name_map.get(data) or data
+                valid_items.append((svc, data, disp))
 
             batch_dir = make_download_batch_dir(root) if (valid_items and flat_mode) else None
             if batch_dir is not None:
@@ -2434,14 +2663,14 @@ class MainWindow(QMainWindow):
             tidal_q_label = self.quality.currentText().split(':')[0].strip()
             spot_q_label = self.spotify_quality.currentText().split('(')[0].strip()
             count = 0
-            for svc, data in valid_items:
+            for svc, data, disp in valid_items:
                 target_dir = batch_dir if batch_dir is not None else (root / svc)
                 q_label = tidal_q_label if svc == 'TIDAL' else ('FLAC/Best' if svc in ('Qobuz', 'Deezer', 'Bandcamp') else spot_q_label)
                 row = self.table.rowCount()
                 self.table.insertRow(row)
-                for col, value in enumerate([svc, data, q_label, 'Na fila']):
+                for col, value in enumerate([svc, disp, q_label, 'Na fila']):
                     self.table.setItem(row, col, QTableWidgetItem(value))
-                self.queue.append((svc, data, row, target_dir, flat_mode, q_label, preset, 0))
+                self.queue.append((svc, data, row, target_dir, flat_mode, q_label, preset, 0, disp))
                 count += 1
 
             if skipped:
@@ -2451,6 +2680,9 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, APP, 'Links ignorados:\n' + '\n'.join(invalid[:8]))
             if count:
                 self.links.clear()
+                if self.pause_event.is_set():
+                    self.pause_event.clear()
+                    self._sync_pause_buttons()
                 self._start_next()
         except Exception as exc:
             QMessageBox.warning(self, APP, str(exc))
@@ -2463,23 +2695,57 @@ class MainWindow(QMainWindow):
         if item:
             item.setText(label)
 
+    def _set_row_name(self, row: int, label: str):
+        item = self.table.item(row, 1)
+        if item and label:
+            item.setText(label)
+
+    def _sync_pause_buttons(self):
+        paused = self.pause_event.is_set()
+        if hasattr(self, 'pause_btn'):
+            self.pause_btn.setText('▶ Retomar Fila' if paused else '⏸ Pausar Fila')
+        if hasattr(self, 'bottom_pause_btn'):
+            self.bottom_pause_btn.setText('▶ Retomar' if paused else '⏸ Pausar')
+
+    def toggle_pause_queue(self):
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            self._log('▶ Fila retomada.')
+            self.bottom_title.setText('Retomando downloads...')
+            self._sync_pause_buttons()
+            self._start_next()
+        else:
+            self.pause_event.set()
+            self._log('⏸ Fila pausada. Clique em "Retomar" para continuar.')
+            self.bottom_title.setText('Fila pausada')
+            for r in self.active_jobs:
+                self._status(r, 'Pausado')
+            self._sync_pause_buttons()
+
     def _update_queue_summary(self):
         if hasattr(self, 'right_queue_summary'):
             running = len(self.active_jobs)
+            st = ' (PAUSADO)' if self.pause_event.is_set() else ''
             self.right_queue_summary.setText(
-                f'Em execução: {running}/{self._max_concurrent_jobs()} • Na fila: {len(self.queue)} • {self._current_threads()} conexões'
+                f'Em execução: {running}/{self._max_concurrent_jobs()} • Na fila: {len(self.queue)} • {self._current_threads()} conexões{st}'
             )
 
     def _start_next(self):
         self._update_queue_summary()
-        while not self.shutting_down and self.queue and len(self.active_jobs) < self._max_concurrent_jobs():
+        if self.pause_event.is_set():
+            return
+        while not self.shutting_down and not self.pause_event.is_set() and self.queue and len(self.active_jobs) < self._max_concurrent_jobs():
             queued = self.queue.pop(0)
-            if len(queued) >= 8:
+            if len(queued) >= 9:
+                svc, url, row, target_dir, flat_mode, q_label, preset, retry_cnt, disp = queued[:9]
+            elif len(queued) >= 8:
                 svc, url, row, target_dir, flat_mode, q_label, preset, retry_cnt = queued[:8]
+                disp = url
             elif len(queued) >= 6:
                 svc, url, row, target_dir, flat_mode, q_label = queued[:6]
                 preset = self._rename_preset()
                 retry_cnt = 0
+                disp = url
             else:
                 svc, url, row = queued[:3]
                 root = self.choose_base()
@@ -2488,220 +2754,220 @@ class MainWindow(QMainWindow):
                 target_dir = make_download_batch_dir(root) if flat_mode else (root / svc)
                 q_label = ''
                 retry_cnt = 0
+                disp = url
 
             threads = self._current_threads()
             ffmpeg_bin = executable('ffmpeg')
             spot_quality = str(self.spotify_quality.currentData() or 'm4a_raw')
+            tidal_info = read_tidal_token_info()
 
-            if svc == 'TIDAL':
-                bin_name = 'tiddl'
-            elif svc in ('Qobuz', 'Deezer'):
-                bin_name = 'rip'
+            program = ''
+            args: list[str] = []
+            if svc == 'TIDAL' and tidal_info.get('connected'):
+                pass  # Uses native in-process TIDAL engine
             elif svc in ('Bandcamp', 'SoundCloud', 'YouTube Music'):
-                bin_name = 'yt-dlp' if executable('yt-dlp') else ('spotdl' if svc == 'YouTube Music' else 'yt-dlp')
+                pass  # Uses native in-process yt-dlp engine
             else:
-                bin_name = 'spotdl'
+                bin_name = 'tiddl' if svc == 'TIDAL' else ('rip' if svc in ('Qobuz', 'Deezer') else 'spotdl')
+                program = executable(bin_name) or ''
+                if not program:
+                    self._status(row, f'Faltando {bin_name}')
+                    self._log(f'ERRO: {bin_name} não encontrado.')
+                    continue
 
-            program = executable(bin_name)
-            if not program:
-                self._status(row, f'Faltando {bin_name}')
-                self._log(f'ERRO: {bin_name} não encontrado.')
-                continue
             try:
                 root = self.choose_base()
                 target_dir = Path(target_dir)
                 target_dir.mkdir(parents=True, exist_ok=True)
                 staging_dir = (target_dir / f'.staging_{svc}_{row}') if flat_mode else target_dir
                 staging_dir.mkdir(parents=True, exist_ok=True)
-                if svc == 'TIDAL':
-                    major = self.prepare_tiddl(root, program, music_dir=staging_dir, flat_mode=flat_mode, rename_preset=preset)
-                    args = build_tiddl_download_args(
-                        url, str(self.quality.currentData()), staging_dir, major, threads=threads, flat_mode=flat_mode
-                    )
-                elif bin_name == 'rip':
-                    args = build_streamrip_download_args(url, staging_dir)
-                elif bin_name == 'yt-dlp':
-                    args = build_ytdlp_download_args(url, svc, spot_quality, ffmpeg_bin, flat_mode=flat_mode, rename_preset=preset)
-                else:
-                    args = build_spotdl_download_args(url, spot_quality, ffmpeg_bin, threads=threads, flat_mode=flat_mode, rename_preset=preset)
 
-                p = QProcess(self)
-                p.setProgram(program)
-                p.setArguments(args)
-                p.setWorkingDirectory(str(staging_dir))
-                p.setProcessChannelMode(QProcess.MergedChannels)
-                p.setProcessEnvironment(self.make_process_env(svc))
-                self.active_jobs[row] = {
-                    'proc': p, 'svc': svc, 'url': url, 'target_dir': target_dir,
-                    'staging_dir': staging_dir, 'started_at': time.time(),
-                    'flat_mode': flat_mode, 'q_label': q_label, 'preset': preset,
+                if program:
+                    if svc == 'TIDAL':
+                        major = self.prepare_tiddl(root, program, music_dir=staging_dir, flat_mode=flat_mode, rename_preset=preset)
+                        args = build_tiddl_download_args(url, str(self.quality.currentData()), staging_dir, major, threads=threads, flat_mode=flat_mode)
+                    elif svc in ('Qobuz', 'Deezer'):
+                        args = build_streamrip_download_args(url, staging_dir)
+                    else:
+                        args = build_spotdl_download_args(url, spot_quality, ffmpeg_bin, threads=threads, flat_mode=flat_mode, rename_preset=preset)
+
+                cancel_ev = threading.Event()
+                cfg = {
+                    'svc': svc,
+                    'url': url,
+                    'display_name': disp,
+                    'target_dir': target_dir,
+                    'staging_dir': staging_dir,
+                    'started_at': time.time(),
+                    'flat_mode': flat_mode,
+                    'q_label': q_label,
+                    'preset': preset,
                     'retry_cnt': retry_cnt,
+                    'threads': threads,
+                    'ffmpeg_bin': ffmpeg_bin,
+                    'covers': self.covers.isChecked(),
+                    'tidal_quality': str(self.quality.currentData()),
+                    'spot_quality': spot_quality,
+                    'tidal_token': tidal_info.get('token', ''),
+                    'tidal_uid': tidal_info.get('user_id', ''),
+                    'tidal_cc': tidal_info.get('country_code', 'BR'),
+                    'fallback_404': hasattr(self, 'fallback_404_chk') and self.fallback_404_chk.isChecked(),
+                    'do_rg': hasattr(self, 'replaygain_chk') and self.replaygain_chk.isChecked(),
+                    'do_lrc': hasattr(self, 'lrc_chk') and self.lrc_chk.isChecked(),
+                    'do_compact': hasattr(self, 'compact_copy_chk') and self.compact_copy_chk.isChecked(),
+                    'program': program,
+                    'args': args,
+                    'env': self.make_env_dict(svc),
+                    'pause_event': self.pause_event,
+                    'cancel_event': cancel_ev,
                 }
-                p.readyReadStandardOutput.connect(lambda r=row: self._on_output(r))
-                p.errorOccurred.connect(lambda err, r=row: self._process_error(r, err))
-                p.finished.connect(lambda code, st, r=row: self._finished(r, code, st))
-                self._status(row, f'Baixando...' if retry_cnt == 0 else f'Tentativa {retry_cnt + 1}...')
+                worker = NativeDownloadWorker(row, cfg, self)
+                self.active_jobs[row] = {'worker': worker, 'cancel': cancel_ev, 'svc': svc, 'url': url, 'disp': disp}
+                worker.progress_sig.connect(self._on_worker_progress)
+                worker.log_sig.connect(self._log)
+                worker.finished_sig.connect(self._on_worker_finished)
+                self._status(row, 'Baixando...' if retry_cnt == 0 else f'Tentativa {retry_cnt + 1}...')
                 self._update_queue_summary()
                 self.progress.setRange(0, 100)
                 self.bottom_progress.setRange(0, 100)
                 self.bottom_title.setText(f'Baixando ({len(self.active_jobs)} ativo(s))...')
                 self.bottom_sub.setText(str(target_dir))
                 self.bottom_speed_pill.setText(f'{threads}x • {len(self.active_jobs)} paralelo(s)')
-                self.right_track_title.setText(f'Baixando via {svc}')
+                self.right_track_title.setText(disp if disp != url else f'Baixando via {svc}')
                 self.right_track_meta.setText(f'Qualidade: {q_label or "Padrão"}\nPasta: {target_dir.name}')
-                self._log(f'\n▶ [{row + 1}] {svc} ({bin_name}): {url}\n  Pasta: {target_dir}')
-                p.start()
+                self._log(f'\n▶ [{row + 1}] {svc}: {disp}\n  Pasta: {target_dir}')
+                worker.start()
             except Exception as exc:
                 self._status(row, 'Falha')
                 self._log(f'ERRO: {exc}')
                 self.active_jobs.pop(row, None)
 
-    def _on_output(self, row: int | None = None):
-        if row is None:
-            for r in list(self.active_jobs.keys()):
-                self._on_output(r)
+    def _on_worker_progress(self, row: int, d: dict):
+        if row not in self.active_jobs:
             return
-        job = self.active_jobs.get(row)
-        if not job:
-            return
-        proc = job['proc']
-        data = bytes(proc.readAllStandardOutput()).decode('utf-8', 'replace')
-        data = ANSI.sub('', data).replace('\r', '\n')
-        for line in data.splitlines():
-            clean = line.strip()
-            if not clean:
-                continue
-            self._log(clean)
-            prog = parse_progress_line(clean)
-            if prog['pct'] is not None:
-                self.progress.setValue(prog['pct'])
-                self.bottom_progress.setValue(prog['pct'])
-                lbl = f"{prog['pct']}%"
-                if prog['item_cur'] and prog['item_tot']:
-                    lbl = f"{prog['item_cur']}/{prog['item_tot']} ({prog['pct']}%)"
-                if prog['speed']:
-                    lbl += f" • {prog['speed']}"
-                self._status(row, lbl)
-            elif prog['track'] or prog['speed']:
-                self._status(row, prog['speed'] or 'Baixando...')
-                if prog['track']:
-                    self.bottom_title.setText(f"{job['svc']}: {prog['track']}")
+        pct = d.get('pct')
+        cur, tot = d.get('cur') or 0, d.get('total') or 0
+        tr = str(d.get('track') or '')
+        spd = str(d.get('speed') or '')
+        title = str(d.get('title') or '')
+        if title and tot > 1:
+            self._set_row_name(row, f'{title} ({cur}/{tot})' if cur else title)
+        elif tr:
+            self._set_row_name(row, tr)
+        if pct is not None:
+            self.progress.setValue(pct)
+            self.bottom_progress.setValue(pct)
+            lbl = f'{cur}/{tot} ({pct}%)' if (cur and tot) else f'{pct}%'
+            if spd:
+                lbl += f' • {spd}'
+            self._status(row, lbl)
+        elif spd:
+            self._status(row, spd)
+        if tr:
+            self.bottom_title.setText(f'{self.active_jobs[row]["svc"]}: {tr}')
 
-    def _process_error(self, row: int, error):
-        job = self.active_jobs.get(row)
-        if job:
-            self._log(f'Erro [{row + 1}]: ' + job['proc'].errorString())
-
-    def _finished(self, row: int, exit_code: int, exit_status):
-        self._on_output(row)
+    def _on_worker_finished(self, row: int, res: dict):
         job = self.active_jobs.pop(row, None)
-        self._log(f'Tarefa [{row + 1}] encerrada com código {exit_code}.')
-        recent: list[Path] = []
-        if job:
-            svc = job['svc']
-            url = job['url']
-            target_dir = job['target_dir']
-            staging_dir = job['staging_dir']
-            started_at = job['started_at']
-            flat_mode = job['flat_mode']
-            q_label = job['q_label']
-            preset = job['preset']
-            retry_cnt = job['retry_cnt']
+        if job and job.get('worker'):
+            job['worker'].deleteLater()
 
-            if flat_mode and staging_dir != target_dir and staging_dir.exists():
-                moved, embedded_cov = flatten_audio_batch(staging_dir, target_dir)
-                recent = moved
-                if moved:
-                    self._log(f'  ✓ {len(moved)} faixa(s) reunida(s) em: {target_dir}')
-                    if embedded_cov:
-                        self._log(f'  ✓ Capa incorporada em {embedded_cov} arquivo(s).')
-            elif exit_code == 0:
-                exts = {'.flac'} if svc in ('TIDAL', 'Qobuz', 'Deezer') else AUDIO_DOWNLOAD_EXTS
-                recent = [f for f in target_dir.rglob('*') if f.is_file() and f.suffix.lower() in exts and f.stat().st_mtime >= started_at - 2]
-                for f in recent:
-                    repair_flac_container_if_needed(f)
+        exit_code = int(res.get('exit_code', 0))
+        cancelled = bool(res.get('cancelled'))
+        recent: list[Path] = res.get('files') or []
+        failed_items: list[dict] = res.get('failed') or []
+        audits: list[tuple] = res.get('audits') or []
+        target_dir: Path = res['target_dir']
+        svc: str = res['svc']
+        url: str = res['url']
+        title: str = str(res.get('title') or url)
+        q_label: str = res.get('q_label') or ''
+        flat_mode: bool = bool(res.get('flat_mode'))
+        preset: str = res.get('preset') or 'flat_artist'
+        retry_cnt: int = int(res.get('retry_cnt', 0))
 
-            # Retry automatically up to 2 times if job failed with 0 downloaded files
-            if exit_code != 0 and not recent and retry_cnt < 2 and not self.shutting_down:
-                next_try = retry_cnt + 1
-                self._status(row, f'Reagendado ({next_try}/2)...')
-                self._log(f'  ↻ Reagendando tentativa {next_try}/2 em 2s...')
-                job['proc'].deleteLater()
-                self.queue.append((svc, url, row, target_dir, flat_mode, q_label, preset, next_try))
-                QTimer.singleShot(2000, self._start_next)
-                self._update_queue_summary()
-                return
+        # Auto-retry only if not cancelled and failed completely with 0 files
+        if not cancelled and exit_code != 0 and not recent and not failed_items and retry_cnt < 2 and not self.shutting_down:
+            next_try = retry_cnt + 1
+            self._status(row, f'Reagendado ({next_try}/2)...')
+            self._log(f'  ↻ Reagendando tentativa {next_try}/2 em 2s...')
+            self.queue.append((svc, url, row, target_dir, flat_mode, q_label, preset, next_try, title))
+            QTimer.singleShot(2000, self._start_next)
+            self._update_queue_summary()
+            return
 
-            self._status(row, 'Concluído' if exit_code == 0 else (f'Parcial ({len(recent)})' if recent else f'Falha ({exit_code})'))
+        if cancelled:
+            status_txt = 'Cancelado'
+        elif exit_code == 0 and not failed_items:
+            status_txt = 'Concluído'
+        elif recent:
+            status_txt = f'Parcial ({len(recent)} ok, {len(failed_items)} falha)' if failed_items else f'Parcial ({len(recent)})'
+        else:
+            status_txt = f'Falha ({exit_code})'
+        self._status(row, status_txt)
+        if title and title != url:
+            self._set_row_name(row, title)
 
-            ffmpeg_bin = executable('ffmpeg')
-            do_rg = hasattr(self, 'replaygain_chk') and self.replaygain_chk.isChecked()
-            do_lrc = hasattr(self, 'lrc_chk') and self.lrc_chk.isChecked()
-            do_compact = hasattr(self, 'compact_copy_chk') and self.compact_copy_chk.isChecked()
+        last_summary = q_label or 'Padrão'
+        for f in recent:
+            if '/track/' in url and len(recent) == 1:
+                self.download_cache.put(f'{svc}:{url}', f)
+        for t_title, fmt, qual, has_cov in audits:
+            self._log(f'  ✓ {fmt}: {t_title} ({qual}, Capa: {has_cov})')
+            last_summary = f'{fmt} • {qual} • Capa: {has_cov}'
 
-            last_summary = q_label or 'Padrão'
-            for f in recent:
-                if do_rg:
-                    apply_replaygain(f, ffmpeg_bin=ffmpeg_bin)
-                if do_lrc:
-                    extract_lyrics_to_lrc(f)
-                if '/track/' in url and len(recent) == 1:
-                    self.download_cache.put(f'{svc}:{url}', f)
-            for f in recent[:10]:
-                try:
-                    title, fmt, qual, has_cov = flac_audit(f)
-                    self._log(f'  ✓ {fmt}: {title} ({qual}, Capa: {has_cov})')
-                    last_summary = f'{fmt} • {qual} • Capa: {has_cov}'
-                except Exception:
-                    pass
+        if recent:
+            self.last_download_dir = target_dir
+            self.open_last_btn.setEnabled(True)
+            self.open_last_btn.setToolTip(str(target_dir))
+            if audits:
+                _, fmt, qual, has_cov = audits[-1]
+                self.right_track_title.setText(f'{len(recent)} faixa(s) em {target_dir.name}')
+                self.right_track_meta.setText(f'{svc} • {fmt} • Capa: {has_cov}\n{qual}\n{target_dir}')
+            self.bottom_title.setText(f'Concluído ({len(recent)} faixas) → {target_dir.name}')
+            self.bottom_sub.setText(str(target_dir))
 
-            if recent and do_compact and ffmpeg_bin:
-                comp_dir = target_dir / 'Compacto Opus (Celular)'
-                comp = export_compact_copy(recent, comp_dir, codec='opus', bitrate='160k', ffmpeg_bin=ffmpeg_bin)
-                if comp:
-                    self._log(f'  ✓ {len(comp)} cópia(s) compacta(s) Opus 160k gerada(s) em: {comp_dir}')
-
-            if recent:
-                self.last_download_dir = target_dir
-                self.open_last_btn.setEnabled(True)
-                self.open_last_btn.setToolTip(str(target_dir))
-                try:
-                    title, fmt, qual, has_cov = flac_audit(recent[-1])
-                    self.right_track_title.setText(f'{len(recent)} faixa(s) em {target_dir.name}')
-                    self.right_track_meta.setText(f'{svc} • {fmt} • Capa: {has_cov}\n{qual}\n{target_dir}')
-                    self.bottom_title.setText(f'Concluído ({len(recent)} faixas) → {target_dir.name}')
-                    self.bottom_sub.setText(str(target_dir))
-                except Exception:
-                    pass
-            append_download_history({
-                'timestamp': datetime.now().strftime('%d/%m/%Y %H:%M:%S'),
-                'source': svc,
-                'url': url,
-                'folder': str(target_dir),
-                'tracks': len(recent),
-                'quality': last_summary,
-                'status': 'Concluído' if exit_code == 0 else (f'Parcial ({len(recent)})' if recent else f'Falha ({exit_code})'),
-            })
-            self.refresh_history()
-            self._refresh_deps()
-            job['proc'].deleteLater()
-
+        display_hist = title if title != url else (audits[0][0] if audits else Path(target_dir).name)
+        append_download_history({
+            'timestamp': datetime.now().strftime('%d/%m/%Y %H:%M:%S'),
+            'source': svc,
+            'title': display_hist,
+            'url': url,
+            'folder': str(target_dir),
+            'tracks': len(recent),
+            'quality': last_summary,
+            'status': status_txt,
+            'failed_urls': [x.get('url') for x in failed_items if x.get('url')],
+        })
+        self.refresh_history()
+        self._refresh_deps()
         self._update_queue_summary()
+
         if not self.active_jobs:
-            self.progress.setValue(100 if exit_code == 0 else 0)
-            self.bottom_progress.setValue(100 if exit_code == 0 else 0)
-            if exit_code != 0 and not recent:
-                self.bottom_title.setText(f'Falha no download (código {exit_code})')
+            self.progress.setValue(100 if (recent and not cancelled) else 0)
+            self.bottom_progress.setValue(100 if (recent and not cancelled) else 0)
+            if cancelled:
+                self.bottom_title.setText('Download cancelado')
+            elif exit_code != 0 and not recent:
+                self.bottom_title.setText(f'Falha no download ({status_txt})')
         self._start_next()
 
     def cancel(self):
-        if self.active_jobs:
-            self._log(f'Cancelando {len(self.active_jobs)} tarefa(s) ativa(s)...')
-            self.queue.clear()
-            for job in list(self.active_jobs.values()):
-                job['proc'].kill()
+        self.pause_event.clear()
+        self._sync_pause_buttons()
+        cleared = len(self.queue)
+        self.queue.clear()
+        if self.active_jobs or cleared:
+            self._log(f'✖ Cancelamento imediato ({len(self.active_jobs)} ativa(s), {cleared} na fila removida(s))...')
+            self.bottom_title.setText('Cancelando downloads...')
+            for r, job in list(self.active_jobs.items()):
+                job['cancel'].set()
+                self._status(r, 'Cancelando...')
+                w = job.get('worker')
+                if w is not None:
+                    threading.Thread(target=w.abort_process_tree, daemon=True).start()
         else:
             self._log('Não há processo em execução.')
+        self._update_queue_summary()
 
     def open_folder(self):
         try:
@@ -2725,9 +2991,11 @@ class MainWindow(QMainWindow):
             r = self.history_table.rowCount()
             self.history_table.insertRow(r)
             folder = str(item.get('folder') or '')
+            title = str(item.get('title') or item.get('url') or '')
             vals = [
                 str(item.get('timestamp') or ''),
                 str(item.get('source') or ''),
+                title,
                 Path(folder).name if folder else '',
                 str(item.get('tracks') or 0),
                 str(item.get('quality') or ''),
@@ -2737,6 +3005,32 @@ class MainWindow(QMainWindow):
                 cell = QTableWidgetItem(v)
                 cell.setData(Qt.UserRole, item)
                 self.history_table.setItem(r, c, cell)
+        self._apply_history_filter()
+
+    def _apply_history_filter(self):
+        if not hasattr(self, 'history_table'):
+            return
+        q = self.hist_search.text().strip().lower() if hasattr(self, 'hist_search') else ''
+        st_f = self.hist_status_filter.currentText() if hasattr(self, 'hist_status_filter') else 'Todos'
+        for r in range(self.history_table.rowCount()):
+            row_txt = ' '.join((self.history_table.item(r, c).text() if self.history_table.item(r, c) else '') for c in range(7)).lower()
+            st_txt = (self.history_table.item(r, 6).text() if self.history_table.item(r, 6) else '')
+            hide_q = bool(q and q not in row_txt)
+            hide_st = (st_f == 'Concluído' and st_txt != 'Concluído') or (st_f == 'Parcial / Falha' and st_txt == 'Concluído')
+            self.history_table.setRowHidden(r, hide_q or hide_st)
+
+    def _retry_selected_history_failures(self):
+        it = self._selected_history_item()
+        if not it:
+            QMessageBox.information(self, APP, 'Selecione um item do histórico para rebaixar falhas.')
+            return
+        failed = it.get('failed_urls') or ([it.get('url')] if it.get('url') else [])
+        if not failed:
+            QMessageBox.information(self, APP, 'Não há links com falha registrados nesse item.')
+            return
+        self.links.setPlainText('\n'.join(failed))
+        self._switch(TAB_DOWNLOADS)
+        self.add_jobs()
 
     def _selected_history_item(self) -> dict | None:
         r = self.history_table.currentRow()
@@ -2948,12 +3242,15 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.shutting_down = True
+        self.pause_event.clear()
         self.player.stop()
         for job in list(self.active_jobs.values()):
-            proc = job['proc']
-            if proc.state() != QProcess.NotRunning:
-                proc.kill()
-                proc.waitForFinished(1200)
+            if job.get('cancel'):
+                job['cancel'].set()
+            w = job.get('worker')
+            if w is not None:
+                w.abort_process_tree()
+                w.wait(1200)
         super().closeEvent(event)
 
 
