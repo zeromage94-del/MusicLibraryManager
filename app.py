@@ -6,6 +6,7 @@ never decrypts protected streams, invents lossless provenance, or stores logins.
 from __future__ import annotations
 
 import csv
+from datetime import datetime
 from importlib import metadata as importlib_metadata
 import json
 import os
@@ -316,8 +317,107 @@ def app_data() -> Path:
     return path
 
 
+AUDIO_DOWNLOAD_EXTS = frozenset({'.flac', '.m4a', '.opus', '.mp3', '.ogg'})
+
+
+def make_download_batch_dir(root: Path, when: datetime | None = None) -> Path:
+    """Create a unique timestamped folder (DOWNLOAD FEITO DD-MM-AAAA HH-MM-SS) for flat tracks."""
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = (when or datetime.now()).strftime('%d-%m-%Y %H-%M-%S')
+    base_name = f'DOWNLOAD FEITO {stamp}'
+    candidate = root / base_name
+    suffix = 2
+    while candidate.exists() and any(candidate.iterdir()):
+        candidate = root / f'{base_name} ({suffix})'
+        suffix += 1
+    candidate.mkdir(parents=True, exist_ok=True)
+    return candidate
+
+
+def embed_sidecar_cover_if_missing(audio_path: Path, cover_path: Path) -> bool:
+    """Embed cover image into FLAC/M4A/MP3 only when the file does not already carry cover art."""
+    if not audio_path.is_file() or not cover_path.is_file():
+        return False
+    ext = audio_path.suffix.lower()
+    mime = 'image/png' if cover_path.suffix.lower() == '.png' else 'image/jpeg'
+    raw = cover_path.read_bytes()
+    if not raw:
+        return False
+    try:
+        if ext == '.flac':
+            from mutagen.flac import FLAC, Picture
+            tag = FLAC(audio_path)
+            if tag.pictures:
+                return False
+            pic = Picture()
+            pic.type = 3
+            pic.mime = mime
+            pic.desc = 'Cover'
+            pic.data = raw
+            tag.add_picture(pic)
+            tag.save()
+            return True
+        if ext == '.m4a':
+            from mutagen.mp4 import MP4, MP4Cover
+            tag = MP4(audio_path)
+            if tag.tags and 'covr' in tag.tags:
+                return False
+            fmt = MP4Cover.FORMAT_PNG if mime == 'image/png' else MP4Cover.FORMAT_JPEG
+            if tag.tags is None:
+                tag.add_tags()
+            tag.tags['covr'] = [MP4Cover(raw, imageformat=fmt)]
+            tag.save()
+            return True
+        if ext == '.mp3':
+            from mutagen.id3 import ID3, APIC, ID3NoHeaderError
+            try:
+                id3 = ID3(audio_path)
+            except ID3NoHeaderError:
+                id3 = ID3()
+            if id3.getall('APIC'):
+                return False
+            id3.add(APIC(encoding=3, mime=mime, type=3, desc='Cover', data=raw))
+            id3.save(audio_path)
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def flatten_audio_batch(staging_dir: Path, target_dir: Path) -> tuple[list[Path], int]:
+    """Move all downloaded audio files directly into target_dir (flat) after ensuring covers."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if not staging_dir.exists():
+        return [], 0
+    audio_files = sorted(
+        (p for p in staging_dir.rglob('*') if p.is_file() and p.suffix.lower() in AUDIO_DOWNLOAD_EXTS and p.stat().st_size > 0),
+        key=lambda p: p.as_posix().lower(),
+    )
+    moved: list[Path] = []
+    embedded = 0
+    cover_names = ('cover.jpg', 'cover.jpeg', 'cover.png', 'folder.jpg', 'folder.png')
+    for src in audio_files:
+        for cname in cover_names:
+            cand = src.parent / cname
+            if cand.is_file() and embed_sidecar_cover_if_missing(src, cand):
+                embedded += 1
+                break
+        dest = target_dir / src.name
+        if dest.exists():
+            stem, suf = src.stem, src.suffix
+            idx = 2
+            while dest.exists():
+                dest = target_dir / f'{stem} ({idx}){suf}'
+                idx += 1
+        shutil.move(str(src), str(dest))
+        moved.append(dest)
+    shutil.rmtree(staging_dir, ignore_errors=True)
+    return moved, embedded
+
+
 def write_tiddl_config(config_dir: Path, music_dir: Path, quality: str, covers: bool,
-                       major: int | None = None, threads: int = DEFAULT_THREADS) -> None:
+                       major: int | None = None, threads: int = DEFAULT_THREADS,
+                       flat_mode: bool = False) -> None:
     """Write an isolated, app-specific tiddl config (v3 config.toml or v2 tiddl.json)."""
     config_dir.mkdir(parents=True, exist_ok=True)
     music_dir.mkdir(parents=True, exist_ok=True)
@@ -335,22 +435,32 @@ def write_tiddl_config(config_dir: Path, music_dir: Path, quality: str, covers: 
                     existing = loaded
             except Exception:
                 existing = {}
-        payload = {
-            'template': {
+        tpl = (
+            {
+                'track': '{artist} - {title}',
+                'video': '{artist} - {title}',
+                'album': '{number:02d}. {artist} - {title}',
+                'playlist': '{playlist_number:02d}. {artist} - {title}',
+            }
+            if flat_mode
+            else {
                 'track': '{album_artist}/{album}/{number:02d}. {title}',
                 'video': '{artist} - {title}',
                 'album': '{album_artist}/{album}/{number:02d}. {title}',
                 'playlist': '{playlist}/{playlist_number:02d}. {artist} - {title}',
-            },
+            }
+        )
+        payload = {
+            'template': tpl,
             'download': {
                 'quality': cli_quality,
                 'path': str(music_dir),
                 'threads': threads,
                 'singles_filter': 'none',
-                'embed_lyrics': False,
+                'embed_lyrics': True,
                 'download_video': False,
                 'scan_path': str(music_dir),
-                'save_playlist_m3u': True,
+                'save_playlist_m3u': not flat_mode,
             },
             'cover': {
                 'save': bool(covers),
@@ -373,15 +483,25 @@ def write_tiddl_config(config_dir: Path, music_dir: Path, quality: str, covers: 
         return
 
     val = 'true' if covers else 'false'
+    if flat_mode:
+        v3_tpl = '''[templates]
+default = "{item.artist} - {item.title}"
+track = "{item.artist} - {item.title}"
+album = "{item.number:02d} - {item.artist} - {item.title}"
+playlist = "{playlist.index} - {item.artist} - {item.title}"
+mix = "{item.artist} - {item.title}"
+'''
+    else:
+        v3_tpl = '''[templates]
+default = "{album.artist}/{album.title}/{item.number:02d} - {item.title}"
+track = "{album.artist}/{album.title}/{item.number:02d} - {item.title}"
+album = "{album.artist}/{album.title}/{item.number:02d} - {item.title}"
+playlist = "{playlist.title}/{playlist.index} - {item.artist} - {item.title}"
+mix = "Mixes/{mix_id}/{item.artist} - {item.title}"
+'''
     cfg = f'''# Configuração gerenciada pelo Music Library Manager.
 # Login e tokens são gerenciados pelo próprio tiddl neste diretório.
-[templates]
-default = "{{album.artist}}/{{album.title}}/{{item.number:02d}} - {{item.title}}"
-track = "{{album.artist}}/{{album.title}}/{{item.number:02d}} - {{item.title}}"
-album = "{{album.artist}}/{{album.title}}/{{item.number:02d}} - {{item.title}}"
-playlist = "{{playlist.title}}/{{playlist.index}} - {{item.artist}} - {{item.title}}"
-mix = "Mixes/{{mix_id}}/{{item.artist}} - {{item.title}}"
-
+{v3_tpl}
 [download]
 track_quality = "{cli_quality}"
 video_quality = "fhd"
@@ -394,7 +514,7 @@ videos_filter = "none"
 
 [metadata]
 enable = true
-lyrics = false
+lyrics = true
 cover = {val}
 
 [cover]
@@ -407,7 +527,7 @@ album = "{{album.artist}}/{{album.title}}/cover"
 playlist = "{{playlist.title}}/cover"
 
 [m3u]
-save = true
+save = {'false' if flat_mode else 'true'}
 allowed = ["album", "playlist", "mix"]
 
 [m3u.templates]
@@ -421,21 +541,26 @@ mix = "playlists/Mix-{{mix_id}}"
     staging.replace(config_dir / 'config.toml')
 
 
-def build_tiddl_download_args(url: str, quality: str, music_dir: Path, major: int, threads: int = DEFAULT_THREADS) -> list[str]:
+def build_tiddl_download_args(url: str, quality: str, music_dir: Path, major: int, threads: int = DEFAULT_THREADS,
+                              flat_mode: bool = False) -> list[str]:
     """Build CLI arguments compatible with either tiddl 2.x or tiddl 3.x."""
     clean = normalize_tidal_url(url)
     cli_quality = tiddl_quality_arg(quality, major)
     threads = max(1, min(int(threads or DEFAULT_THREADS), 16))
     if major >= 3:
         return ['download', 'url', clean, '--quality', cli_quality]
-    return ['url', clean, 'download', '--quality', cli_quality, '--path', str(music_dir), '--threads', str(threads), '--save-m3u']
+    args = ['url', clean, 'download', '--quality', cli_quality, '--path', str(music_dir), '--threads', str(threads), '--lyrics']
+    if not flat_mode:
+        args.append('--save-m3u')
+    return args
 
 
 def build_spotdl_download_args(url: str, quality_key: str = 'm4a_raw', ffmpeg_path: str | None = None,
-                               threads: int = DEFAULT_THREADS) -> list[str]:
-    """Build high-speed, multi-source spotDL CLI arguments (never transcodes lossy to FLAC)."""
+                               threads: int = DEFAULT_THREADS, flat_mode: bool = False) -> list[str]:
+    """Build high-speed, multi-source spotDL CLI arguments (embeds metadata + cover; never transcodes to FLAC)."""
     fmt, bitrate, _ = SPOTIFY_QUALITIES.get(quality_key, SPOTIFY_QUALITIES['m4a_raw'])
     threads = max(1, min(int(threads or DEFAULT_THREADS), 16))
+    out_tpl = '{artists} - {title}.{output-ext}' if flat_mode else '{artist}/{album}/{track-number} - {title}.{output-ext}'
     args = [
         'download', url,
         '--audio', 'youtube-music', 'bandcamp', 'soundcloud', 'youtube',
@@ -444,7 +569,7 @@ def build_spotdl_download_args(url: str, quality_key: str = 'm4a_raw', ffmpeg_pa
         '--threads', str(threads),
         '--preload',
         '--yt-dlp-args', '--concurrent-fragments 4 --socket-timeout 15',
-        '--output', '{artist}/{album}/{track-number} - {title}.{output-ext}',
+        '--output', out_tpl,
         '--simple-tui',
     ]
     if ffmpeg_path:
@@ -453,16 +578,22 @@ def build_spotdl_download_args(url: str, quality_key: str = 'm4a_raw', ffmpeg_pa
 
 
 def build_ytdlp_download_args(url: str, svc: str, quality_key: str = 'm4a_raw',
-                              ffmpeg_path: str | None = None) -> list[str]:
-    """Build high-speed yt-dlp CLI arguments for Bandcamp, SoundCloud, and YouTube Music."""
+                              ffmpeg_path: str | None = None, flat_mode: bool = False) -> list[str]:
+    """Build high-speed yt-dlp CLI arguments with embedded metadata + JPG cover art."""
+    out_tpl = (
+        '%(artist,uploader)s - %(title)s.%(ext)s'
+        if flat_mode
+        else '%(uploader,artist)s/%(album,playlist_title)s/%(playlist_index,track_number)02d - %(title)s.%(ext)s'
+    )
     args = [
         '--yes-playlist',
         '--ignore-errors',
         '-N', '4',
         '--embed-metadata',
         '--embed-thumbnail',
+        '--convert-thumbnails', 'jpg',
         '--add-metadata',
-        '-o', '%(uploader,artist)s/%(album,playlist_title)s/%(playlist_index,track_number)02d - %(title)s.%(ext)s',
+        '-o', out_tpl,
     ]
     if svc == 'Bandcamp':
         # Bandcamp may offer FLAC directly for free/purchased releases; never transcode lossy to FLAC.
@@ -914,7 +1045,8 @@ class MainWindow(QMainWindow):
             self.settings.setValue('output', str(self.base))
         if not self.settings.value('flacFolder'):
             self.settings.setValue('flacFolder', str(self.base))
-        self.queue: list[tuple[str, str, int]] = []
+        self.queue: list[tuple] = []
+        self.last_download_dir: Path | None = None
         self.nav_history: list[int] = [TAB_HOME]
         self.nav_pos: int = 0
         self.lidarr_artists = []
@@ -1332,12 +1464,14 @@ class MainWindow(QMainWindow):
         h_top.addWidget(self.home_tidal_badge)
         hl.addLayout(h_top)
 
-        self.home_folder_badge = QLabel(f'Pasta automática: {self.base}  •  Velocidade: {DEFAULT_THREADS} conexões paralelas')
+        self.home_folder_badge = QLabel(
+            f'Pasta base: {self.base}  •  Músicas/playlists vão soltas com capa + metadados em "DOWNLOAD FEITO DATA HORÁRIO"'
+        )
         self.home_folder_badge.setStyleSheet('color:#d8f5e3; font-size:12px;')
         self.home_folder_badge.setWordWrap(True)
         hl.addWidget(self.home_folder_badge)
 
-        lbl_dl = QLabel('<b>1. Baixar link direto</b> — FLAC (TIDAL/Qobuz/Deezer/Bandcamp) ou Normais HQ sem login (Spotify/YT/SoundCloud):')
+        lbl_dl = QLabel('<b>1. Baixar link direto</b> — FLAC (TIDAL/Qobuz/Deezer/Bandcamp) ou Normais HQ sem login (Spotify/YT/SoundCloud), tudo solto numa pasta única p/ celular:')
         lbl_dl.setWordWrap(True)
         hl.addWidget(lbl_dl)
         dl_row = QHBoxLayout()
@@ -1663,6 +1797,10 @@ class MainWindow(QMainWindow):
         tidal_btn = QPushButton('Conectar / Token TIDAL')
         tidal_btn.clicked.connect(self.tidal_login)
         ready_bar.addWidget(tidal_btn)
+        self.open_last_btn = QPushButton('Abrir último DOWNLOAD FEITO')
+        self.open_last_btn.setEnabled(False)
+        self.open_last_btn.clicked.connect(self.open_last_download_folder)
+        ready_bar.addWidget(self.open_last_btn)
         ready_bar.addStretch()
         guide.addLayout(ready_bar)
 
@@ -1716,6 +1854,17 @@ class MainWindow(QMainWindow):
         self.download_policy.currentIndexChanged.connect(lambda: self.settings.setValue('downloadPolicy',self.download_policy.currentData()))
         format_row.addWidget(self.download_policy,stretch=1)
         c.addLayout(format_row)
+
+        self.flat_download_chk = QCheckBox(
+            'Pasta única p/ celular (DOWNLOAD FEITO data/hora • músicas soltas)'
+        )
+        self.flat_download_chk.setToolTip(
+            'Salva todas as músicas soltas em uma única pasta DOWNLOAD FEITO DD-MM-AAAA HH-MM-SS '
+            'com metadados e capas embutidos para copiar tudo de uma vez para o celular.'
+        )
+        self.flat_download_chk.setChecked(self.settings.value('flatDownloadFolder', 'true') == 'true')
+        self.flat_download_chk.toggled.connect(lambda checked: self.settings.setValue('flatDownloadFolder', 'true' if checked else 'false'))
+        c.addWidget(self.flat_download_chk)
 
         q = self._card(layout)
         header = QHBoxLayout()
@@ -3699,10 +3848,17 @@ class MainWindow(QMainWindow):
             self.settings.setValue('qualityIndex', self.quality.currentIndex())
             self.settings.setValue('spotifyQuality', self.spotify_quality.currentData())
             self.settings.setValue('downloadThreads', self.download_threads.currentData())
+            if hasattr(self, 'flat_download_chk'):
+                self.settings.setValue('flatDownloadFolder', 'true' if self.flat_download_chk.isChecked() else 'false')
             self._sync_folder_labels()
             QMessageBox.information(self, APP, 'Configurações salvas.')
         except Exception as exc:
             QMessageBox.warning(self, APP, str(exc))
+
+    def _is_flat_download(self) -> bool:
+        if hasattr(self, 'flat_download_chk'):
+            return self.flat_download_chk.isChecked()
+        return self.settings.value('flatDownloadFolder', 'true') == 'true'
 
     def make_process_env(self, svc: str = '') -> QProcessEnvironment:
         env = QProcessEnvironment.systemEnvironment()
@@ -3730,15 +3886,18 @@ class MainWindow(QMainWindow):
         val = self.download_threads.currentData() if hasattr(self, 'download_threads') else DEFAULT_THREADS
         return int(val or DEFAULT_THREADS)
 
-    def prepare_tiddl(self, root: Path, tiddl_bin: str | None = None) -> int:
+    def prepare_tiddl(self, root: Path, tiddl_bin: str | None = None,
+                      music_dir: Path | None = None, flat_mode: bool = False) -> int:
         major = detect_tiddl_major(tiddl_bin)
+        dest = music_dir or (root / 'TIDAL')
         write_tiddl_config(
             app_data() / 'tiddl',
-            root / 'TIDAL',
+            dest,
             str(self.quality.currentData()),
             self.covers.isChecked(),
             major=major,
             threads=self._current_threads(),
+            flat_mode=flat_mode,
         )
         return major
 
@@ -3784,23 +3943,37 @@ class MainWindow(QMainWindow):
             self.settings.setValue('qualityIndex', self.quality.currentIndex())
             self.settings.setValue('spotifyQuality', self.spotify_quality.currentData())
             self.settings.setValue('downloadThreads', self._current_threads())
+            flat_mode = self._is_flat_download()
+            self.settings.setValue('flatDownloadFolder', 'true' if flat_mode else 'false')
             self._sync_folder_labels()
             raw_links = [s.strip() for s in self.links.toPlainText().splitlines() if s.strip()]
             if not raw_links:
                 QMessageBox.information(self, APP, 'Cole ao menos um link.')
                 return
             invalid = []
-            count = 0
+            valid_items = []
             for raw in dict.fromkeys(raw_links):
                 svc, data = can_submit_url(raw, lossless_only=(self.download_policy.currentData() == 'flac'))
                 if not svc:
                     invalid.append(raw + ': ' + data)
                     continue
+                valid_items.append((svc, data))
+
+            batch_dir = make_download_batch_dir(root) if (valid_items and flat_mode) else None
+            if batch_dir is not None:
+                self.last_download_dir = batch_dir
+                if hasattr(self, 'open_last_btn'):
+                    self.open_last_btn.setEnabled(True)
+                    self.open_last_btn.setToolTip(str(batch_dir))
+
+            count = 0
+            for svc, data in valid_items:
+                target_dir = batch_dir if batch_dir is not None else (root / svc)
                 row = self.table.rowCount()
                 self.table.insertRow(row)
                 for col, value in enumerate([svc, data, 'Na fila']):
                     self.table.setItem(row, col, QTableWidgetItem(value))
-                self.queue.append((svc, data, row))
+                self.queue.append((svc, data, row, target_dir, flat_mode))
                 count += 1
                 self._update_playlist_status()
             if invalid:
@@ -3822,7 +3995,17 @@ class MainWindow(QMainWindow):
     def _start_next(self):
         if self.shutting_down or self.active is not None or not self.queue:
             return
-        svc, url, row = self.queue.pop(0)
+        queued = self.queue.pop(0)
+        if len(queued) >= 5:
+            svc, url, row, target_dir, flat_mode = queued[:5]
+        elif len(queued) == 4:
+            svc, url, row, target_dir = queued
+            flat_mode = self._is_flat_download()
+        else:
+            svc, url, row = queued
+            root = self.choose_base()
+            flat_mode = self._is_flat_download()
+            target_dir = make_download_batch_dir(root) if flat_mode else (root / svc)
         threads = self._current_threads()
         ffmpeg_bin = executable('ffmpeg')
         spot_quality = str(self.spotify_quality.currentData() or 'm4a_raw')
@@ -3847,28 +4030,32 @@ class MainWindow(QMainWindow):
             return
         try:
             root = self.choose_base()
-            folder = root / svc
-            folder.mkdir(parents=True, exist_ok=True)
+            target_dir = Path(target_dir)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            staging_dir = (target_dir / f'.staging_{svc}_{row}') if flat_mode else target_dir
+            staging_dir.mkdir(parents=True, exist_ok=True)
             if svc == 'TIDAL':
-                major = self.prepare_tiddl(root, program)
-                args = build_tiddl_download_args(url, str(self.quality.currentData()), folder, major, threads=threads)
+                major = self.prepare_tiddl(root, program, music_dir=staging_dir, flat_mode=flat_mode)
+                args = build_tiddl_download_args(
+                    url, str(self.quality.currentData()), staging_dir, major, threads=threads, flat_mode=flat_mode
+                )
             elif bin_name == 'rip':
-                args = build_streamrip_download_args(url, folder)
+                args = build_streamrip_download_args(url, staging_dir)
             elif bin_name == 'yt-dlp':
-                args = build_ytdlp_download_args(url, svc, spot_quality, ffmpeg_bin)
+                args = build_ytdlp_download_args(url, svc, spot_quality, ffmpeg_bin, flat_mode=flat_mode)
             else:
                 # Audio originates from online providers, NOT Spotify's lossless catalog.
                 # Do not transcode to FLAC: encoding lossy sources as FLAC is misleading.
-                args = build_spotdl_download_args(url, spot_quality, ffmpeg_bin, threads=threads)
+                args = build_spotdl_download_args(url, spot_quality, ffmpeg_bin, threads=threads, flat_mode=flat_mode)
             p = QProcess(self)
             p.setProgram(program)
             p.setArguments(args)
-            p.setWorkingDirectory(str(folder))
+            p.setWorkingDirectory(str(staging_dir))
             p.setProcessChannelMode(QProcess.MergedChannels)
             p.setProcessEnvironment(self.make_process_env(svc))
             self.active = p
             self.active_row = row
-            self.active_job_info = (svc, folder, time.time())
+            self.active_job_info = (svc, target_dir, staging_dir, time.time(), flat_mode)
             p.readyReadStandardOutput.connect(self._on_output)
             p.errorOccurred.connect(self._process_error)
             p.finished.connect(self._finished)
@@ -3878,16 +4065,16 @@ class MainWindow(QMainWindow):
             if hasattr(self, 'bottom_progress'):
                 self.bottom_progress.setRange(0, 0)
                 self.bottom_title.setText(f'Baixando ({svc})...')
-                self.bottom_sub.setText(url)
+                self.bottom_sub.setText(str(target_dir))
                 self.bottom_speed_pill.setText(f'{threads} conexões')
             if hasattr(self, 'right_track_title'):
                 self.right_track_title.setText(f'Baixando via {svc}')
-                self.right_track_meta.setText(f'Motor: {bin_name}\nDestino: {folder}')
-            self._log(f'\n▶ {svc} ({bin_name}): {url}\n  Destino: {folder}')
+                self.right_track_meta.setText(f'Motor: {bin_name}\nPasta: {target_dir.name}\n{target_dir}')
+            self._log(f'\n▶ {svc} ({bin_name}): {url}\n  Pasta de saída: {target_dir}')
             if svc == 'TIDAL' and not is_tidal_logged_in():
-                self._log('  Aviso: nenhuma sessão TIDAL ativa encontrada. Se falhar, clique em "Conectar TIDAL".')
+                self._log('  Aviso: nenhuma sessão TIDAL ativa encontrada. Se falhar, clique em "Token TIDAL".')
             elif svc == 'Spotify':
-                self._log(f'  Modo rápido ({threads} conexões + preload): fontes YouTube Music / Bandcamp / SoundCloud / YouTube.')
+                self._log(f'  Modo rápido ({threads} conexões + preload): metadados e capas embutidos em todas as faixas.')
             p.start()
         except Exception as exc:
             self._status(row, 'Falha')
@@ -3913,20 +4100,44 @@ class MainWindow(QMainWindow):
         job_info = getattr(self, 'active_job_info', None)
         self._status(row, 'Concluído' if exit_code == 0 else f'Falha (código {exit_code})')
         self._log(f'Processo encerrado com código {exit_code}.')
-        if exit_code == 0 and job_info:
-            svc, folder, started_at = job_info
-            exts = {'.flac'} if svc in ('TIDAL', 'Qobuz', 'Deezer') else {'.flac', '.m4a', '.opus', '.mp3', '.ogg'}
-            recent = [f for f in folder.rglob('*') if f.is_file() and f.suffix.lower() in exts and f.stat().st_mtime >= started_at - 2]
+        recent: list[Path] = []
+        if job_info:
+            if len(job_info) == 5:
+                svc, target_dir, staging_dir, started_at, flat_mode = job_info
+            else:
+                svc, target_dir, started_at = job_info
+                staging_dir, flat_mode = target_dir, False
+
+            if flat_mode and staging_dir != target_dir and staging_dir.exists():
+                moved, embedded_cov = flatten_audio_batch(staging_dir, target_dir)
+                recent = moved
+                if moved:
+                    self._log(f'  ✓ {len(moved)} faixa(s) reunida(s) solta(s) com metadados/capas em: {target_dir}')
+                    if embedded_cov:
+                        self._log(f'  ✓ Capa incorporada automaticamente em {embedded_cov} arquivo(s).')
+                    self.last_download_dir = target_dir
+                    if hasattr(self, 'open_last_btn'):
+                        self.open_last_btn.setEnabled(True)
+                        self.open_last_btn.setToolTip(str(target_dir))
+            elif exit_code == 0:
+                exts = {'.flac'} if svc in ('TIDAL', 'Qobuz', 'Deezer') else AUDIO_DOWNLOAD_EXTS
+                recent = [f for f in target_dir.rglob('*') if f.is_file() and f.suffix.lower() in exts and f.stat().st_mtime >= started_at - 2]
+
             for f in recent[:10]:
                 try:
-                    title, fmt, qual, _ = flac_audit(f)
-                    self._log(f'  ✓ {fmt}: {title} ({qual})')
+                    title, fmt, qual, has_cov = flac_audit(f)
+                    self._log(f'  ✓ {fmt}: {title} ({qual}, Capa: {has_cov})')
+                except Exception:
+                    pass
+            if recent:
+                try:
+                    title, fmt, qual, has_cov = flac_audit(recent[-1])
                     if hasattr(self, 'right_track_title'):
-                        self.right_track_title.setText(f'{title}')
-                        self.right_track_meta.setText(f'{svc} • {fmt}\n{qual}')
+                        self.right_track_title.setText(f'{len(recent)} música(s) em {target_dir.name}' if flat_mode else title)
+                        self.right_track_meta.setText(f'{svc} • {fmt} • Capa: {has_cov}\n{qual}\n{target_dir}')
                     if hasattr(self, 'bottom_title'):
-                        self.bottom_title.setText(f'Concluído: {title}')
-                        self.bottom_sub.setText(f'{fmt} • {qual}')
+                        self.bottom_title.setText(f'Concluído ({len(recent)} faixas) → {target_dir.name}' if flat_mode else f'Concluído: {title}')
+                        self.bottom_sub.setText(f'{target_dir}')
                 except Exception:
                     pass
             self._refresh_deps()
@@ -3940,7 +4151,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'bottom_progress'):
             self.bottom_progress.setRange(0, 100)
             self.bottom_progress.setValue(100 if exit_code == 0 else 0)
-            if exit_code != 0:
+            if exit_code != 0 and not recent:
                 self.bottom_title.setText(f'Falha no download (código {exit_code})')
         self._start_next()
 
@@ -3955,6 +4166,13 @@ class MainWindow(QMainWindow):
         try:
             path = self.choose_base()
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        except Exception as exc:
+            QMessageBox.warning(self, APP, str(exc))
+
+    def open_last_download_folder(self):
+        try:
+            target = self.last_download_dir if (self.last_download_dir and self.last_download_dir.exists()) else self.choose_base()
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
         except Exception as exc:
             QMessageBox.warning(self, APP, str(exc))
 

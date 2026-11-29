@@ -379,6 +379,56 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                 srv.server_close()
                 thread.join(timeout=2)
 
+    def test_flat_batch_folder_and_cover_embedding(self):
+        from datetime import datetime
+        from io import BytesIO
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dt = datetime(2026, 11, 28, 21, 46, 27)
+            batch1 = mlm_app.make_download_batch_dir(root, dt)
+            self.assertEqual(batch1.name, 'DOWNLOAD FEITO 28-11-2026 21-46-27')
+            (batch1 / 'marker.txt').write_text('x', encoding='utf-8')
+            batch2 = mlm_app.make_download_batch_dir(root, dt)
+            self.assertEqual(batch2.name, 'DOWNLOAD FEITO 28-11-2026 21-46-27 (2)')
+
+            staging = batch2 / '.staging_TIDAL_0'
+            sub_a = staging / 'Artist A' / 'Album 1'
+            sub_b = staging / 'Artist B' / 'Album 2'
+            sub_a.mkdir(parents=True)
+            sub_b.mkdir(parents=True)
+
+            # Create tiny valid JPEG cover bytes
+            buf = BytesIO()
+            try:
+                from PIL import Image
+                Image.new('RGB', (16, 16), (30, 215, 96)).save(buf, format='JPEG')
+                jpg_bytes = buf.getvalue()
+            except Exception:
+                jpg_bytes = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9'
+
+            (sub_a / 'cover.jpg').write_bytes(jpg_bytes)
+            flac_a = sub_a / 'Artist - Track.flac'
+            flac_b = sub_b / 'Artist - Track.flac'
+            sf.write(str(flac_a), np.zeros((22050, 2)), 44100, subtype='PCM_16', format='FLAC')
+            sf.write(str(flac_b), np.zeros((22050, 2)), 44100, subtype='PCM_16', format='FLAC')
+            (sub_a / 'playlist.m3u8').write_text('#EXTM3U\n', encoding='utf-8')
+
+            moved, cov_count = mlm_app.flatten_audio_batch(staging, batch2)
+            self.assertEqual(len(moved), 2)
+            self.assertEqual(cov_count, 1)
+            self.assertFalse(staging.exists())
+            names = sorted(p.name for p in batch2.iterdir())
+            self.assertEqual(names, ['Artist - Track (2).flac', 'Artist - Track.flac'])
+            title_a, fmt_a, _, has_cov_a = mlm_app.flac_audit(batch2 / 'Artist - Track.flac')
+            self.assertEqual((fmt_a, has_cov_a), ('FLAC', 'Sim'))
+
+            # Check flat CLI templates and thumbnail conversion
+            spot_flat = mlm_app.build_spotdl_download_args('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M', flat_mode=True)
+            self.assertEqual(spot_flat[spot_flat.index('--output') + 1], '{artists} - {title}.{output-ext}')
+            yt_flat = mlm_app.build_ytdlp_download_args('https://music.youtube.com/playlist?list=PL123', 'YouTube Music', flat_mode=True)
+            self.assertIn('--convert-thumbnails', yt_flat)
+            self.assertEqual(yt_flat[yt_flat.index('-o') + 1], '%(artist,uploader)s - %(title)s.%(ext)s')
+
 
 if __name__ == '__main__':
     unittest.main()
