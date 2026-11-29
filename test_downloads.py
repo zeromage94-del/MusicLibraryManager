@@ -91,20 +91,48 @@ class DownloadConfigAndCliTests(unittest.TestCase):
 
     def test_spotdl_high_quality_args(self):
         url = 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC'
-        m4a_args = mlm_app.build_spotdl_download_args(url, 'm4a_raw', ffmpeg_path='C:/ffmpeg/ffmpeg.exe')
+        m4a_args = mlm_app.build_spotdl_download_args(url, 'm4a_raw', ffmpeg_path='C:/ffmpeg/ffmpeg.exe', threads=8)
         self.assertIn('--format', m4a_args)
         self.assertEqual(m4a_args[m4a_args.index('--format') + 1], 'm4a')
         self.assertEqual(m4a_args[m4a_args.index('--bitrate') + 1], 'disable')
+        self.assertEqual(m4a_args[m4a_args.index('--threads') + 1], '8')
+        self.assertIn('--preload', m4a_args)
+        self.assertIn('--yt-dlp-args', m4a_args)
+        self.assertIn('--concurrent-fragments 4', m4a_args[m4a_args.index('--yt-dlp-args') + 1])
         self.assertEqual(m4a_args[m4a_args.index('--ffmpeg') + 1], 'C:/ffmpeg/ffmpeg.exe')
         self.assertIn('youtube-music', m4a_args)
+        self.assertIn('bandcamp', m4a_args)
+        self.assertIn('soundcloud', m4a_args)
 
-        mp3_args = mlm_app.build_spotdl_download_args(url, 'mp3_320')
+        mp3_args = mlm_app.build_spotdl_download_args(url, 'mp3_320', threads=12)
         self.assertEqual(mp3_args[mp3_args.index('--format') + 1], 'mp3')
         self.assertEqual(mp3_args[mp3_args.index('--bitrate') + 1], '320k')
+        self.assertEqual(mp3_args[mp3_args.index('--threads') + 1], '12')
 
         opus_args = mlm_app.build_spotdl_download_args(url, 'opus_raw')
         self.assertEqual(opus_args[opus_args.index('--format') + 1], 'opus')
         self.assertEqual(opus_args[opus_args.index('--bitrate') + 1], 'disable')
+
+    def test_ytdlp_and_streamrip_multisource_args(self):
+        bc_args = mlm_app.build_ytdlp_download_args('https://artist.bandcamp.com/album/demo', 'Bandcamp', 'm4a_raw', 'C:/ffmpeg/ffmpeg.exe')
+        self.assertIn('flac/bestaudio/best', bc_args)
+        self.assertIn('--embed-thumbnail', bc_args)
+        self.assertIn('-N', bc_args)
+
+        ytm_args = mlm_app.build_ytdlp_download_args('https://music.youtube.com/playlist?list=PL123', 'YouTube Music', 'mp3_320', 'C:/ffmpeg/ffmpeg.exe')
+        self.assertIn('--audio-format', ytm_args)
+        self.assertEqual(ytm_args[ytm_args.index('--audio-format') + 1], 'mp3')
+
+        rip_args = mlm_app.build_streamrip_download_args('https://play.qobuz.com/album/abc', Path('C:/Music/Qobuz'))
+        self.assertEqual(rip_args, ['-f', str(Path('C:/Music/Qobuz')), '-q', '4', 'url', 'https://play.qobuz.com/album/abc'])
+
+    def test_tidal_login_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            with patch.object(Path, 'home', return_value=cfg_dir):
+                self.assertFalse(mlm_app.is_tidal_logged_in(cfg_dir))
+                (cfg_dir / 'tiddl.json').write_text(json.dumps({'auth': {'token': 'abc123'}}), encoding='utf-8')
+                self.assertTrue(mlm_app.is_tidal_logged_in(cfg_dir))
 
     def test_download_policy_and_flac_audit(self):
         tidal_track = 'https://tidal.com/track/103805726'

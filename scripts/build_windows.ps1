@@ -32,7 +32,7 @@ RunPython -m PyInstaller --noconfirm --clean --onefile --console --name spotdl `
   --collect-all ytmusicapi --collect-data ytmusicapi `
   --distpath dist/MusicLibraryManager --workpath build/spotdl --specpath build/specs tools/spotdl_entry.py
 
-Write-Host '4/6 - tiddl independente (PyInstaller onefile)'
+Write-Host '4/6 - tiddl e yt-dlp independentes (PyInstaller onefile)'
 $tiddlExtra = @('--collect-all', 'click', '--collect-all', 'rich')
 & python -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(chr(116)+chr(121)+chr(112)+chr(101)+chr(114)) else 1)'
 if ($LASTEXITCODE -eq 0) { $tiddlExtra += @('--collect-all', 'typer') }
@@ -40,8 +40,12 @@ RunPython -m PyInstaller --noconfirm --clean --onefile --console --name tiddl `
   --collect-all tiddl @tiddlExtra `
   --distpath dist/MusicLibraryManager --workpath build/tiddl --specpath build/specs tools/tiddl_entry.py
 
+RunPython -m PyInstaller --noconfirm --clean --onefile --console --name yt-dlp `
+  --collect-all yt_dlp --collect-data yt_dlp `
+  --distpath dist/MusicLibraryManager --workpath build/ytdlp --specpath build/specs tools/ytdlp_entry.py
+
 $bin = Join-Path $root 'dist/MusicLibraryManager'
-foreach ($name in @('MusicLibraryManager.exe','tiddl.exe','spotdl.exe')) {
+foreach ($name in @('MusicLibraryManager.exe','tiddl.exe','spotdl.exe','yt-dlp.exe')) {
   if (-not (Test-Path (Join-Path $bin $name))) { throw "Ausente: $name" }
 }
 Copy-Item 'README_WINDOWS.md' (Join-Path $bin 'LEIA-ME.txt') -Force

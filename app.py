@@ -41,8 +41,19 @@ APP = 'Music Library Manager'
 APP_ID = 'MusicLibraryManager'
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 VALID_TYPES = {'track', 'album', 'playlist', 'artist', 'mix'}
+DEFAULT_THREADS = 8
+TAB_HOME = 0
+TAB_DOWNLOADS = 1
+TAB_FLAC_REF = 2
+TAB_SYNC = 3
+TAB_LIBRARY = 4
+TAB_LIDARR = 5
+TAB_PROWLARR = 6
+TAB_QBIT = 7
+TAB_JELLYFIN = 8
+TAB_SETTINGS = 9
 SPOTIFY_QUALITIES = {
-    'm4a_raw': ('m4a', 'disable', 'M4A Alta Qualidade (stream original, sem recodificação)'),
+    'm4a_raw': ('m4a', 'disable', 'M4A Alta Qualidade (stream original, sem recodificação — recomendado)'),
     'opus_raw': ('opus', 'disable', 'Opus Alta Qualidade (stream original, alta eficiência)'),
     'mp3_320': ('mp3', '320k', 'MP3 320 kbps (máxima compatibilidade)'),
     'm4a_320': ('m4a', '320k', 'M4A 320 kbps (AAC alta taxa de bits)'),
@@ -97,6 +108,25 @@ def detect_tiddl_major(tiddl_bin: str | None = None) -> int:
     return 3 if sys.version_info >= (3, 13) else 2
 
 
+def is_tidal_logged_in(config_dir: Path | None = None) -> bool:
+    """Return True when an isolated or user tiddl auth token file has a non-empty token."""
+    base = config_dir or (app_data() / 'tiddl')
+    candidates = (base / 'tiddl.json', base / 'auth.json', Path.home() / '.tiddl' / 'auth.json', Path.home() / 'tiddl.json')
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            data = json.loads(candidate.read_text(encoding='utf-8'))
+            if not isinstance(data, dict):
+                continue
+            token = (data.get('auth') or {}).get('token') or data.get('token') or data.get('access_token')
+            if token:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def tiddl_quality_arg(quality: str, major: int) -> str:
     """Map UI TIDAL quality ('max' or 'high') to the active tiddl CLI token."""
     q = (quality or 'high').strip().lower()
@@ -119,12 +149,14 @@ def app_data() -> Path:
     return path
 
 
-def write_tiddl_config(config_dir: Path, music_dir: Path, quality: str, covers: bool, major: int | None = None) -> None:
+def write_tiddl_config(config_dir: Path, music_dir: Path, quality: str, covers: bool,
+                       major: int | None = None, threads: int = DEFAULT_THREADS) -> None:
     """Write an isolated, app-specific tiddl config (v3 config.toml or v2 tiddl.json)."""
     config_dir.mkdir(parents=True, exist_ok=True)
     music_dir.mkdir(parents=True, exist_ok=True)
     if major is None:
         major = detect_tiddl_major()
+    threads = max(1, min(int(threads or DEFAULT_THREADS), 16))
     cli_quality = tiddl_quality_arg(quality, major)
     if major < 3:
         json_path = config_dir / 'tiddl.json'
@@ -146,7 +178,7 @@ def write_tiddl_config(config_dir: Path, music_dir: Path, quality: str, covers: 
             'download': {
                 'quality': cli_quality,
                 'path': str(music_dir),
-                'threads': 3,
+                'threads': threads,
                 'singles_filter': 'none',
                 'embed_lyrics': False,
                 'download_video': False,
@@ -187,7 +219,7 @@ mix = "Mixes/{{mix_id}}/{{item.artist}} - {{item.title}}"
 track_quality = "{cli_quality}"
 video_quality = "fhd"
 skip_existing = true
-threads_count = 3
+threads_count = {threads}
 download_path = {toml_q(music_dir)}
 scan_path = {toml_q(music_dir)}
 singles_filter = "none"
@@ -222,29 +254,69 @@ mix = "playlists/Mix-{{mix_id}}"
     staging.replace(config_dir / 'config.toml')
 
 
-def build_tiddl_download_args(url: str, quality: str, music_dir: Path, major: int) -> list[str]:
+def build_tiddl_download_args(url: str, quality: str, music_dir: Path, major: int, threads: int = DEFAULT_THREADS) -> list[str]:
     """Build CLI arguments compatible with either tiddl 2.x or tiddl 3.x."""
     clean = normalize_tidal_url(url)
     cli_quality = tiddl_quality_arg(quality, major)
+    threads = max(1, min(int(threads or DEFAULT_THREADS), 16))
     if major >= 3:
         return ['download', 'url', clean, '--quality', cli_quality]
-    return ['url', clean, 'download', '--quality', cli_quality, '--path', str(music_dir), '--save-m3u']
+    return ['url', clean, 'download', '--quality', cli_quality, '--path', str(music_dir), '--threads', str(threads), '--save-m3u']
 
 
-def build_spotdl_download_args(url: str, quality_key: str = 'm4a_raw', ffmpeg_path: str | None = None) -> list[str]:
-    """Build high-quality spotDL download CLI arguments (never transcodes lossy to FLAC)."""
+def build_spotdl_download_args(url: str, quality_key: str = 'm4a_raw', ffmpeg_path: str | None = None,
+                               threads: int = DEFAULT_THREADS) -> list[str]:
+    """Build high-speed, multi-source spotDL CLI arguments (never transcodes lossy to FLAC)."""
     fmt, bitrate, _ = SPOTIFY_QUALITIES.get(quality_key, SPOTIFY_QUALITIES['m4a_raw'])
+    threads = max(1, min(int(threads or DEFAULT_THREADS), 16))
     args = [
         'download', url,
-        '--audio', 'youtube-music', 'youtube',
+        '--audio', 'youtube-music', 'bandcamp', 'soundcloud', 'youtube',
         '--format', fmt,
         '--bitrate', bitrate,
+        '--threads', str(threads),
+        '--preload',
+        '--yt-dlp-args', '--concurrent-fragments 4 --socket-timeout 15',
         '--output', '{artist}/{album}/{track-number} - {title}.{output-ext}',
         '--simple-tui',
     ]
     if ffmpeg_path:
         args.extend(['--ffmpeg', ffmpeg_path])
     return args
+
+
+def build_ytdlp_download_args(url: str, svc: str, quality_key: str = 'm4a_raw',
+                              ffmpeg_path: str | None = None) -> list[str]:
+    """Build high-speed yt-dlp CLI arguments for Bandcamp, SoundCloud, and YouTube Music."""
+    args = [
+        '--yes-playlist',
+        '--ignore-errors',
+        '-N', '4',
+        '--embed-metadata',
+        '--embed-thumbnail',
+        '--add-metadata',
+        '-o', '%(uploader,artist)s/%(album,playlist_title)s/%(playlist_index,track_number)02d - %(title)s.%(ext)s',
+    ]
+    if svc == 'Bandcamp':
+        # Bandcamp may offer FLAC directly for free/purchased releases; never transcode lossy to FLAC.
+        args.extend(['-f', 'flac/bestaudio/best'])
+    else:
+        fmt, bitrate, _ = SPOTIFY_QUALITIES.get(quality_key, SPOTIFY_QUALITIES['m4a_raw'])
+        if fmt == 'm4a' and bitrate == 'disable':
+            args.extend(['-f', 'bestaudio[ext=m4a]/bestaudio/best'])
+        elif fmt == 'opus' and bitrate == 'disable':
+            args.extend(['-f', 'bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio/best'])
+        else:
+            args.extend(['-f', 'bestaudio/best', '-x', '--audio-format', fmt, '--audio-quality', '0'])
+    if ffmpeg_path:
+        args.extend(['--ffmpeg-location', str(Path(ffmpeg_path).resolve().parent)])
+    args.append(url)
+    return args
+
+
+def build_streamrip_download_args(url: str, music_dir: Path) -> list[str]:
+    """Build streamrip (`rip`) CLI arguments for Qobuz/Deezer lossless FLAC downloads."""
+    return ['-f', str(music_dir), '-q', '4', 'url', url]
 
 
 def executable(name: str) -> str | None:
@@ -342,11 +414,20 @@ class LidarrWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('Music Library Manager v0.7 — Sincronização inteligente • FLAC + Jellyfin + Lidarr + Prowlarr + qBittorrent')
-        self.resize(1190, 800)
-        self.setMinimumSize(900, 660)
+        self.setWindowTitle('Music Library Manager v0.7 — Downloads FLAC / Alta Qualidade • Playlists de Referência')
+        self.resize(1220, 820)
+        self.setMinimumSize(940, 680)
         self.settings = QSettings('LocalDesktop', APP_ID)
-        self.base = Path(self.settings.value('output', str(Path.home() / 'Music' / 'Music Library Manager')))
+        default_base = Path.home() / 'Music' / 'Music Library Manager'
+        self.base = Path(self.settings.value('output', str(default_base)))
+        try:
+            self.base.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        if not self.settings.value('output'):
+            self.settings.setValue('output', str(self.base))
+        if not self.settings.value('flacFolder'):
+            self.settings.setValue('flacFolder', str(self.base))
         self.queue: list[tuple[str, str, int]] = []
         self.lidarr_artists = []
         self.lidarr_albums = []
@@ -391,25 +472,50 @@ class MainWindow(QMainWindow):
 
         aside = QFrame()
         aside.setObjectName('sidebar')
-        aside.setFixedWidth(224)
+        aside.setFixedWidth(238)
         aside_layout = QVBoxLayout(aside)
-        aside_layout.setContentsMargins(18, 28, 18, 20)
-        aside_layout.setSpacing(12)
+        aside_layout.setContentsMargins(16, 22, 16, 18)
+        aside_layout.setSpacing(6)
         brand = QLabel('♫  MUSIC LIBRARY')
         brand.setStyleSheet('font-size:17px; font-weight:900; color:#a4f5e7;')
         aside_layout.addWidget(brand)
-        aside_layout.addWidget(QLabel('Lidarr • Prowlarr • qBittorrent'))
-        aside_layout.addSpacing(16)
+        subtitle = QLabel('FLAC + Alta Qualidade + Coleção')
+        subtitle.setObjectName('sub')
+        aside_layout.addWidget(subtitle)
+        aside_layout.addSpacing(10)
+
         self.nav = []
-        for i, (title, symbol) in enumerate([('Visão geral', '⌂'), ('Downloads', '⇩'), ('Lidarr', '▦'), ('Prowlarr', '◎'), ('qBittorrent', '⇣'), ('Biblioteca local', '♫'), ('Configurações', '⚙'), ('Busca FLAC', '◇'), ('Jellyfin', '◉'), ('Sincronização', '↻')]):
-            btn = QPushButton(f'{symbol}    {title}')
-            btn.setObjectName('side')
-            btn.setCheckable(True)
-            btn.clicked.connect(lambda checked=False, index=i: self._switch(index))
-            self.nav.append(btn)
-            aside_layout.addWidget(btn)
+        sections = [
+            ('MÚSICAS & PLAYLISTS', [
+                (TAB_HOME, 'Início rápido', '⌂'),
+                (TAB_DOWNLOADS, 'Downloads', '⇩'),
+                (TAB_FLAC_REF, 'Playlist Referência', '◇'),
+                (TAB_SYNC, 'Sincronização', '↻'),
+                (TAB_LIBRARY, 'Biblioteca local', '♫'),
+            ]),
+            ('SERVIDORES OPCIONAIS', [
+                (TAB_LIDARR, 'Lidarr', '▦'),
+                (TAB_PROWLARR, 'Prowlarr', '◎'),
+                (TAB_QBIT, 'qBittorrent', '⇣'),
+                (TAB_JELLYFIN, 'Jellyfin', '◉'),
+            ]),
+            ('SISTEMA', [
+                (TAB_SETTINGS, 'Configurações', '⚙'),
+            ]),
+        ]
+        for header_text, items in sections:
+            sec = QLabel(header_text)
+            sec.setStyleSheet('font-size:10px; font-weight:700; color:#6f86a6; padding: 8px 8px 2px 8px;')
+            aside_layout.addWidget(sec)
+            for idx, title, symbol in items:
+                btn = QPushButton(f'{symbol}    {title}')
+                btn.setObjectName('side')
+                btn.setCheckable(True)
+                btn.clicked.connect(lambda checked=False, index=idx: self._switch(index))
+                self.nav.append(btn)
+                aside_layout.addWidget(btn)
         aside_layout.addStretch()
-        disclaimer = QLabel('Gerencie sua coleção em um só lugar.\n\nLidarr não hospeda músicas. Utilize fontes autorizadas.')
+        disclaimer = QLabel('Pronto para uso: cole um link no Início rápido ou em Downloads.\n\nFLAC real: TIDAL / Qobuz / Deezer / Lidarr.')
         disclaimer.setWordWrap(True)
         disclaimer.setObjectName('sub')
         aside_layout.addWidget(disclaimer)
@@ -417,8 +523,8 @@ class MainWindow(QMainWindow):
 
         right = QWidget()
         v = QVBoxLayout(right)
-        v.setContentsMargins(25, 24, 25, 20)
-        v.setSpacing(17)
+        v.setContentsMargins(24, 20, 24, 18)
+        v.setSpacing(14)
         top = QHBoxLayout()
         title = QLabel('Music Library Manager')
         title.setObjectName('headline')
@@ -431,17 +537,17 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         v.addWidget(self.stack, stretch=1)
         horizontal.addWidget(right, stretch=1)
-        self._make_dashboard()
-        self._make_downloads()
-        self._make_lidarr()
-        self._make_prowlarr()
-        self._make_qbit()
-        self._make_library()
-        self._make_settings()
-        self._make_flac_finder()
-        self._make_jellyfin()
-        self._make_sync()
-        self._switch(0)
+        self._make_dashboard()      # 0 TAB_HOME
+        self._make_downloads()      # 1 TAB_DOWNLOADS
+        self._make_flac_finder()    # 2 TAB_FLAC_REF
+        self._make_sync()           # 3 TAB_SYNC
+        self._make_library()        # 4 TAB_LIBRARY
+        self._make_lidarr()         # 5 TAB_LIDARR
+        self._make_prowlarr()       # 6 TAB_PROWLARR
+        self._make_qbit()           # 7 TAB_QBIT
+        self._make_jellyfin()       # 8 TAB_JELLYFIN
+        self._make_settings()       # 9 TAB_SETTINGS
+        self._switch(TAB_HOME)
 
     @staticmethod
     def _card(layout: QVBoxLayout):
@@ -454,7 +560,7 @@ class MainWindow(QMainWindow):
         return inside
 
     def _make_dashboard(self):
-        """One link, live service health and useful operational actions."""
+        """Guided start screen: clear split between Direct Downloads and Reference Playlists."""
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         page = QWidget()
@@ -462,44 +568,103 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 8, 8)
         layout.setSpacing(14)
         top = QHBoxLayout()
-        title = QLabel('Central de controle')
+        title = QLabel('Início rápido — tudo autoconfigurado')
         title.setStyleSheet('font-size:19px;font-weight:800')
         top.addWidget(title)
         top.addStretch()
         self.dashboard_updated = QLabel('Ainda não atualizado')
         self.dashboard_updated.setObjectName('sub')
         top.addWidget(self.dashboard_updated)
-        btn = QPushButton('↻ Atualizar agora')
-        btn.setObjectName('primary')
+        btn = QPushButton('↻ Atualizar serviços')
         btn.clicked.connect(self.refresh_dashboard)
         top.addWidget(btn)
         layout.addLayout(top)
 
-        card = self._card(layout)
-        card.addWidget(QLabel('PLAYLIST PELO LINK • REUTILIZAR FLACs EXISTENTES'))
-        row = QHBoxLayout()
+        # Readiness summary bar
+        ready_card = self._card(layout)
+        ready_row = QHBoxLayout()
+        self.home_folder_badge = QLabel(f'Pasta de músicas: {self.base}')
+        self.home_folder_badge.setObjectName('sub')
+        ready_row.addWidget(self.home_folder_badge, stretch=1)
+        self.home_tidal_badge = QLabel('TIDAL FLAC: verificando...')
+        self.home_tidal_badge.setObjectName('pill')
+        ready_row.addWidget(self.home_tidal_badge)
+        home_tidal_btn = QPushButton('Conectar TIDAL')
+        home_tidal_btn.clicked.connect(self.tidal_login)
+        ready_row.addWidget(home_tidal_btn)
+        home_folder_btn = QPushButton('Abrir pasta')
+        home_folder_btn.clicked.connect(self.open_folder)
+        ready_row.addWidget(home_folder_btn)
+        ready_card.addLayout(ready_row)
+
+        # Two clear action cards side by side: Direct Download vs Reference Playlist
+        two_cols = QHBoxLayout()
+        two_cols.setSpacing(14)
+
+        dl_frame = QFrame()
+        dl_frame.setObjectName('card')
+        dl_card = QVBoxLayout(dl_frame)
+        dl_card.setContentsMargins(16, 15, 16, 15)
+        dl_card.setSpacing(10)
+        dl_title = QLabel('1. BAIXAR MÚSICAS AGORA (LINK DIRETO)')
+        dl_title.setStyleSheet('font-size:13px;font-weight:800;color:#a4f5e7;')
+        dl_card.addWidget(dl_title)
         self.quick_playlist = QLineEdit()
-        self.quick_playlist.setPlaceholderText('Cole https://open.spotify.com/playlist/... ou https://tidal.com/playlist/...')
-        self.quick_playlist.returnPressed.connect(self.find_flac_from_quick)
-        row.addWidget(self.quick_playlist, stretch=1)
-        paste = QPushButton('Preparar playlist FLAC')
+        self.quick_playlist.setPlaceholderText('Cole link TIDAL, Qobuz, Deezer, Bandcamp, Spotify, SoundCloud ou YT Music')
+        self.quick_playlist.returnPressed.connect(self.download_quick_playlist)
+        dl_card.addWidget(self.quick_playlist)
+        dl_btn_row = QHBoxLayout()
+        flac_btn = QPushButton('⬇ Baixar músicas do link')
+        flac_btn.setObjectName('primary')
+        flac_btn.clicked.connect(self.download_quick_playlist)
+        dl_btn_row.addWidget(flac_btn)
+        open_dl = QPushButton('Abrir fila de Downloads')
+        open_dl.clicked.connect(lambda: self._switch(TAB_DOWNLOADS))
+        dl_btn_row.addWidget(open_dl)
+        dl_card.addLayout(dl_btn_row)
+        dl_guide = QLabel(
+            '• Para FLAC real (Lossless): cole link do TIDAL (precisa conectar conta TIDAL 1 vez), Qobuz/Deezer (streamrip) ou Bandcamp.\n'
+            '• Para músicas normais (Alta Qualidade, SEM login): cole link do Spotify, YouTube Music ou SoundCloud — já baixa em M4A/Opus/MP3 320k.'
+        )
+        dl_guide.setWordWrap(True)
+        dl_guide.setObjectName('sub')
+        dl_card.addWidget(dl_guide)
+        self.dashboard_direct_status = QLabel('Fila direta: nenhuma tarefa ativa')
+        self.dashboard_direct_status.setObjectName('sub')
+        dl_card.addWidget(self.dashboard_direct_status)
+        two_cols.addWidget(dl_frame, stretch=1)
+
+        ref_frame = QFrame()
+        ref_frame.setObjectName('card')
+        ref_card = QVBoxLayout(ref_frame)
+        ref_card.setContentsMargins(16, 15, 16, 15)
+        ref_card.setSpacing(10)
+        ref_title = QLabel('2. PLAYLIST DE REFERÊNCIA → COLEÇÃO FLAC')
+        ref_title.setStyleSheet('font-size:13px;font-weight:800;color:#80dfd5;')
+        ref_card.addWidget(ref_title)
+        self.ref_playlist_quick = QLineEdit()
+        self.ref_playlist_quick.setPlaceholderText('Cole aqui sua playlist Spotify usada como referência (https://open.spotify.com/playlist/...)')
+        self.ref_playlist_quick.returnPressed.connect(self.find_flac_from_quick)
+        ref_card.addWidget(self.ref_playlist_quick)
+        ref_btn_row = QHBoxLayout()
+        paste = QPushButton('◇ Analisar referência FLAC')
         paste.setObjectName('primary')
         paste.clicked.connect(self.find_flac_from_quick)
-        row.addWidget(paste)
-        flac_btn = QPushButton('Download direto / tiddl')
-        flac_btn.clicked.connect(self.download_quick_playlist)
-        row.addWidget(flac_btn)
-        add_sync = QPushButton('↻ Cadastrar sincronização automática')
+        ref_btn_row.addWidget(paste)
+        add_sync = QPushButton('↻ Salvar na sincronização')
         add_sync.clicked.connect(self.sync_from_dashboard)
-        card.addWidget(add_sync)
-        card.addLayout(row)
-        label = QLabel('Para playlists Spotify, use Procurar FLAC real: lê apenas os metadados e busca correspondências sem baixar áudio comprimido.  TIDAL → tiddl (FLAC conforme acesso).  O Lidarr realiza buscas por ÁLBUM, não por faixa.')
-        label.setWordWrap(True)
-        label.setObjectName('sub')
-        card.addWidget(label)
-        self.dashboard_direct_status = QLabel('Fila direta: nenhuma playlist ativa')
-        self.dashboard_direct_status.setObjectName('sub')
-        card.addWidget(self.dashboard_direct_status)
+        ref_btn_row.addWidget(add_sync)
+        ref_card.addLayout(ref_btn_row)
+        ref_guide = QLabel(
+            '• Use quando quiser montar uma playlist FLAC usando uma lista do Spotify como referência.\n'
+            '• NÃO baixa MP3/M4A: lê só os nomes, reaproveita FLACs do seu PC/Jellyfin e busca os álbuns faltantes em FLAC via Lidarr.'
+        )
+        ref_guide.setWordWrap(True)
+        ref_guide.setObjectName('sub')
+        ref_card.addWidget(ref_guide)
+        two_cols.addWidget(ref_frame, stretch=1)
+
+        layout.addLayout(two_cols)
 
         services = QHBoxLayout()
         self.dashboard_services = {}
@@ -546,7 +711,7 @@ class MainWindow(QMainWindow):
         self.dashboard_interval.currentIndexChanged.connect(self._set_dashboard_interval)
         controls.addWidget(self.dashboard_interval)
         controls.addStretch()
-        for title, index in [('Downloads',1),('Lidarr',2),('Prowlarr',3),('qBittorrent',4),('Biblioteca',5),('Configurações',6),('Busca FLAC',7),('Jellyfin',8),('Sincronização',9)]:
+        for title, index in [('Downloads',TAB_DOWNLOADS),('Playlist Ref.',TAB_FLAC_REF),('Sincronização',TAB_SYNC),('Biblioteca',TAB_LIBRARY),('Lidarr',TAB_LIDARR),('Prowlarr',TAB_PROWLARR),('qBittorrent',TAB_QBIT),('Jellyfin',TAB_JELLYFIN),('Configurações',TAB_SETTINGS)]:
             action = QPushButton(title)
             action.clicked.connect(lambda _=False, idx=index: self._switch(idx))
             controls.addWidget(action)
@@ -688,56 +853,87 @@ class MainWindow(QMainWindow):
         if not service:
             QMessageBox.warning(self, 'Link inválido', reason)
             return
-        if not is_playlist_link(url):
-            QMessageBox.information(self, 'Playlist', 'Para esta ação, cole o link de uma playlist.\n\nLinks de faixas e álbuns também são aceitos na aba Downloads.')
-            return
         self.links.setPlainText(url)
-        self._switch(1)
+        self._switch(TAB_DOWNLOADS)
         self.add_jobs()
         if not self.links.toPlainText().strip():
             self.quick_playlist.clear()
 
     def find_flac_from_quick(self):
-        url = self.quick_playlist.text().strip()
+        url = self.ref_playlist_quick.text().strip() or self.quick_playlist.text().strip()
         service, explanation = identify_url(url)
         if not service or not is_playlist_link(url):
-            QMessageBox.warning(self, APP, explanation if not service else 'Informe um link de playlist válido.')
+            QMessageBox.warning(self, APP, explanation if not service else 'Informe o link de uma playlist válida (ex.: playlist do Spotify).')
             return
         self.flac_url.setText(url)
-        self._switch(7)
+        self._switch(TAB_FLAC_REF)
         if service == 'Spotify':
             self.analyze_flac_playlist()
         else:
-            self.flac_state.setText('Para playlists TIDAL, a fonte FLAC integrada é o tiddl. Use Downloads com qualidade HIGH/MAX e, em seguida, Reverificar FLAC. O catálogo por faixa do TIDAL ainda não pode ser consultado por este analisador.')
+            self.flac_state.setText(f'Para playlists {service}, use a aba Downloads para baixar diretamente; o analisador por faixa usa metadados de playlist Spotify como referência.')
 
     def _make_downloads(self):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(13)
-        lead = QLabel('Cole um link do TIDAL ou Spotify por linha. O programa detecta o serviço.')
-        lead.setObjectName('sub')
-        layout.addWidget(lead)
+        layout.setSpacing(11)
+
+        guide = self._card(layout)
+        guide_row = QHBoxLayout()
+        flac_info = QLabel(
+            '<b>FLAC Lossless:</b> cole link <b>TIDAL</b> (precisa conectar conta 1x), <b>Qobuz / Deezer</b> (streamrip) ou <b>Bandcamp</b>.'
+        )
+        flac_info.setWordWrap(True)
+        norm_info = QLabel(
+            '<b>Músicas normais (Alta Qualidade, sem login):</b> cole link <b>Spotify</b>, <b>YouTube Music</b> ou <b>SoundCloud</b>.'
+        )
+        norm_info.setWordWrap(True)
+        guide_row.addWidget(flac_info, stretch=1)
+        guide_row.addWidget(norm_info, stretch=1)
+        guide.addLayout(guide_row)
+
+        ready_bar = QHBoxLayout()
+        self.dl_folder_label = QLabel(f'Destino: {self.base}')
+        self.dl_folder_label.setObjectName('sub')
+        ready_bar.addWidget(self.dl_folder_label, stretch=1)
+        self.dl_tidal_label = QLabel('TIDAL: verificando...')
+        self.dl_tidal_label.setObjectName('pill')
+        ready_bar.addWidget(self.dl_tidal_label)
+        tidal_btn = QPushButton('Conectar TIDAL')
+        tidal_btn.clicked.connect(self.tidal_login)
+        ready_bar.addWidget(tidal_btn)
+        folder_pick = QPushButton('Trocar pasta')
+        folder_pick.clicked.connect(self.pick_download_folder)
+        ready_bar.addWidget(folder_pick)
+        folder_open = QPushButton('Abrir pasta')
+        folder_open.clicked.connect(self.open_folder)
+        ready_bar.addWidget(folder_open)
+        guide.addLayout(ready_bar)
+
         c = self._card(layout)
-        c.addWidget(QLabel('URLs de faixas, álbuns ou playlists'))
+        c.addWidget(QLabel('Cole um ou mais links por linha (faixa, álbum ou playlist)'))
         self.links = QPlainTextEdit()
-        self.links.setPlaceholderText('https://tidal.com/playlist/...\nhttps://open.spotify.com/playlist/...')
-        self.links.setFixedHeight(82)
+        self.links.setPlaceholderText(
+            'https://tidal.com/playlist/...\n'
+            'https://open.spotify.com/playlist/...\n'
+            'https://music.youtube.com/playlist?list=...  |  https://artista.bandcamp.com/album/...'
+        )
+        self.links.setFixedHeight(78)
         c.addWidget(self.links)
         controls = QHBoxLayout()
-        controls.addWidget(QLabel('Qualidade TIDAL:'))
+        controls.addWidget(QLabel('Qualidade FLAC (TIDAL):'))
         self.quality = QComboBox()
-        self.quality.addItem('Tentar FLAC Hi-Res: até 24-bit / 192 kHz (MAX; pode falhar)', 'max')
+        self.quality.addItem('FLAC Hi-Res: até 24-bit / 192 kHz (MAX, com fallback CD)', 'max')
         self.quality.addItem('FLAC CD: 16-bit / 44,1 kHz (HIGH; mais compatível)', 'high')
-        self.quality.setCurrentIndex(int(self.settings.value('qualityIndex', 1)))
+        self.quality.setCurrentIndex(int(self.settings.value('qualityIndex', 0)))
         controls.addWidget(self.quality, stretch=1)
-        self.download_btn = QPushButton('Adicionar à fila')
+        self.download_btn = QPushButton('⬇ Baixar agora')
         self.download_btn.setObjectName('primary')
         self.download_btn.clicked.connect(self.add_jobs)
         controls.addWidget(self.download_btn)
         c.addLayout(controls)
         spot_row = QHBoxLayout()
-        spot_row.addWidget(QLabel('Qualidade Spotify (spotDL):'))
+        spot_row.addWidget(QLabel('Músicas normais (Spotify / YT / SoundCloud):'))
         self.spotify_quality = QComboBox()
         for key, (_, _, label) in SPOTIFY_QUALITIES.items():
             self.spotify_quality.addItem(label, key)
@@ -745,16 +941,21 @@ class MainWindow(QMainWindow):
         self.spotify_quality.setCurrentIndex(max(0, self.spotify_quality.findData(saved_spot)))
         self.spotify_quality.currentIndexChanged.connect(lambda: self.settings.setValue('spotifyQuality', self.spotify_quality.currentData()))
         spot_row.addWidget(self.spotify_quality, stretch=1)
+        spot_row.addWidget(QLabel('Velocidade:'))
+        self.download_threads = QComboBox()
+        self.download_threads.addItem('Rápido (8 conexões — padrão)', 8)
+        self.download_threads.addItem('Turbo (12 conexões)', 12)
+        self.download_threads.addItem('Conservador (4 conexões)', 4)
+        saved_threads = int(self.settings.value('downloadThreads', DEFAULT_THREADS))
+        self.download_threads.setCurrentIndex(max(0, self.download_threads.findData(saved_threads)))
+        self.download_threads.currentIndexChanged.connect(lambda: self.settings.setValue('downloadThreads', self.download_threads.currentData()))
+        spot_row.addWidget(self.download_threads)
         c.addLayout(spot_row)
-        hint = QLabel('Spotify/spotDL: metadados e capas com melhor stream disponível (M4A/Opus nativo ou 320 kbps), mas áudio obtido de fontes online como YouTube Music. Não é FLAC lossless real.')
-        hint.setObjectName('sub')
-        hint.setWordWrap(True)
-        c.addWidget(hint)
         format_row = QHBoxLayout()
         format_row.addWidget(QLabel('Critério:'))
         self.download_policy = QComboBox()
-        self.download_policy.addItem('Automático: FLAC TIDAL / M4A Spotify', 'auto')
-        self.download_policy.addItem('Somente fontes FLAC: aceitar apenas links TIDAL', 'flac')
+        self.download_policy.addItem('Automático: FLAC onde disponível / Alta Qualidade nas demais fontes', 'auto')
+        self.download_policy.addItem('Somente fontes FLAC (TIDAL / Qobuz / Deezer)', 'flac')
         self.download_policy.setCurrentIndex(max(0,self.download_policy.findData(str(self.settings.value('downloadPolicy','auto')))))
         self.download_policy.currentIndexChanged.connect(lambda: self.settings.setValue('downloadPolicy',self.download_policy.currentData()))
         format_row.addWidget(self.download_policy,stretch=1)
@@ -978,7 +1179,7 @@ class MainWindow(QMainWindow):
             client = self._lidarr_client()
         except Exception as exc:
             QMessageBox.warning(self, 'Lidarr', str(exc))
-            self._switch(6)
+            self._switch(TAB_SETTINGS)
             return
         self.lidarr_state.setText('Conectando...')
         self._thread_lidarr(client.snapshot, self._lidarr_render)
@@ -1248,7 +1449,7 @@ class MainWindow(QMainWindow):
             self._thread_lidarr(client.snapshot, self._render_prowlarr, 'Prowlarr')
         except Exception as exc:
             QMessageBox.warning(self, 'Prowlarr', str(exc))
-            self._switch(6)
+            self._switch(TAB_SETTINGS)
 
     def _render_prowlarr(self, data):
         status = data.get('status') or {}
@@ -1438,7 +1639,7 @@ class MainWindow(QMainWindow):
             self._thread_lidarr(client.snapshot, self._render_qbit, 'qBittorrent')
         except Exception as exc:
             QMessageBox.warning(self, 'qBittorrent', str(exc))
-            self._switch(6)
+            self._switch(TAB_SETTINGS)
 
     def _render_qbit(self, data):
         self.qbit_rows = data.get('torrents') or []
@@ -1730,7 +1931,12 @@ class MainWindow(QMainWindow):
         test = QPushButton('Verificar dependências instaladas')
         test.clicked.connect(self._refresh_deps)
         acc.addWidget(test)
-        text = QLabel('A autenticação é feita diretamente pelo tiddl, em uma pasta isolada do aplicativo. O Music Library Manager não solicita sua senha.\n\nAs assinaturas dos serviços não autorizam automaticamente exportar arquivos; respeite os termos e as licenças aplicáveis.')
+        text = QLabel(
+            '• TIDAL (FLAC): login via tiddl em pasta isolada (%APPDATA%/MusicLibraryManager/tiddl). Necessário apenas para links TIDAL.\n'
+            '• Spotify / YouTube Music / SoundCloud / Bandcamp: autoconfigurados — não precisam de login.\n'
+            '• Qobuz / Deezer (FLAC extra): suportados automaticamente caso streamrip (rip) esteja instalado e configurado.\n\n'
+            'As assinaturas dos serviços não autorizam automaticamente exportar arquivos; respeite os termos e as licenças aplicáveis.'
+        )
         text.setObjectName('sub')
         text.setWordWrap(True)
         acc.addWidget(text)
@@ -1986,19 +2192,19 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 8, 10)
         layout.setSpacing(12)
-        heading = QLabel('◇ Localizador FLAC • Faixa por faixa')
+        heading = QLabel('◇ Playlist de Referência → Coleção FLAC')
         heading.setObjectName('headline')
         layout.addWidget(heading)
-        sub = QLabel('Cole a playlist do Spotify. O spotDL extrai SÓ metadados; o programa cruza artista, gravação e álbum com FLACs locais. O Lidarr pode buscar álbuns ainda ausentes em fontes que você configurou.')
+        sub = QLabel('Cole aqui a playlist do Spotify usada como REFERÊNCIA. O spotDL extrai apenas os nomes/ISRC (sem baixar MP3/M4A); o programa encontra FLACs já existentes no seu PC e no Jellyfin e permite buscar os álbuns faltantes em FLAC via Lidarr.')
         sub.setWordWrap(True)
         sub.setObjectName('sub')
         layout.addWidget(sub)
 
         card = self._card(layout)
-        card.addWidget(QLabel('LINK DA PLAYLIST'))
+        card.addWidget(QLabel('LINK DA PLAYLIST USADA COMO REFERÊNCIA (SPOTIFY)'))
         row = QHBoxLayout()
         self.flac_url = QLineEdit()
-        self.flac_url.setPlaceholderText('https://open.spotify.com/playlist/... • TIDAL via tiddl')
+        self.flac_url.setPlaceholderText('https://open.spotify.com/playlist/...')
         self.flac_url.returnPressed.connect(self.analyze_flac_playlist)
         row.addWidget(self.flac_url, stretch=1)
         self.flac_analyze_btn = QPushButton('1. Analisar playlist')
@@ -2262,17 +2468,16 @@ class MainWindow(QMainWindow):
         layout=QVBoxLayout(page)
         layout.setContentsMargins(0,0,0,0)
         layout.setSpacing(12)
-        title=QLabel('↻ Sincronização FLAC • Octave-inspired')
+        title=QLabel('↻ Sincronização de Playlists de Referência (FLAC)')
         title.setObjectName('headline')
         layout.addWidget(title)
-        desc=QLabel('Playlist Spotify → metadados → FLACs já existentes → Jellyfin → álbuns ausentes no Lidarr. '
-                    'Nunca baixa MP3 e não converte arquivos com perdas para FLAC. '
-                    'A atualização automática não solicita novos downloads sem sua confirmação.')
+        desc=QLabel('Cadastre suas playlists Spotify usadas como referência. O programa verifica FLACs já existentes → Jellyfin → álbuns ausentes no Lidarr. '
+                    'Nunca baixa MP3 e não converte arquivos com perdas para FLAC.')
         desc.setWordWrap(True)
         desc.setObjectName('sub')
         layout.addWidget(desc)
         card=self._card(layout)
-        card.addWidget(QLabel('CADASTRAR PLAYLIST • UMA VEZ'))
+        card.addWidget(QLabel('CADASTRAR PLAYLIST DE REFERÊNCIA (SPOTIFY) • UMA VEZ'))
         row=QHBoxLayout()
         self.sync_url=QLineEdit()
         self.sync_url.setPlaceholderText('https://open.spotify.com/playlist/...')
@@ -2339,8 +2544,9 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(page)
 
     def sync_from_dashboard(self):
-        self.sync_url.setText(self.quick_playlist.text().strip())
-        self._switch(9)
+        url = self.ref_playlist_quick.text().strip() or self.quick_playlist.text().strip()
+        self.sync_url.setText(url)
+        self._switch(TAB_SYNC)
         if self.sync_url.text(): self.sync_add()
 
     def sync_add(self):
@@ -2600,8 +2806,28 @@ class MainWindow(QMainWindow):
     def _refresh_deps(self):
         names = ('tiddl', 'spotdl', 'ffmpeg')
         missing = [n for n in names if not executable(n)]
-        self.dep.setText('Ferramentas prontas' if not missing else 'Faltando: ' + ', '.join(missing))
+        extras = []
+        if executable('yt-dlp'):
+            extras.append('yt-dlp')
+        if executable('rip'):
+            extras.append('streamrip')
+        if not missing:
+            extra_txt = f' (+ {", ".join(extras)})' if extras else ''
+            self.dep.setText(f'Pronto para baixar{extra_txt}')
+        else:
+            self.dep.setText('Faltando: ' + ', '.join(missing))
+        tidal_ok = is_tidal_logged_in()
+        if hasattr(self, 'home_tidal_badge'):
+            self.home_tidal_badge.setText('TIDAL FLAC: Conectado ✓' if tidal_ok else 'TIDAL FLAC: Login pendente')
+        if hasattr(self, 'dl_tidal_label'):
+            self.dl_tidal_label.setText('TIDAL: Conectado ✓' if tidal_ok else 'TIDAL: Conecte sua conta para FLAC')
         return missing
+
+    def _sync_folder_labels(self):
+        if hasattr(self, 'home_folder_badge'):
+            self.home_folder_badge.setText(f'Pasta de músicas: {self.base}')
+        if hasattr(self, 'dl_folder_label'):
+            self.dl_folder_label.setText(f'Destino: {self.base}')
 
     def choose_base(self) -> Path:
         raw = self.path_box.text().strip()
@@ -2616,6 +2842,15 @@ class MainWindow(QMainWindow):
         if chosen:
             self.path_box.setText(chosen)
 
+    def pick_download_folder(self):
+        chosen = QFileDialog.getExistingDirectory(self, 'Escolher pasta de destino', str(self.base))
+        if chosen:
+            self.path_box.setText(chosen)
+            self.base = Path(chosen)
+            self.base.mkdir(parents=True, exist_ok=True)
+            self.settings.setValue('output', str(self.base))
+            self._sync_folder_labels()
+
     def save_settings(self):
         try:
             root = self.choose_base()
@@ -2624,6 +2859,8 @@ class MainWindow(QMainWindow):
             self.settings.setValue('covers', 'true' if self.covers.isChecked() else 'false')
             self.settings.setValue('qualityIndex', self.quality.currentIndex())
             self.settings.setValue('spotifyQuality', self.spotify_quality.currentData())
+            self.settings.setValue('downloadThreads', self.download_threads.currentData())
+            self._sync_folder_labels()
             QMessageBox.information(self, APP, 'Configurações salvas.')
         except Exception as exc:
             QMessageBox.warning(self, APP, str(exc))
@@ -2647,9 +2884,20 @@ class MainWindow(QMainWindow):
     def make_tiddl_env(self) -> QProcessEnvironment:
         return self.make_process_env('TIDAL')
 
+    def _current_threads(self) -> int:
+        val = self.download_threads.currentData() if hasattr(self, 'download_threads') else DEFAULT_THREADS
+        return int(val or DEFAULT_THREADS)
+
     def prepare_tiddl(self, root: Path, tiddl_bin: str | None = None) -> int:
         major = detect_tiddl_major(tiddl_bin)
-        write_tiddl_config(app_data() / 'tiddl', root / 'TIDAL', str(self.quality.currentData()), self.covers.isChecked(), major=major)
+        write_tiddl_config(
+            app_data() / 'tiddl',
+            root / 'TIDAL',
+            str(self.quality.currentData()),
+            self.covers.isChecked(),
+            major=major,
+            threads=self._current_threads(),
+        )
         return major
 
     def tidal_login(self):
@@ -2666,6 +2914,11 @@ class MainWindow(QMainWindow):
             env['PYTHONUTF8'] = '1'
             if os.name == 'nt':
                 subprocess.Popen([path, 'auth', 'login'], env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                QMessageBox.information(
+                    self, APP,
+                    'Uma janela de terminal foi aberta para conectar sua conta TIDAL.\n\n'
+                    'Acesse o link exibido, autorize no navegador e clique em "Verificar dependências" ou inicie seus downloads FLAC.'
+                )
             else:
                 QMessageBox.information(self, APP, f'Execute no terminal:\nTIDDL_PATH={env["TIDDL_PATH"]} tiddl auth login')
         except Exception as exc:
@@ -2679,6 +2932,8 @@ class MainWindow(QMainWindow):
             self.settings.setValue('covers', 'true' if self.covers.isChecked() else 'false')
             self.settings.setValue('qualityIndex', self.quality.currentIndex())
             self.settings.setValue('spotifyQuality', self.spotify_quality.currentData())
+            self.settings.setValue('downloadThreads', self._current_threads())
+            self._sync_folder_labels()
             raw_links = [s.strip() for s in self.links.toPlainText().splitlines() if s.strip()]
             if not raw_links:
                 QMessageBox.information(self, APP, 'Cole ao menos um link.')
@@ -2717,11 +2972,26 @@ class MainWindow(QMainWindow):
         if self.shutting_down or self.active is not None or not self.queue:
             return
         svc, url, row = self.queue.pop(0)
-        bin_name = 'tiddl' if svc == 'TIDAL' else 'spotdl'
+        threads = self._current_threads()
+        ffmpeg_bin = executable('ffmpeg')
+        spot_quality = str(self.spotify_quality.currentData() or 'm4a_raw')
+
+        if svc == 'TIDAL':
+            bin_name = 'tiddl'
+        elif svc in ('Qobuz', 'Deezer'):
+            bin_name = 'rip'
+        elif svc in ('Bandcamp', 'SoundCloud', 'YouTube Music'):
+            bin_name = 'yt-dlp' if executable('yt-dlp') else ('spotdl' if svc == 'YouTube Music' else 'yt-dlp')
+        else:
+            bin_name = 'spotdl'
+
         program = executable(bin_name)
         if not program:
             self._status(row, f'Faltando {bin_name}')
-            self._log(f'ERRO: {bin_name} não encontrado. Execute instalar.bat.')
+            if bin_name == 'rip':
+                self._log(f'ERRO: {svc} requer streamrip (rip). Instale com: pip install streamrip e configure sua conta {svc}.')
+            else:
+                self._log(f'ERRO: {bin_name} não encontrado. Execute instalar.bat.')
             self._start_next()
             return
         try:
@@ -2730,15 +3000,15 @@ class MainWindow(QMainWindow):
             folder.mkdir(parents=True, exist_ok=True)
             if svc == 'TIDAL':
                 major = self.prepare_tiddl(root, program)
-                args = build_tiddl_download_args(url, str(self.quality.currentData()), folder, major)
+                args = build_tiddl_download_args(url, str(self.quality.currentData()), folder, major, threads=threads)
+            elif bin_name == 'rip':
+                args = build_streamrip_download_args(url, folder)
+            elif bin_name == 'yt-dlp':
+                args = build_ytdlp_download_args(url, svc, spot_quality, ffmpeg_bin)
             else:
-                # Audio originates from a separate online audio provider, NOT Spotify's lossless catalog.
+                # Audio originates from online providers, NOT Spotify's lossless catalog.
                 # Do not transcode to FLAC: encoding lossy sources as FLAC is misleading.
-                args = build_spotdl_download_args(
-                    url,
-                    str(self.spotify_quality.currentData() or 'm4a_raw'),
-                    executable('ffmpeg'),
-                )
+                args = build_spotdl_download_args(url, spot_quality, ffmpeg_bin, threads=threads)
             p = QProcess(self)
             p.setProgram(program)
             p.setArguments(args)
@@ -2754,9 +3024,11 @@ class MainWindow(QMainWindow):
             self._status(row, 'Executando')
             self._update_playlist_status()
             self.progress.setRange(0, 0)
-            self._log(f'\n▶ {svc}: {url}\n  Destino: {folder}')
-            if svc == 'Spotify':
-                self._log('  Aviso: áudio do spotDL NÃO é lossless verdadeiro (alta qualidade lossy).')
+            self._log(f'\n▶ {svc} ({bin_name}): {url}\n  Destino: {folder}')
+            if svc == 'TIDAL' and not is_tidal_logged_in():
+                self._log('  Aviso: nenhuma sessão TIDAL ativa encontrada. Se falhar, clique em "Conectar TIDAL".')
+            elif svc == 'Spotify':
+                self._log(f'  Modo rápido ({threads} conexões + preload): fontes YouTube Music / Bandcamp / SoundCloud / YouTube.')
             p.start()
         except Exception as exc:
             self._status(row, 'Falha')
@@ -2784,7 +3056,7 @@ class MainWindow(QMainWindow):
         self._log(f'Processo encerrado com código {exit_code}.')
         if exit_code == 0 and job_info:
             svc, folder, started_at = job_info
-            exts = {'.flac'} if svc == 'TIDAL' else {'.m4a', '.opus', '.mp3', '.ogg'}
+            exts = {'.flac'} if svc in ('TIDAL', 'Qobuz', 'Deezer') else {'.flac', '.m4a', '.opus', '.mp3', '.ogg'}
             recent = [f for f in folder.rglob('*') if f.is_file() and f.suffix.lower() in exts and f.stat().st_mtime >= started_at - 2]
             for f in recent[:10]:
                 try:
@@ -2792,6 +3064,7 @@ class MainWindow(QMainWindow):
                     self._log(f'  ✓ {fmt}: {title} ({qual})')
                 except Exception:
                     pass
+            self._refresh_deps()
         if self.active:
             self.active.deleteLater()
         self.active = None

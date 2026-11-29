@@ -33,4 +33,18 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(can_submit_url(url,lossless_only=False)[0],'Spotify')
         self.assertEqual(can_submit_url('https://tidal.com/playlist/abc',lossless_only=True)[0],'TIDAL')
 
+    def test_additional_sources_and_lossless_policy(self):
+        self.assertEqual(identify_media_url('https://play.qobuz.com/album/abc')[0], 'Qobuz')
+        self.assertEqual(identify_media_url('https://www.deezer.com/br/playlist/12345')[0], 'Deezer')
+        self.assertTrue(is_playlist_link('https://www.deezer.com/br/playlist/12345'))
+        self.assertEqual(identify_media_url('https://artist.bandcamp.com/album/demo')[0], 'Bandcamp')
+        self.assertEqual(identify_media_url('https://soundcloud.com/user/sets/mix')[0], 'SoundCloud')
+        self.assertTrue(is_playlist_link('https://soundcloud.com/user/sets/mix'))
+        self.assertEqual(identify_media_url('https://music.youtube.com/playlist?list=PL123')[0], 'YouTube Music')
+        self.assertTrue(is_playlist_link('https://music.youtube.com/playlist?list=PL123'))
+        self.assertEqual(can_submit_url('https://play.qobuz.com/album/abc', lossless_only=True)[0], 'Qobuz')
+        self.assertEqual(can_submit_url('https://music.youtube.com/watch?v=abc', lossless_only=True)[0], '')
+        self.assertEqual(can_submit_url('https://music.youtube.com/watch?v=abc', lossless_only=False)[0], 'YouTube Music')
+        self.assertFalse(is_playlist_link('https://evil-bandcamp.com/album/demo'))
+
 if __name__=='__main__': unittest.main()
