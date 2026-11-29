@@ -15,13 +15,15 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QUrl, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QStackedWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QHeaderView, QScrollArea, QAbstractItemView,
 )
@@ -108,8 +110,8 @@ def detect_tiddl_major(tiddl_bin: str | None = None) -> int:
     return 3 if sys.version_info >= (3, 13) else 2
 
 
-def is_tidal_logged_in(config_dir: Path | None = None) -> bool:
-    """Return True when an isolated or user tiddl auth token file has a non-empty token."""
+def read_tidal_token_info(config_dir: Path | None = None) -> dict:
+    """Read TIDAL auth token state from isolated app dir or user home without mutating files."""
     base = config_dir or (app_data() / 'tiddl')
     candidates = (base / 'tiddl.json', base / 'auth.json', Path.home() / '.tiddl' / 'auth.json', Path.home() / 'tiddl.json')
     for candidate in candidates:
@@ -119,12 +121,177 @@ def is_tidal_logged_in(config_dir: Path | None = None) -> bool:
             data = json.loads(candidate.read_text(encoding='utf-8'))
             if not isinstance(data, dict):
                 continue
-            token = (data.get('auth') or {}).get('token') or data.get('token') or data.get('access_token')
+            auth = data.get('auth') if isinstance(data.get('auth'), dict) else data
+            token = str(auth.get('token') or auth.get('access_token') or '').strip()
             if token:
-                return True
+                return {
+                    'connected': True,
+                    'token': token,
+                    'refresh_token': str(auth.get('refresh_token') or '').strip(),
+                    'expires': int(auth.get('expires') or auth.get('expires_at') or 0),
+                    'user_id': str(auth.get('user_id') or '').strip(),
+                    'country_code': str(auth.get('country_code') or '').strip(),
+                    'source': str(candidate),
+                }
         except Exception:
             continue
-    return False
+    return {'connected': False, 'token': '', 'refresh_token': '', 'expires': 0, 'user_id': '', 'country_code': '', 'source': ''}
+
+
+def is_tidal_logged_in(config_dir: Path | None = None) -> bool:
+    """Return True when an isolated or user tiddl auth token file has a non-empty token."""
+    return bool(read_tidal_token_info(config_dir).get('connected'))
+
+
+def parse_tidal_token_payload(raw_text: str) -> dict:
+    """Parse either a raw Bearer/access token or pasted JSON (`tiddl.json` / `auth.json`)."""
+    raw = raw_text.strip()
+    if not raw:
+        raise ValueError('Informe ou cole o Token TIDAL.')
+    if raw.startswith('{'):
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError('JSON de token TIDAL inválido.') from exc
+        if not isinstance(data, dict):
+            raise ValueError('JSON de token TIDAL inválido.')
+        auth = data.get('auth') if isinstance(data.get('auth'), dict) else data
+        token = str(auth.get('token') or auth.get('access_token') or '').strip()
+        if not token:
+            raise ValueError('O JSON informado não contém o campo "token" / "access_token".')
+        if token.lower().startswith('bearer '):
+            token = token[7:].strip()
+        return {
+            'token': token,
+            'refresh_token': str(auth.get('refresh_token') or '').strip(),
+            'expires': int(auth.get('expires') or auth.get('expires_at') or 0),
+            'user_id': str(auth.get('user_id') or '').strip(),
+            'country_code': str(auth.get('country_code') or '').strip().upper(),
+        }
+    if raw.lower().startswith('bearer '):
+        raw = raw[7:].strip()
+    if len(raw) < 16 or any(ch.isspace() for ch in raw):
+        raise ValueError('Token TIDAL inválido. Cole o token completo (sem espaços) ou o JSON do auth.json/tiddl.json.')
+    return {'token': raw, 'refresh_token': '', 'expires': 0, 'user_id': '', 'country_code': ''}
+
+
+def validate_tidal_access_token(access_token: str, timeout: int = 10) -> dict:
+    """Verify a TIDAL Bearer token against TIDAL's sessions endpoint and return user/country."""
+    token = access_token.strip()
+    if token.lower().startswith('bearer '):
+        token = token[7:].strip()
+    req = Request(
+        'https://api.tidal.com/v1/sessions',
+        headers={'Authorization': f'Bearer {token}', 'Accept': 'application/json', 'User-Agent': 'MusicLibraryManager/0.7'},
+        method='GET',
+    )
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode('utf-8', 'replace'))
+    except HTTPError as exc:
+        if exc.code in (401, 403):
+            raise ValueError('Token TIDAL rejeitado ou expirado (HTTP 401/403). Gere ou cole um token ativo.') from exc
+        raise ValueError(f'TIDAL respondeu HTTP {exc.code} ao validar o token.') from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise ValueError('Não foi possível conectar ao TIDAL para validar o token.') from exc
+    except ValueError as exc:
+        raise ValueError('Resposta inesperada do TIDAL ao validar o token.') from exc
+    return {
+        'user_id': str(payload.get('userId') or ''),
+        'country_code': str(payload.get('countryCode') or ''),
+        'session_id': str(payload.get('sessionId') or ''),
+    }
+
+
+def save_tidal_token(config_dir: Path, music_dir: Path, access_token: str, refresh_token: str = '',
+                     user_id: str = '', country_code: str = '', expires: int = 0,
+                     quality: str = 'high', covers: bool = True, threads: int = DEFAULT_THREADS) -> dict:
+    """Persist TIDAL token atomically for both tiddl 2.x (tiddl.json) and tiddl 3.x (auth.json)."""
+    token = access_token.strip()
+    if token.lower().startswith('bearer '):
+        token = token[7:].strip()
+    if not token:
+        raise ValueError('Token TIDAL vazio.')
+    config_dir.mkdir(parents=True, exist_ok=True)
+    music_dir.mkdir(parents=True, exist_ok=True)
+    exp = int(expires or 0)
+    if exp <= 0:
+        # Without a refresh token, avoid epoch 0 so tiddl does not immediately treat it as expired.
+        exp = int(time.time()) + (604800 if not refresh_token.strip() else 3600)
+    auth_v2 = {
+        'token': token,
+        'refresh_token': refresh_token.strip(),
+        'expires': exp,
+        'user_id': str(user_id or '').strip(),
+        'country_code': str(country_code or 'US').strip().upper() or 'US',
+    }
+    write_tiddl_config(config_dir, music_dir, quality, covers, major=2, threads=threads)
+    json_path = config_dir / 'tiddl.json'
+    loaded = {}
+    if json_path.is_file():
+        try:
+            loaded = json.loads(json_path.read_text(encoding='utf-8'))
+        except Exception:
+            loaded = {}
+    if not isinstance(loaded, dict):
+        loaded = {}
+    loaded['auth'] = auth_v2
+    staging_v2 = config_dir / 'tiddl.json.tmp'
+    staging_v2.write_text(json.dumps(loaded, indent=2, ensure_ascii=False), encoding='utf-8')
+    staging_v2.replace(json_path)
+
+    auth_v3 = {
+        'token': auth_v2['token'],
+        'refresh_token': auth_v2['refresh_token'],
+        'expires_at': auth_v2['expires'],
+        'user_id': auth_v2['user_id'],
+        'country_code': auth_v2['country_code'],
+    }
+    staging_v3 = config_dir / 'auth.json.tmp'
+    staging_v3.write_text(json.dumps(auth_v3, indent=2, ensure_ascii=False), encoding='utf-8')
+    staging_v3.replace(config_dir / 'auth.json')
+    return auth_v2
+
+
+def clear_tidal_token(config_dir: Path | None = None) -> None:
+    """Remove saved TIDAL tokens from isolated tiddl config files."""
+    base = config_dir or (app_data() / 'tiddl')
+    json_path = base / 'tiddl.json'
+    if json_path.is_file():
+        try:
+            data = json.loads(json_path.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                data['auth'] = {'token': '', 'refresh_token': '', 'expires': 0, 'user_id': '', 'country_code': ''}
+                staging = base / 'tiddl.json.tmp'
+                staging.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding='utf-8')
+                staging.replace(json_path)
+        except Exception:
+            pass
+    auth_path = base / 'auth.json'
+    if auth_path.is_file():
+        auth_path.unlink(missing_ok=True)
+
+
+def get_tiddl_auth_client() -> str:
+    try:
+        import keyring
+        return (keyring.get_password(APP_ID, 'tiddl-auth-client') or '').strip()
+    except Exception:
+        return ''
+
+
+def save_tiddl_auth_client(value: str) -> None:
+    import keyring
+    cleaned = value.strip()
+    if cleaned and ';' not in cleaned:
+        raise ValueError('TIDDL_AUTH deve estar no formato client_id;client_secret.')
+    if cleaned:
+        keyring.set_password(APP_ID, 'tiddl-auth-client', cleaned)
+    else:
+        try:
+            keyring.delete_password(APP_ID, 'tiddl-auth-client')
+        except Exception:
+            pass
 
 
 def tiddl_quality_arg(quality: str, major: int) -> str:
@@ -366,38 +533,58 @@ def flac_audit(filepath: Path) -> tuple[str, str, str, str]:
 
 
 QSS = '''
-QWidget { background: #0c1320; color: #e5eaf4; font-family: "Segoe UI"; font-size: 12px; }
-QMainWindow { background: #0c1320; }
-QFrame#sidebar { background: #111d2e; border-right: 1px solid #273449; }
-QFrame#card { background: #131f31; border: 1px solid #25354d; border-radius: 13px; }
-QLabel#headline { font-size: 24px; font-weight: 800; color: #f5f8fd; }
-QLabel#sub { font-size: 12px; color: #9fb0c8; }
-QLabel#pill { background: #123b3f; border: 1px solid #287975; border-radius: 9px; padding: 4px 8px; color: #7ce1ce; }
-QPushButton { border-radius: 9px; border: 1px solid #32425c; background: #1a2a40; padding: 10px 15px; font-weight: 600; }
-QPushButton:hover { background: #243955; }
-QPushButton:pressed { background: #2d496b; }
-QPushButton:disabled { color: #67758a; background: #182132; }
-QPushButton#primary { background: #0caaa1; border: 1px solid #0caaa1; color: #051b24; }
-QPushButton#primary:hover { background: #35c8bb; }
-QPushButton#side { text-align: left; border: none; background: transparent; padding: 14px; }
-QPushButton#side:checked { background: #1d4355; color: #80dfd5; }
-QLabel#statvalue { color:#a6efe5; font-size: 24px; font-weight: 800; }
-QLabel#statlabel { color:#8da2bf; font-size:11px; }
+QWidget { background: #121212; color: #ffffff; font-family: "Segoe UI"; font-size: 12px; }
+QMainWindow, QWidget#shell { background: #000000; }
+QFrame#topbar, QFrame#bottombar { background: #000000; border: none; }
+QFrame#sidebar, QFrame#mainstage, QFrame#rightpanel { background: #121212; border: 1px solid #1e1e1e; border-radius: 10px; }
+QFrame#card { background: #181818; border: 1px solid #262626; border-radius: 10px; }
+QFrame#hero { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #14532d, stop:0.55 #166534, stop:1 #113a24); border: 1px solid #1e7d45; border-radius: 12px; }
+QFrame#hero QLabel, QFrame#hero QLineEdit { background: transparent; }
+QFrame#hero QLineEdit { background: rgba(0, 0, 0, 0.45); border: 1px solid rgba(255,255,255,0.2); border-radius: 18px; padding: 9px 14px; color: #ffffff; }
+QLabel { background: transparent; }
+QLabel#headline { font-size: 22px; font-weight: 800; color: #ffffff; }
+QLabel#sub { font-size: 12px; color: #b3b3b3; }
+QLabel#pill { background: #1f1f1f; border: 1px solid #2e2e2e; border-radius: 14px; padding: 5px 11px; color: #1ed760; font-weight: 600; }
+QLabel#pillwarn { background: #261e12; border: 1px solid #6b4f1d; border-radius: 14px; padding: 5px 11px; color: #f6c96e; font-weight: 600; }
+QPushButton { border-radius: 16px; border: 1px solid #333333; background: #242424; color: #ffffff; padding: 8px 15px; font-weight: 600; }
+QPushButton:hover { background: #2f2f2f; border-color: #444444; }
+QPushButton:pressed { background: #3a3a3a; }
+QPushButton:disabled { color: #6a6a6a; background: #181818; }
+QPushButton#primary { background: #1ed760; border: 1px solid #1ed760; color: #000000; font-weight: 700; }
+QPushButton#primary:hover { background: #3be477; border-color: #3be477; }
+QPushButton#chip { border-radius: 14px; border: none; background: #232323; color: #e5e5e5; padding: 6px 13px; font-size: 12px; font-weight: 600; }
+QPushButton#chip:hover { background: #2e2e2e; }
+QPushButton#chip:checked { background: #ffffff; color: #000000; }
+QPushButton#tile { text-align: left; border-radius: 8px; border: 1px solid #262626; background: #202020; padding: 10px 12px; font-weight: 700; }
+QPushButton#tile:hover { background: #2b2b2b; border-color: #383838; }
+QPushButton#side { text-align: left; border: none; border-radius: 8px; background: transparent; padding: 9px 11px; color: #b3b3b3; font-weight: 600; }
+QPushButton#side:hover { background: #1f1f1f; color: #ffffff; }
+QPushButton#side:checked { background: #282828; color: #1ed760; font-weight: 700; }
+QPushButton#navcircle { border-radius: 16px; border: none; background: #181818; color: #ffffff; min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px; padding: 0; font-size: 14px; font-weight: 700; }
+QPushButton#navcircle:hover { background: #282828; }
+QPushButton#navcircle:disabled { color: #555555; background: #101010; }
+QLineEdit#omnibar { background: #1f1f1f; border: 1px solid #2e2e2e; border-radius: 19px; padding: 9px 16px; color: #ffffff; font-size: 13px; }
+QLineEdit#omnibar:focus { border: 1px solid #ffffff; background: #262626; }
+QLabel#statvalue { color: #1ed760; font-size: 22px; font-weight: 800; }
+QLabel#statlabel { color: #b3b3b3; font-size: 11px; }
 QScrollArea { border:none; background:transparent; }
-QTableWidget::item:selected { background:#1a5867; }
-QComboBox QAbstractItemView { background:#182b3e; }
-QLineEdit, QPlainTextEdit, QComboBox { background: #101b2b; border: 1px solid #354661; border-radius: 8px; padding: 9px; selection-background-color: #2a918f; }
+QTableWidget::item:selected { background: #284b36; color: #ffffff; }
+QComboBox QAbstractItemView { background: #242424; selection-background-color: #1ed760; selection-color: #000000; }
+QLineEdit, QPlainTextEdit, QComboBox { background: #1a1a1a; border: 1px solid #303030; border-radius: 8px; padding: 8px 10px; selection-background-color: #1ed760; selection-color: #000000; color: #ffffff; }
 QPlainTextEdit { font-family: 'Consolas'; font-size: 11px; }
-QTableWidget { background: #0f1b2b; alternate-background-color: #152439; border: 1px solid #2e3e55; gridline-color: #1c2b40; }
-QHeaderView::section { background: #1a2b42; padding: 9px; border: none; border-bottom: 1px solid #36435b; font-weight: 700; }
-QProgressBar { background: #26354b; border: 0; border-radius: 5px; height: 9px; }
-QProgressBar::chunk { background: #23b9ab; border-radius: 5px; }
-QCheckBox { spacing: 9px; }
+QTableWidget { background: #141414; alternate-background-color: #1a1a1a; border: 1px solid #262626; border-radius: 8px; gridline-color: #222222; }
+QHeaderView::section { background: #1c1c1c; padding: 8px; border: none; border-bottom: 1px solid #2e2e2e; font-weight: 700; color: #b3b3b3; }
+QProgressBar { background: #2a2a2a; border: 0; border-radius: 4px; height: 6px; }
+QProgressBar::chunk { background: #1ed760; border-radius: 4px; }
+QCheckBox { spacing: 9px; background: transparent; }
+QTabWidget::pane { border: 1px solid #262626; border-radius: 8px; background: #141414; }
+QTabBar::tab { background: #1f1f1f; color: #b3b3b3; padding: 8px 14px; border-top-left-radius: 8px; border-top-right-radius: 8px; margin-right: 4px; }
+QTabBar::tab:selected { background: #282828; color: #1ed760; font-weight: 700; }
 '''
 
 
 class LidarrWorker(QThread):
-    """Run Lidarr HTTP requests off the main UI thread."""
+    """Run HTTP or background tasks off the main UI thread."""
     done = Signal(object, object)  # result, exception
 
     def __init__(self, func, parent=None):
@@ -411,12 +598,311 @@ class LidarrWorker(QThread):
             self.done.emit(None, str(exc))
 
 
+class TidalTokenDialog(QDialog):
+    """In-app TIDAL Token & OAuth Device Login manager for FLAC downloads."""
+    tokenUpdated = Signal()
+
+    def __init__(self, parent: 'MainWindow'):
+        super().__init__(parent)
+        self.host = parent
+        self.setWindowTitle('Token & Conta TIDAL (FLAC Lossless)')
+        self.resize(620, 560)
+        self._cancel_poll = False
+        self._workers: set[LidarrWorker] = set()
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+
+        head = QLabel('Conectar TIDAL para baixar músicas em FLAC Lossless')
+        head.setStyleSheet('font-size:16px;font-weight:800;color:#ffffff;')
+        layout.addWidget(head)
+
+        self.status_lbl = QLabel('Verificando token...')
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setObjectName('pill')
+        layout.addWidget(self.status_lbl)
+
+        # Card 1: Browser OAuth Login (1-click)
+        oauth_box = QFrame()
+        oauth_box.setObjectName('card')
+        ol = QVBoxLayout(oauth_box)
+        ol.addWidget(QLabel('1. Login rápido pelo navegador (recomendado)'))
+        oauth_hint = QLabel('Abre o link oficial de autorização do TIDAL no seu navegador e salva o token automaticamente na pasta isolada do app.')
+        oauth_hint.setObjectName('sub')
+        oauth_hint.setWordWrap(True)
+        ol.addWidget(oauth_hint)
+        orow = QHBoxLayout()
+        self.browser_btn = QPushButton('Conectar TIDAL pelo navegador')
+        self.browser_btn.setObjectName('primary')
+        self.browser_btn.clicked.connect(self._start_browser_auth)
+        orow.addWidget(self.browser_btn)
+        self.console_btn = QPushButton('Abrir terminal (tiddl auth login)')
+        self.console_btn.clicked.connect(self._open_console_login)
+        orow.addWidget(self.console_btn)
+        ol.addLayout(orow)
+        self.device_lbl = QLabel('')
+        self.device_lbl.setObjectName('sub')
+        self.device_lbl.setWordWrap(True)
+        self.device_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        ol.addWidget(self.device_lbl)
+        layout.addWidget(oauth_box)
+
+        # Card 2: Manual Token / JSON schema
+        tok_box = QFrame()
+        tok_box.setObjectName('card')
+        tl = QVBoxLayout(tok_box)
+        tl.addWidget(QLabel('2. Inserir ou colar Token TIDAL manualmente'))
+        tok_hint = QLabel('Aceita Access Token, header "Bearer ..." ou conteúdo JSON de auth.json / tiddl.json.')
+        tok_hint.setObjectName('sub')
+        tok_hint.setWordWrap(True)
+        tl.addWidget(tok_hint)
+
+        form = QFormLayout()
+        self.token_input = QLineEdit()
+        self.token_input.setEchoMode(QLineEdit.Password)
+        self.token_input.setPlaceholderText('Cole aqui o Access Token, "Bearer ..." ou JSON')
+        form.addRow('Token / JSON:', self.token_input)
+
+        self.refresh_input = QLineEdit()
+        self.refresh_input.setEchoMode(QLineEdit.Password)
+        self.refresh_input.setPlaceholderText('Opcional: Refresh Token (para renovação automática)')
+        form.addRow('Refresh Token:', self.refresh_input)
+
+        meta_row = QHBoxLayout()
+        self.user_id_input = QLineEdit()
+        self.user_id_input.setPlaceholderText('Preenchido ao validar')
+        self.country_input = QLineEdit()
+        self.country_input.setPlaceholderText('BR / US')
+        self.country_input.setMaximumWidth(90)
+        meta_row.addWidget(self.user_id_input, stretch=1)
+        meta_row.addWidget(QLabel('País:'))
+        meta_row.addWidget(self.country_input)
+        form.addRow('User ID:', meta_row)
+
+        self.client_auth_input = QLineEdit(get_tiddl_auth_client())
+        self.client_auth_input.setEchoMode(QLineEdit.Password)
+        self.client_auth_input.setPlaceholderText('Opcional: client_id;client_secret (TIDDL_AUTH no cofre)')
+        form.addRow('TIDDL_AUTH:', self.client_auth_input)
+        tl.addLayout(form)
+
+        brow = QHBoxLayout()
+        self.save_btn = QPushButton('Validar e Salvar Token')
+        self.save_btn.setObjectName('primary')
+        self.save_btn.clicked.connect(self._validate_and_save)
+        brow.addWidget(self.save_btn)
+        imp_btn = QPushButton('Importar .json...')
+        imp_btn.clicked.connect(self._import_json)
+        brow.addWidget(imp_btn)
+        self.show_chk = QCheckBox('Mostrar')
+        self.show_chk.toggled.connect(self._toggle_echo)
+        brow.addWidget(self.show_chk)
+        clear_btn = QPushButton('Desconectar')
+        clear_btn.clicked.connect(self._clear_token)
+        brow.addWidget(clear_btn)
+        tl.addLayout(brow)
+        layout.addWidget(tok_box)
+
+        close_row = QHBoxLayout()
+        close_row.addStretch()
+        close_btn = QPushButton('Fechar')
+        close_btn.clicked.connect(self.accept)
+        close_row.addWidget(close_btn)
+        layout.addLayout(close_row)
+
+        self._refresh_status()
+
+    def _toggle_echo(self, checked: bool):
+        mode = QLineEdit.Normal if checked else QLineEdit.Password
+        self.token_input.setEchoMode(mode)
+        self.refresh_input.setEchoMode(mode)
+        self.client_auth_input.setEchoMode(mode)
+
+    def _refresh_status(self):
+        info = read_tidal_token_info()
+        if info['connected']:
+            uid = info['user_id'] or '?'
+            cc = info['country_code'] or '?'
+            self.status_lbl.setText(f'TIDAL conectado ✓  (User ID: {uid} • País: {cc})')
+            self.status_lbl.setObjectName('pill')
+            self.user_id_input.setText(info['user_id'])
+            self.country_input.setText(info['country_code'])
+        else:
+            self.status_lbl.setText('Nenhum token TIDAL ativo. Conecte pelo navegador ou cole seu token abaixo.')
+            self.status_lbl.setObjectName('pillwarn')
+        self.status_lbl.style().unpolish(self.status_lbl)
+        self.status_lbl.style().polish(self.status_lbl)
+
+    def _run_bg(self, fn, on_done):
+        job = LidarrWorker(fn, self)
+        self._workers.add(job)
+        def done(res, err):
+            on_done(res, err)
+        def cleanup():
+            self._workers.discard(job)
+            job.deleteLater()
+        job.done.connect(done)
+        job.finished.connect(cleanup)
+        job.start()
+
+    def _start_browser_auth(self):
+        try:
+            import tiddl.auth as tauth
+        except ImportError:
+            self._open_console_login()
+            return
+        self.browser_btn.setEnabled(False)
+        self._cancel_poll = False
+        self.device_lbl.setText('Solicitando código de autorização ao TIDAL...')
+        custom_auth = self.client_auth_input.text().strip()
+        if custom_auth and ';' in custom_auth:
+            os.environ['TIDDL_AUTH'] = custom_auth
+
+        def step():
+            dev = tauth.getDeviceAuth()
+            return dev
+
+        def ready(dev, err):
+            if err or not dev:
+                self.browser_btn.setEnabled(True)
+                self.device_lbl.setText('Falha ao iniciar login no navegador: ' + str(err))
+                return
+            uri = f'https://{dev.verificationUriComplete}'
+            self.device_lbl.setText(f'Acesse: {uri}\nCódigo: {dev.userCode}\nAguardando autorização no navegador...')
+            QDesktopServices.openUrl(QUrl(uri))
+
+            def poll():
+                deadline = time.time() + int(dev.expiresIn or 300)
+                interval = max(2, int(dev.interval or 3))
+                while not self._cancel_poll and time.time() < deadline:
+                    time.sleep(interval)
+                    try:
+                        tok = tauth.getToken(dev.deviceCode)
+                        return tok
+                    except Exception as exc:
+                        err_code = getattr(exc, 'error', '')
+                        if err_code == 'authorization_pending':
+                            continue
+                        raise
+                raise ValueError('Tempo limite expirado ou cancelado.')
+
+            def poll_done(tok, poll_err):
+                self.browser_btn.setEnabled(True)
+                if poll_err or not tok:
+                    self.device_lbl.setText('Login não concluído: ' + str(poll_err))
+                    return
+                root = self.host.choose_base()
+                save_tidal_token(
+                    app_data() / 'tiddl', root / 'TIDAL',
+                    tok.access_token, tok.refresh_token,
+                    str(tok.user.userId), tok.user.countryCode,
+                    int(time.time()) + int(tok.expires_in or 3600),
+                    str(self.host.quality.currentData()),
+                    self.host.covers.isChecked(),
+                    self.host._current_threads(),
+                )
+                self.device_lbl.setText('Autorizado e token TIDAL salvo com sucesso!')
+                self._refresh_status()
+                self.tokenUpdated.emit()
+
+            self._run_bg(poll, poll_done)
+
+        self._run_bg(step, ready)
+
+    def _open_console_login(self):
+        self.host.open_tidal_console_login()
+
+    def _import_json(self):
+        file_path, _ = QFileDialog.getOpenFileName(self, 'Importar arquivo de token TIDAL', str(Path.home()), 'JSON (*.json)')
+        if not file_path:
+            return
+        try:
+            text = Path(file_path).read_text(encoding='utf-8')
+            parsed = parse_tidal_token_payload(text)
+            self.token_input.setText(parsed['token'])
+            if parsed['refresh_token']:
+                self.refresh_input.setText(parsed['refresh_token'])
+            if parsed['user_id']:
+                self.user_id_input.setText(parsed['user_id'])
+            if parsed['country_code']:
+                self.country_input.setText(parsed['country_code'])
+            self.device_lbl.setText('Arquivo lido. Clique em "Validar e Salvar Token".')
+        except Exception as exc:
+            QMessageBox.warning(self, APP, str(exc))
+
+    def _validate_and_save(self):
+        try:
+            custom_auth = self.client_auth_input.text().strip()
+            if custom_auth or get_tiddl_auth_client():
+                save_tiddl_auth_client(custom_auth)
+            parsed = parse_tidal_token_payload(self.token_input.text())
+        except Exception as exc:
+            QMessageBox.warning(self, APP, str(exc))
+            return
+
+        token = parsed['token']
+        refresh = self.refresh_input.text().strip() or parsed['refresh_token']
+        uid = self.user_id_input.text().strip() or parsed['user_id']
+        cc = self.country_input.text().strip().upper() or parsed['country_code']
+        exp = parsed['expires']
+
+        self.save_btn.setEnabled(False)
+        self.device_lbl.setText('Validando token junto à API TIDAL...')
+
+        def task():
+            session = validate_tidal_access_token(token)
+            return session
+
+        def done(session, err):
+            self.save_btn.setEnabled(True)
+            if err:
+                ans = QMessageBox.question(
+                    self, 'Validação TIDAL',
+                    f'Não foi possível validar o token online:\n{err}\n\nDeseja salvar mesmo assim?',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if ans != QMessageBox.Yes:
+                    self.device_lbl.setText('Token não salvo.')
+                    return
+                session = {'user_id': uid, 'country_code': cc}
+            final_uid = session.get('user_id') or uid
+            final_cc = session.get('country_code') or cc or 'BR'
+            root = self.host.choose_base()
+            save_tidal_token(
+                app_data() / 'tiddl', root / 'TIDAL',
+                token, refresh, final_uid, final_cc, exp,
+                str(self.host.quality.currentData()),
+                self.host.covers.isChecked(),
+                self.host._current_threads(),
+            )
+            self.token_input.clear()
+            self.refresh_input.clear()
+            self.device_lbl.setText(f'Token TIDAL salvo com sucesso! (User ID: {final_uid or "?"}, País: {final_cc})')
+            self._refresh_status()
+            self.tokenUpdated.emit()
+
+        self._run_bg(task, done)
+
+    def _clear_token(self):
+        clear_tidal_token(app_data() / 'tiddl')
+        self.token_input.clear()
+        self.refresh_input.clear()
+        self.user_id_input.clear()
+        self.country_input.clear()
+        self.device_lbl.setText('Token TIDAL removido da pasta isolada do aplicativo.')
+        self._refresh_status()
+        self.tokenUpdated.emit()
+
+    def closeEvent(self, event):
+        self._cancel_poll = True
+        super().closeEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('Music Library Manager v0.7 — Downloads FLAC / Alta Qualidade • Playlists de Referência')
-        self.resize(1220, 820)
-        self.setMinimumSize(940, 680)
+        self.setWindowTitle('Music Library Manager v0.7 — FLAC Lossless & Alta Qualidade • Visual Moderno')
+        self.resize(1340, 860)
+        self.setMinimumSize(1020, 700)
         self.settings = QSettings('LocalDesktop', APP_ID)
         default_base = Path.home() / 'Music' / 'Music Library Manager'
         self.base = Path(self.settings.value('output', str(default_base)))
@@ -429,6 +915,8 @@ class MainWindow(QMainWindow):
         if not self.settings.value('flacFolder'):
             self.settings.setValue('flacFolder', str(self.base))
         self.queue: list[tuple[str, str, int]] = []
+        self.nav_history: list[int] = [TAB_HOME]
+        self.nav_pos: int = 0
         self.lidarr_artists = []
         self.lidarr_albums = []
         self.lidarr_queue = []
@@ -464,79 +952,266 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(500,self.refresh_sync_list)
 
     def _build(self):
-        body = QWidget()
-        horizontal = QHBoxLayout(body)
-        horizontal.setContentsMargins(0, 0, 0, 0)
-        horizontal.setSpacing(0)
-        self.setCentralWidget(body)
+        shell = QWidget()
+        shell.setObjectName('shell')
+        root_v = QVBoxLayout(shell)
+        root_v.setContentsMargins(8, 8, 8, 8)
+        root_v.setSpacing(8)
+        self.setCentralWidget(shell)
 
+        # ---- Top Global Header (Spotify Desktop style) ----
+        topbar = QFrame()
+        topbar.setObjectName('topbar')
+        topbar.setFixedHeight(50)
+        tb = QHBoxLayout(topbar)
+        tb.setContentsMargins(6, 2, 6, 2)
+        tb.setSpacing(8)
+
+        self.back_btn = QPushButton('‹')
+        self.back_btn.setObjectName('navcircle')
+        self.back_btn.setToolTip('Voltar')
+        self.back_btn.clicked.connect(self._nav_back)
+        tb.addWidget(self.back_btn)
+
+        self.fwd_btn = QPushButton('›')
+        self.fwd_btn.setObjectName('navcircle')
+        self.fwd_btn.setToolTip('Avançar')
+        self.fwd_btn.clicked.connect(self._nav_forward)
+        tb.addWidget(self.fwd_btn)
+
+        home_btn = QPushButton('⌂')
+        home_btn.setObjectName('navcircle')
+        home_btn.setToolTip('Início rápido')
+        home_btn.clicked.connect(lambda: self._switch(TAB_HOME))
+        tb.addWidget(home_btn)
+
+        tb.addSpacing(8)
+        self.omni_input = QLineEdit()
+        self.omni_input.setObjectName('omnibar')
+        self.omni_input.setPlaceholderText('O que você quer baixar? Cole link TIDAL (FLAC), Spotify (Alta Qualidade), Qobuz, Deezer, Bandcamp ou YT Music...')
+        self.omni_input.returnPressed.connect(self._omni_download)
+        tb.addWidget(self.omni_input, stretch=1)
+
+        omni_dl_btn = QPushButton('⬇ Baixar')
+        omni_dl_btn.setObjectName('primary')
+        omni_dl_btn.clicked.connect(self._omni_download)
+        tb.addWidget(omni_dl_btn)
+
+        omni_ref_btn = QPushButton('◇ Ref. FLAC')
+        omni_ref_btn.setToolTip('Usar playlist do Spotify como referência para montar coleção FLAC')
+        omni_ref_btn.clicked.connect(self._omni_ref)
+        tb.addWidget(omni_ref_btn)
+
+        tb.addSpacing(6)
+        self.top_tidal_btn = QPushButton('🔑 Token TIDAL')
+        self.top_tidal_btn.clicked.connect(self.tidal_login)
+        tb.addWidget(self.top_tidal_btn)
+
+        self.dep = QLabel('Verificando...')
+        self.dep.setObjectName('pill')
+        tb.addWidget(self.dep)
+
+        gear_btn = QPushButton('⚙')
+        gear_btn.setObjectName('navcircle')
+        gear_btn.setToolTip('Configurações')
+        gear_btn.clicked.connect(lambda: self._switch(TAB_SETTINGS))
+        tb.addWidget(gear_btn)
+
+        root_v.addWidget(topbar)
+
+        # ---- 3-Column Body ----
+        columns = QHBoxLayout()
+        columns.setContentsMargins(0, 0, 0, 0)
+        columns.setSpacing(8)
+
+        # Left Panel: Sua Biblioteca & Navegação
         aside = QFrame()
         aside.setObjectName('sidebar')
-        aside.setFixedWidth(238)
+        aside.setFixedWidth(248)
         aside_layout = QVBoxLayout(aside)
-        aside_layout.setContentsMargins(16, 22, 16, 18)
-        aside_layout.setSpacing(6)
-        brand = QLabel('♫  MUSIC LIBRARY')
-        brand.setStyleSheet('font-size:17px; font-weight:900; color:#a4f5e7;')
-        aside_layout.addWidget(brand)
-        subtitle = QLabel('FLAC + Alta Qualidade + Coleção')
-        subtitle.setObjectName('sub')
-        aside_layout.addWidget(subtitle)
-        aside_layout.addSpacing(10)
+        aside_layout.setContentsMargins(12, 14, 12, 12)
+        aside_layout.setSpacing(8)
+
+        lib_head = QHBoxLayout()
+        brand = QLabel('Sua Biblioteca')
+        brand.setStyleSheet('font-size:15px; font-weight:800; color:#ffffff;')
+        lib_head.addWidget(brand)
+        lib_head.addStretch()
+        new_ref_btn = QPushButton('+ Nova Ref.')
+        new_ref_btn.setObjectName('chip')
+        new_ref_btn.clicked.connect(lambda: self._switch(TAB_SYNC))
+        lib_head.addWidget(new_ref_btn)
+        aside_layout.addLayout(lib_head)
+
+        side_chips = QHBoxLayout()
+        side_chips.setSpacing(6)
+        self.side_chip_btns = {}
+        for key, label in [('all', 'Tudo'), ('flac', 'FLAC'), ('srv', 'Servidores')]:
+            ch = QPushButton(label)
+            ch.setObjectName('chip')
+            ch.setCheckable(True)
+            ch.setChecked(key == 'all')
+            ch.clicked.connect(lambda _=False, k=key: self._filter_sidebar(k))
+            self.side_chip_btns[key] = ch
+            side_chips.addWidget(ch)
+        side_chips.addStretch()
+        aside_layout.addLayout(side_chips)
 
         self.nav = []
-        sections = [
-            ('MÚSICAS & PLAYLISTS', [
-                (TAB_HOME, 'Início rápido', '⌂'),
-                (TAB_DOWNLOADS, 'Downloads', '⇩'),
-                (TAB_FLAC_REF, 'Playlist Referência', '◇'),
-                (TAB_SYNC, 'Sincronização', '↻'),
-                (TAB_LIBRARY, 'Biblioteca local', '♫'),
-            ]),
-            ('SERVIDORES OPCIONAIS', [
-                (TAB_LIDARR, 'Lidarr', '▦'),
-                (TAB_PROWLARR, 'Prowlarr', '◎'),
-                (TAB_QBIT, 'qBittorrent', '⇣'),
-                (TAB_JELLYFIN, 'Jellyfin', '◉'),
-            ]),
-            ('SISTEMA', [
-                (TAB_SETTINGS, 'Configurações', '⚙'),
-            ]),
+        self.nav_groups: dict[int, str] = {}
+        nav_entries = [
+            (TAB_HOME, 'Início rápido', '⌂', 'all'),
+            (TAB_DOWNLOADS, 'Downloads', '⇩', 'flac'),
+            (TAB_FLAC_REF, 'Playlist Referência', '◇', 'flac'),
+            (TAB_SYNC, 'Sincronização', '↻', 'flac'),
+            (TAB_LIBRARY, 'Biblioteca local', '♫', 'flac'),
+            (TAB_LIDARR, 'Lidarr', '▦', 'srv'),
+            (TAB_PROWLARR, 'Prowlarr', '◎', 'srv'),
+            (TAB_QBIT, 'qBittorrent', '⇣', 'srv'),
+            (TAB_JELLYFIN, 'Jellyfin', '◉', 'srv'),
+            (TAB_SETTINGS, 'Configurações', '⚙', 'all'),
         ]
-        for header_text, items in sections:
-            sec = QLabel(header_text)
-            sec.setStyleSheet('font-size:10px; font-weight:700; color:#6f86a6; padding: 8px 8px 2px 8px;')
-            aside_layout.addWidget(sec)
-            for idx, title, symbol in items:
-                btn = QPushButton(f'{symbol}    {title}')
-                btn.setObjectName('side')
-                btn.setCheckable(True)
-                btn.clicked.connect(lambda checked=False, index=idx: self._switch(index))
-                self.nav.append(btn)
-                aside_layout.addWidget(btn)
+        for idx, title, symbol, grp in nav_entries:
+            btn = QPushButton(f'{symbol}   {title}')
+            btn.setObjectName('side')
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda checked=False, index=idx: self._switch(index))
+            self.nav.append(btn)
+            self.nav_groups[idx] = grp
+            aside_layout.addWidget(btn)
+
+        token_side_btn = QPushButton('🔑   Token TIDAL (FLAC)')
+        token_side_btn.setObjectName('side')
+        token_side_btn.clicked.connect(self.tidal_login)
+        aside_layout.addWidget(token_side_btn)
+
         aside_layout.addStretch()
-        disclaimer = QLabel('Pronto para uso: cole um link no Início rápido ou em Downloads.\n\nFLAC real: TIDAL / Qobuz / Deezer / Lidarr.')
+        disclaimer = QLabel('Autoconfigurado: cole qualquer link acima ou escolha um fluxo ao lado.\n\nFLAC real: TIDAL (Token), Qobuz/Deezer, Bandcamp ou Lidarr.')
         disclaimer.setWordWrap(True)
         disclaimer.setObjectName('sub')
         aside_layout.addWidget(disclaimer)
-        horizontal.addWidget(aside)
+        columns.addWidget(aside)
 
-        right = QWidget()
-        v = QVBoxLayout(right)
-        v.setContentsMargins(24, 20, 24, 18)
-        v.setSpacing(14)
-        top = QHBoxLayout()
-        title = QLabel('Music Library Manager')
-        title.setObjectName('headline')
-        top.addWidget(title)
-        top.addStretch()
-        self.dep = QLabel('Verificando ferramentas...')
-        self.dep.setObjectName('pill')
-        top.addWidget(self.dep)
-        v.addLayout(top)
+        # Center Panel: Main Stage
+        center_frame = QFrame()
+        center_frame.setObjectName('mainstage')
+        cv = QVBoxLayout(center_frame)
+        cv.setContentsMargins(18, 16, 18, 14)
+        cv.setSpacing(10)
         self.stack = QStackedWidget()
-        v.addWidget(self.stack, stretch=1)
-        horizontal.addWidget(right, stretch=1)
+        cv.addWidget(self.stack, stretch=1)
+        columns.addWidget(center_frame, stretch=1)
+
+        # Right Panel: Now Active / Cover / Token & Live Queue
+        right_panel = QFrame()
+        right_panel.setObjectName('rightpanel')
+        right_panel.setFixedWidth(286)
+        rp = QVBoxLayout(right_panel)
+        rp.setContentsMargins(14, 14, 14, 14)
+        rp.setSpacing(10)
+        rp_title = QLabel('Atividade & Detalhes')
+        rp_title.setStyleSheet('font-size:14px; font-weight:800; color:#ffffff;')
+        rp.addWidget(rp_title)
+
+        self.right_cover = QLabel('♫')
+        self.right_cover.setFixedSize(256, 200)
+        self.right_cover.setAlignment(Qt.AlignCenter)
+        self.right_cover.setStyleSheet('background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #1d3b2a,stop:1 #161626); color:#1ed760; font-size:56px; border-radius:10px;')
+        rp.addWidget(self.right_cover)
+
+        self.right_track_title = QLabel('Pronto para baixar')
+        self.right_track_title.setStyleSheet('font-size:15px; font-weight:800; color:#ffffff;')
+        self.right_track_title.setWordWrap(True)
+        rp.addWidget(self.right_track_title)
+
+        self.right_track_meta = QLabel('Cole um link na barra superior ou no Início rápido.')
+        self.right_track_meta.setObjectName('sub')
+        self.right_track_meta.setWordWrap(True)
+        rp.addWidget(self.right_track_meta)
+
+        tok_card = self._card(rp)
+        tok_card.addWidget(QLabel('TOKEN TIDAL (FLAC)'))
+        self.right_tidal_status = QLabel('Verificando token...')
+        self.right_tidal_status.setObjectName('sub')
+        self.right_tidal_status.setWordWrap(True)
+        tok_card.addWidget(self.right_tidal_status)
+        tok_btn = QPushButton('Gerenciar Token / Login')
+        tok_btn.setObjectName('primary')
+        tok_btn.clicked.connect(self.tidal_login)
+        tok_card.addWidget(tok_btn)
+
+        q_card = self._card(rp)
+        q_card.addWidget(QLabel('FILA & RESUMO'))
+        self.right_queue_summary = QLabel('Nenhuma tarefa na fila')
+        self.right_queue_summary.setObjectName('sub')
+        self.right_queue_summary.setWordWrap(True)
+        q_card.addWidget(self.right_queue_summary)
+        rp_btns = QHBoxLayout()
+        rp_dl_btn = QPushButton('Ver fila')
+        rp_dl_btn.clicked.connect(lambda: self._switch(TAB_DOWNLOADS))
+        rp_btns.addWidget(rp_dl_btn)
+        rp_open_btn = QPushButton('Abrir pasta')
+        rp_open_btn.clicked.connect(self.open_folder)
+        rp_btns.addWidget(rp_open_btn)
+        q_card.addLayout(rp_btns)
+        rp.addStretch()
+        columns.addWidget(right_panel)
+
+        root_v.addLayout(columns, stretch=1)
+
+        # ---- Bottom Bar (Player/Status bar style) ----
+        bottombar = QFrame()
+        bottombar.setObjectName('bottombar')
+        bottombar.setFixedHeight(58)
+        bb = QHBoxLayout(bottombar)
+        bb.setContentsMargins(10, 4, 10, 4)
+        bb.setSpacing(14)
+
+        left_info = QVBoxLayout()
+        left_info.setSpacing(1)
+        self.bottom_title = QLabel('Music Library Manager • Autoconfigurado')
+        self.bottom_title.setStyleSheet('font-weight:700; color:#ffffff;')
+        self.bottom_sub = QLabel(f'Destino: {self.base}')
+        self.bottom_sub.setObjectName('sub')
+        left_info.addWidget(self.bottom_title)
+        left_info.addWidget(self.bottom_sub)
+        bb.addLayout(left_info, stretch=1)
+
+        center_ctl = QVBoxLayout()
+        center_ctl.setSpacing(4)
+        ctl_row = QHBoxLayout()
+        ctl_row.addStretch()
+        b_dl = QPushButton('⇩ Fila')
+        b_dl.setObjectName('chip')
+        b_dl.clicked.connect(lambda: self._switch(TAB_DOWNLOADS))
+        ctl_row.addWidget(b_dl)
+        b_cancel = QPushButton('⏹ Cancelar')
+        b_cancel.setObjectName('chip')
+        b_cancel.clicked.connect(self.cancel)
+        ctl_row.addWidget(b_cancel)
+        ctl_row.addStretch()
+        center_ctl.addLayout(ctl_row)
+        self.bottom_progress = QProgressBar()
+        self.bottom_progress.setRange(0, 100)
+        self.bottom_progress.setValue(0)
+        self.bottom_progress.setFixedWidth(320)
+        center_ctl.addWidget(self.bottom_progress, alignment=Qt.AlignCenter)
+        bb.addLayout(center_ctl)
+
+        right_ctl = QHBoxLayout()
+        right_ctl.setSpacing(8)
+        self.bottom_speed_pill = QLabel('8 conexões')
+        self.bottom_speed_pill.setObjectName('pill')
+        right_ctl.addWidget(self.bottom_speed_pill)
+        b_folder = QPushButton('📁 Pasta')
+        b_folder.setObjectName('chip')
+        b_folder.clicked.connect(self.open_folder)
+        right_ctl.addWidget(b_folder)
+        bb.addLayout(right_ctl, stretch=1)
+        bb.setAlignment(right_ctl, Qt.AlignRight)
+
+        root_v.addWidget(bottombar)
+
         self._make_dashboard()      # 0 TAB_HOME
         self._make_downloads()      # 1 TAB_DOWNLOADS
         self._make_flac_finder()    # 2 TAB_FLAC_REF
@@ -547,135 +1222,207 @@ class MainWindow(QMainWindow):
         self._make_qbit()           # 7 TAB_QBIT
         self._make_jellyfin()       # 8 TAB_JELLYFIN
         self._make_settings()       # 9 TAB_SETTINGS
-        self._switch(TAB_HOME)
+        self._apply_responsive_wraps()
+        self._switch(TAB_HOME, record=False)
+
+    def _apply_responsive_wraps(self):
+        """Ensure stacked tab descriptions, combos and frames wrap/shrink inside the center column."""
+        for lbl in self.stack.findChildren(QLabel):
+            if lbl.objectName() in ('pill', 'badge_ok', 'badge_warn', 'badge_muted'):
+                continue
+            lbl.setMinimumWidth(0)
+            parent = lbl.parentWidget()
+            par_ly = parent.layout() if parent else None
+            # Only force word-wrap when inside a vertical layout or long prose description;
+            # short inline field labels beside inputs/combos should stay readable on one line.
+            if isinstance(par_ly, QVBoxLayout) or len(lbl.text()) > 48:
+                lbl.setWordWrap(True)
+        for cb in self.stack.findChildren(QComboBox):
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(14)
+            cb.setMinimumWidth(0)
+        for le in self.stack.findChildren(QLineEdit):
+            le.setMinimumWidth(0)
+        for btn in self.stack.findChildren(QPushButton):
+            btn.setMinimumWidth(0)
+        for frm in self.stack.findChildren(QFrame):
+            frm.setMinimumWidth(0)
 
     @staticmethod
     def _card(layout: QVBoxLayout):
         card = QFrame()
         card.setObjectName('card')
         inside = QVBoxLayout(card)
-        inside.setContentsMargins(16, 15, 16, 15)
+        inside.setContentsMargins(16, 14, 16, 14)
         inside.setSpacing(10)
         layout.addWidget(card)
         return inside
 
     def _make_dashboard(self):
-        """Guided start screen: clear split between Direct Downloads and Reference Playlists."""
+        """Spotify-inspired Home stage: filter chips, 2x4 quick tiles, green hero & reference shelf."""
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 8, 8)
         layout.setSpacing(14)
+
+        # Top pill filter row (Tudo / FLAC / Normais / Ref. FLAC)
         top = QHBoxLayout()
-        title = QLabel('Início rápido — tudo autoconfigurado')
-        title.setStyleSheet('font-size:19px;font-weight:800')
-        top.addWidget(title)
+        top.setSpacing(6)
+        self.home_chips = {}
+        for key, label in [('all', 'Tudo'), ('flac', 'FLAC'), ('hq', 'Normais'), ('ref', 'Ref. FLAC')]:
+            chip = QPushButton(label)
+            chip.setObjectName('chip')
+            chip.setCheckable(True)
+            chip.setChecked(key == 'all')
+            chip.clicked.connect(lambda _=False, k=key: self._filter_home_cards(k))
+            self.home_chips[key] = chip
+            top.addWidget(chip)
         top.addStretch()
-        self.dashboard_updated = QLabel('Ainda não atualizado')
+        self.dashboard_updated = QLabel('Pronto')
         self.dashboard_updated.setObjectName('sub')
         top.addWidget(self.dashboard_updated)
-        btn = QPushButton('↻ Atualizar serviços')
+        btn = QPushButton('↻ Atualizar')
+        btn.setObjectName('chip')
         btn.clicked.connect(self.refresh_dashboard)
         top.addWidget(btn)
         layout.addLayout(top)
 
-        # Readiness summary bar
-        ready_card = self._card(layout)
-        ready_row = QHBoxLayout()
-        self.home_folder_badge = QLabel(f'Pasta de músicas: {self.base}')
-        self.home_folder_badge.setObjectName('sub')
-        ready_row.addWidget(self.home_folder_badge, stretch=1)
+        # 4x2 Quick Access Grid (fits cleanly inside the center column without horizontal clipping)
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        tiles = [
+            ('💎  TIDAL FLAC', 'Lossless 16/24-bit • requer Token TIDAL', 'flac', lambda: self._switch(TAB_DOWNLOADS)),
+            ('🎧  Spotify HQ', 'Sem login • M4A / Opus / MP3 320k', 'hq', lambda: self._switch(TAB_DOWNLOADS)),
+            ('📋  Playlist Ref.', 'Spotify → localizar FLACs + Lidarr', 'ref', lambda: self._switch(TAB_FLAC_REF)),
+            ('↻   Sincronização', 'Atualizar playlists de referência FLAC', 'ref', lambda: self._switch(TAB_SYNC)),
+            ('🎸  Bandcamp / YT', 'Download direto rápido (yt-dlp)', 'hq', lambda: self._switch(TAB_DOWNLOADS)),
+            ('💿  Qobuz / Deezer', 'Via streamrip (se configurado)', 'flac', lambda: self._switch(TAB_DOWNLOADS)),
+            ('♫   Biblioteca', 'Auditar FLACs, bits, kHz e capas', 'flac', lambda: self._switch(TAB_LIBRARY)),
+            ('🔑  Token TIDAL', 'Conectar navegador ou colar token', 'flac', self.tidal_login),
+        ]
+        self.home_tile_buttons = []
+        for idx, (caption, tip, grp, handler) in enumerate(tiles):
+            tile = QPushButton(caption)
+            tile.setObjectName('tile')
+            tile.setMinimumWidth(0)
+            tile.setToolTip(tip)
+            tile.clicked.connect(handler)
+            self.home_tile_buttons.append((tile, grp))
+            grid.addWidget(tile, idx // 2, idx % 2)
+        layout.addLayout(grid)
+
+        # Green Hero Card (stacked inputs for clean breathing room)
+        hero = QFrame()
+        hero.setObjectName('hero')
+        hl = QVBoxLayout(hero)
+        hl.setContentsMargins(18, 16, 18, 16)
+        hl.setSpacing(10)
+
+        h_top = QHBoxLayout()
+        h_title = QLabel('Baixar músicas em 1 clique — tudo autoconfigurado')
+        h_title.setWordWrap(True)
+        h_title.setMinimumWidth(0)
+        h_title.setStyleSheet('font-size:16px;font-weight:800;color:#ffffff;')
+        h_top.addWidget(h_title, stretch=1)
         self.home_tidal_badge = QLabel('TIDAL FLAC: verificando...')
         self.home_tidal_badge.setObjectName('pill')
-        ready_row.addWidget(self.home_tidal_badge)
-        home_tidal_btn = QPushButton('Conectar TIDAL')
-        home_tidal_btn.clicked.connect(self.tidal_login)
-        ready_row.addWidget(home_tidal_btn)
-        home_folder_btn = QPushButton('Abrir pasta')
-        home_folder_btn.clicked.connect(self.open_folder)
-        ready_row.addWidget(home_folder_btn)
-        ready_card.addLayout(ready_row)
+        h_top.addWidget(self.home_tidal_badge)
+        hl.addLayout(h_top)
 
-        # Two clear action cards side by side: Direct Download vs Reference Playlist
-        two_cols = QHBoxLayout()
-        two_cols.setSpacing(14)
+        self.home_folder_badge = QLabel(f'Pasta automática: {self.base}  •  Velocidade: {DEFAULT_THREADS} conexões paralelas')
+        self.home_folder_badge.setStyleSheet('color:#d8f5e3; font-size:12px;')
+        self.home_folder_badge.setWordWrap(True)
+        hl.addWidget(self.home_folder_badge)
 
-        dl_frame = QFrame()
-        dl_frame.setObjectName('card')
-        dl_card = QVBoxLayout(dl_frame)
-        dl_card.setContentsMargins(16, 15, 16, 15)
-        dl_card.setSpacing(10)
-        dl_title = QLabel('1. BAIXAR MÚSICAS AGORA (LINK DIRETO)')
-        dl_title.setStyleSheet('font-size:13px;font-weight:800;color:#a4f5e7;')
-        dl_card.addWidget(dl_title)
+        lbl_dl = QLabel('<b>1. Baixar link direto</b> — FLAC (TIDAL/Qobuz/Deezer/Bandcamp) ou Normais HQ sem login (Spotify/YT/SoundCloud):')
+        lbl_dl.setWordWrap(True)
+        hl.addWidget(lbl_dl)
+        dl_row = QHBoxLayout()
         self.quick_playlist = QLineEdit()
-        self.quick_playlist.setPlaceholderText('Cole link TIDAL, Qobuz, Deezer, Bandcamp, Spotify, SoundCloud ou YT Music')
+        self.quick_playlist.setPlaceholderText('Cole link da playlist, álbum ou música...')
         self.quick_playlist.returnPressed.connect(self.download_quick_playlist)
-        dl_card.addWidget(self.quick_playlist)
-        dl_btn_row = QHBoxLayout()
-        flac_btn = QPushButton('⬇ Baixar músicas do link')
+        dl_row.addWidget(self.quick_playlist, stretch=1)
+        flac_btn = QPushButton('⬇ Baixar agora')
         flac_btn.setObjectName('primary')
         flac_btn.clicked.connect(self.download_quick_playlist)
-        dl_btn_row.addWidget(flac_btn)
-        open_dl = QPushButton('Abrir fila de Downloads')
-        open_dl.clicked.connect(lambda: self._switch(TAB_DOWNLOADS))
-        dl_btn_row.addWidget(open_dl)
-        dl_card.addLayout(dl_btn_row)
-        dl_guide = QLabel(
-            '• Para FLAC real (Lossless): cole link do TIDAL (precisa conectar conta TIDAL 1 vez), Qobuz/Deezer (streamrip) ou Bandcamp.\n'
-            '• Para músicas normais (Alta Qualidade, SEM login): cole link do Spotify, YouTube Music ou SoundCloud — já baixa em M4A/Opus/MP3 320k.'
-        )
-        dl_guide.setWordWrap(True)
-        dl_guide.setObjectName('sub')
-        dl_card.addWidget(dl_guide)
+        dl_row.addWidget(flac_btn)
+        hl.addLayout(dl_row)
         self.dashboard_direct_status = QLabel('Fila direta: nenhuma tarefa ativa')
-        self.dashboard_direct_status.setObjectName('sub')
-        dl_card.addWidget(self.dashboard_direct_status)
-        two_cols.addWidget(dl_frame, stretch=1)
+        self.dashboard_direct_status.setStyleSheet('color:#d1fae5; font-size:11px;')
+        hl.addWidget(self.dashboard_direct_status)
 
-        ref_frame = QFrame()
-        ref_frame.setObjectName('card')
-        ref_card = QVBoxLayout(ref_frame)
-        ref_card.setContentsMargins(16, 15, 16, 15)
-        ref_card.setSpacing(10)
-        ref_title = QLabel('2. PLAYLIST DE REFERÊNCIA → COLEÇÃO FLAC')
-        ref_title.setStyleSheet('font-size:13px;font-weight:800;color:#80dfd5;')
-        ref_card.addWidget(ref_title)
+        lbl_ref = QLabel('<b>2. Playlist usada como referência FLAC</b> — Spotify (lê só nomes, reaproveita FLACs locais/Jellyfin e busca no Lidarr):')
+        lbl_ref.setWordWrap(True)
+        hl.addWidget(lbl_ref)
+        ref_row = QHBoxLayout()
         self.ref_playlist_quick = QLineEdit()
-        self.ref_playlist_quick.setPlaceholderText('Cole aqui sua playlist Spotify usada como referência (https://open.spotify.com/playlist/...)')
+        self.ref_playlist_quick.setPlaceholderText('Cole aqui o link da playlist Spotify de referência...')
         self.ref_playlist_quick.returnPressed.connect(self.find_flac_from_quick)
-        ref_card.addWidget(self.ref_playlist_quick)
-        ref_btn_row = QHBoxLayout()
-        paste = QPushButton('◇ Analisar referência FLAC')
-        paste.setObjectName('primary')
+        ref_row.addWidget(self.ref_playlist_quick, stretch=1)
+        paste = QPushButton('◇ Analisar FLAC')
         paste.clicked.connect(self.find_flac_from_quick)
-        ref_btn_row.addWidget(paste)
-        add_sync = QPushButton('↻ Salvar na sincronização')
+        ref_row.addWidget(paste)
+        add_sync = QPushButton('↻ Sincronizar')
         add_sync.clicked.connect(self.sync_from_dashboard)
-        ref_btn_row.addWidget(add_sync)
-        ref_card.addLayout(ref_btn_row)
-        ref_guide = QLabel(
-            '• Use quando quiser montar uma playlist FLAC usando uma lista do Spotify como referência.\n'
-            '• NÃO baixa MP3/M4A: lê só os nomes, reaproveita FLACs do seu PC/Jellyfin e busca os álbuns faltantes em FLAC via Lidarr.'
-        )
-        ref_guide.setWordWrap(True)
-        ref_guide.setObjectName('sub')
-        ref_card.addWidget(ref_guide)
-        two_cols.addWidget(ref_frame, stretch=1)
+        ref_row.addWidget(add_sync)
+        hl.addLayout(ref_row)
 
-        layout.addLayout(two_cols)
+        layout.addWidget(hero)
+
+        # 2x2 Shelf: "Onde baixar cada formato"
+        shelf_title = QLabel('Onde baixar cada formato')
+        shelf_title.setStyleSheet('font-size:15px;font-weight:800;color:#ffffff;')
+        layout.addWidget(shelf_title)
+        shelf = QGridLayout()
+        shelf.setSpacing(10)
+        mix_cards = [
+            ('TIDAL FLAC', 'Requer Token TIDAL • 16/24-bit Lossless', '#1d3b53', self.tidal_login),
+            ('Spotify HQ', 'Sem login • M4A / Opus / MP3 320k', '#1b4332', lambda: self._switch(TAB_DOWNLOADS)),
+            ('Bandcamp / YT', 'yt-dlp 4x fragmentos • Metadados + capa', '#4a2c1d', lambda: self._switch(TAB_DOWNLOADS)),
+            ('Ref. → FLAC', 'Playlist como guia • Lidarr + Prowlarr', '#1f3a3d', lambda: self._switch(TAB_FLAC_REF)),
+        ]
+        for idx, (title_txt, sub_txt, bg_hex, action_fn) in enumerate(mix_cards):
+            mcard = QFrame()
+            mcard.setObjectName('card')
+            mcard.setMinimumWidth(0)
+            ml = QVBoxLayout(mcard)
+            ml.setContentsMargins(10, 10, 10, 10)
+            ml.setSpacing(6)
+            art = QLabel(title_txt.split()[0])
+            art.setAlignment(Qt.AlignCenter)
+            art.setFixedHeight(48)
+            art.setStyleSheet(f'background:{bg_hex}; border-radius:8px; font-size:14px; font-weight:800; color:#ffffff;')
+            ml.addWidget(art)
+            lbl_t = QLabel(title_txt)
+            lbl_t.setStyleSheet('font-weight:700; color:#ffffff;')
+            ml.addWidget(lbl_t)
+            lbl_s = QLabel(sub_txt)
+            lbl_s.setObjectName('sub')
+            lbl_s.setWordWrap(True)
+            ml.addWidget(lbl_s)
+            open_b = QPushButton('Abrir')
+            open_b.setObjectName('chip')
+            open_b.setMinimumWidth(0)
+            open_b.clicked.connect(action_fn)
+            ml.addWidget(open_b)
+            shelf.addWidget(mcard, idx // 2, idx % 2)
+        layout.addLayout(shelf)
 
         services = QHBoxLayout()
+        services.setSpacing(10)
         self.dashboard_services = {}
         for key, name in [('lidarr','LIDARR'), ('prowlarr','PROWLARR'), ('qbit','qBITTORRENT')]:
             frame = QFrame()
             frame.setObjectName('card')
+            frame.setMinimumWidth(0)
             inner = QVBoxLayout(frame)
             inner.addWidget(QLabel(name))
             state = QLabel('Não verificado')
             state.setObjectName('statvalue')
-            state.setStyleSheet('font-size:17px; font-weight:750; color:#98a5be')
+            state.setStyleSheet('font-size:16px; font-weight:750; color:#98a5be')
             inner.addWidget(state)
             detail = QLabel('Configure na aba Configurações')
             detail.setObjectName('sub')
@@ -685,12 +1432,17 @@ class MainWindow(QMainWindow):
             self.dashboard_services[key] = (state, detail)
         layout.addLayout(services)
 
-        cards = QHBoxLayout()
+        cards = QGridLayout()
+        cards.setSpacing(10)
         self.dashboard_stats = {}
-        for key, title in [('artists','Artistas'),('albums','Álbuns'),('missing','Álbuns sem faixas'),
-                           ('lidarr_queue','Fila Lidarr'),('indexers','Indexadores'),('qbit_active','Transferências')]:
+        stat_defs = [
+            ('artists', 'Artistas'), ('albums', 'Álbuns'), ('missing', 'Álbuns sem faixas'),
+            ('lidarr_queue', 'Fila Lidarr'), ('indexers', 'Indexadores'), ('qbit_active', 'Transferências'),
+        ]
+        for idx, (key, title) in enumerate(stat_defs):
             panel = QFrame()
             panel.setObjectName('card')
+            panel.setMinimumWidth(0)
             inner = QVBoxLayout(panel)
             value = QLabel('—')
             value.setObjectName('statvalue')
@@ -699,22 +1451,19 @@ class MainWindow(QMainWindow):
             label.setWordWrap(True)
             label.setObjectName('statlabel')
             inner.addWidget(label)
-            cards.addWidget(panel, stretch=1)
+            cards.addWidget(panel, idx // 3, idx % 3)
             self.dashboard_stats[key] = value
         layout.addLayout(cards)
 
         controls = QHBoxLayout()
-        controls.addWidget(QLabel('Atualização automática'))
+        controls.setSpacing(8)
+        controls.addWidget(QLabel('Auto-atualizar servidores:'))
         self.dashboard_interval = QComboBox()
         for label, secs in [('Desativada',0),('30 segundos',30),('60 segundos',60),('2 minutos',120)]:
             self.dashboard_interval.addItem(label, secs)
         self.dashboard_interval.currentIndexChanged.connect(self._set_dashboard_interval)
         controls.addWidget(self.dashboard_interval)
         controls.addStretch()
-        for title, index in [('Downloads',TAB_DOWNLOADS),('Playlist Ref.',TAB_FLAC_REF),('Sincronização',TAB_SYNC),('Biblioteca',TAB_LIBRARY),('Lidarr',TAB_LIDARR),('Prowlarr',TAB_PROWLARR),('qBittorrent',TAB_QBIT),('Jellyfin',TAB_JELLYFIN),('Configurações',TAB_SETTINGS)]:
-            action = QPushButton(title)
-            action.clicked.connect(lambda _=False, idx=index: self._switch(idx))
-            controls.addWidget(action)
         layout.addLayout(controls)
 
         header = QHBoxLayout()
@@ -751,10 +1500,12 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(scroll)
 
     def _update_playlist_status(self):
-        if not hasattr(self,'dashboard_direct_status'):
-            return
-        running = ('1 em execução' if self.active is not None else 'nenhum em execução')
-        self.dashboard_direct_status.setText(f'Fila direta: {running} • {len(self.queue)} aguardando')
+        running = ('1 em execução' if self.active is not None else 'nenhuma ativa')
+        summary = f'Fila: {running} • {len(self.queue)} aguardando'
+        if hasattr(self, 'dashboard_direct_status'):
+            self.dashboard_direct_status.setText(summary)
+        if hasattr(self, 'right_queue_summary'):
+            self.right_queue_summary.setText(summary)
 
     def _set_dashboard_interval(self, *_):
         # During construction dashboard_timer is created after widgets; keep configuration safe.
@@ -892,22 +1643,27 @@ class MainWindow(QMainWindow):
         guide_row.addWidget(norm_info, stretch=1)
         guide.addLayout(guide_row)
 
-        ready_bar = QHBoxLayout()
+        folder_row = QHBoxLayout()
         self.dl_folder_label = QLabel(f'Destino: {self.base}')
         self.dl_folder_label.setObjectName('sub')
-        ready_bar.addWidget(self.dl_folder_label, stretch=1)
+        self.dl_folder_label.setWordWrap(True)
+        folder_row.addWidget(self.dl_folder_label, stretch=1)
+        folder_pick = QPushButton('Trocar pasta')
+        folder_pick.clicked.connect(self.pick_download_folder)
+        folder_row.addWidget(folder_pick)
+        folder_open = QPushButton('Abrir pasta')
+        folder_open.clicked.connect(self.open_folder)
+        folder_row.addWidget(folder_open)
+        guide.addLayout(folder_row)
+
+        ready_bar = QHBoxLayout()
         self.dl_tidal_label = QLabel('TIDAL: verificando...')
         self.dl_tidal_label.setObjectName('pill')
         ready_bar.addWidget(self.dl_tidal_label)
-        tidal_btn = QPushButton('Conectar TIDAL')
+        tidal_btn = QPushButton('Conectar / Token TIDAL')
         tidal_btn.clicked.connect(self.tidal_login)
         ready_bar.addWidget(tidal_btn)
-        folder_pick = QPushButton('Trocar pasta')
-        folder_pick.clicked.connect(self.pick_download_folder)
-        ready_bar.addWidget(folder_pick)
-        folder_open = QPushButton('Abrir pasta')
-        folder_open.clicked.connect(self.open_folder)
-        ready_bar.addWidget(folder_open)
+        ready_bar.addStretch()
         guide.addLayout(ready_bar)
 
         c = self._card(layout)
@@ -921,7 +1677,7 @@ class MainWindow(QMainWindow):
         self.links.setFixedHeight(78)
         c.addWidget(self.links)
         controls = QHBoxLayout()
-        controls.addWidget(QLabel('Qualidade FLAC (TIDAL):'))
+        controls.addWidget(QLabel('Qualidade FLAC:'))
         self.quality = QComboBox()
         self.quality.addItem('FLAC Hi-Res: até 24-bit / 192 kHz (MAX, com fallback CD)', 'max')
         self.quality.addItem('FLAC CD: 16-bit / 44,1 kHz (HIGH; mais compatível)', 'high')
@@ -933,7 +1689,7 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.download_btn)
         c.addLayout(controls)
         spot_row = QHBoxLayout()
-        spot_row.addWidget(QLabel('Músicas normais (Spotify / YT / SoundCloud):'))
+        spot_row.addWidget(QLabel('Qualidade Normais:'))
         self.spotify_quality = QComboBox()
         for key, (_, _, label) in SPOTIFY_QUALITIES.items():
             self.spotify_quality.addItem(label, key)
@@ -943,7 +1699,7 @@ class MainWindow(QMainWindow):
         spot_row.addWidget(self.spotify_quality, stretch=1)
         spot_row.addWidget(QLabel('Velocidade:'))
         self.download_threads = QComboBox()
-        self.download_threads.addItem('Rápido (8 conexões — padrão)', 8)
+        self.download_threads.addItem('Rápido (8 conexões)', 8)
         self.download_threads.addItem('Turbo (12 conexões)', 12)
         self.download_threads.addItem('Conservador (4 conexões)', 4)
         saved_threads = int(self.settings.value('downloadThreads', DEFAULT_THREADS))
@@ -1413,17 +2169,18 @@ class MainWindow(QMainWindow):
         hint.setWordWrap(True)
         hint.setObjectName('sub')
         layout.addWidget(hint)
-        buttons = QHBoxLayout()
+        buttons = QGridLayout()
+        buttons.setSpacing(8)
         sync = QPushButton('↻ Sincronizar indexadores com apps')
         sync.setObjectName('primary')
         sync.clicked.connect(self.sync_prowlarr)
-        buttons.addWidget(sync)
+        buttons.addWidget(sync, 0, 0, 1, 2)
         connect_lidarr = QPushButton('Vincular Lidarr')
         connect_lidarr.clicked.connect(self.connect_prowlarr_lidarr)
-        buttons.addWidget(connect_lidarr)
+        buttons.addWidget(connect_lidarr, 1, 0)
         test = QPushButton('Abrir Prowlarr ↗')
         test.clicked.connect(lambda: self._open_service(self.prowlarr_url.text(), 'Prowlarr'))
-        buttons.addWidget(test)
+        buttons.addWidget(test, 1, 1)
         layout.addLayout(buttons)
         from PySide6.QtWidgets import QTabWidget
         tabs = QTabWidget()
@@ -1593,17 +2350,18 @@ class MainWindow(QMainWindow):
         self.qbit_cat.addItem('music')
         addrow.addWidget(self.qbit_cat)
         panel.addLayout(addrow)
-        buttons = QHBoxLayout()
+        buttons = QGridLayout()
+        buttons.setSpacing(8)
         add = QPushButton('Adicionar link')
         add.setObjectName('primary')
         add.clicked.connect(self.add_qbit_link)
-        buttons.addWidget(add)
-        add_file = QPushButton('Abrir arquivo .torrent...')
+        buttons.addWidget(add, 0, 0)
+        add_file = QPushButton('Abrir .torrent...')
         add_file.clicked.connect(self.add_qbit_file)
-        buttons.addWidget(add_file)
+        buttons.addWidget(add_file, 0, 1)
         new_cat = QPushButton('Criar categoria')
         new_cat.clicked.connect(self.create_qbit_category)
-        buttons.addWidget(new_cat)
+        buttons.addWidget(new_cat, 0, 2)
         panel.addLayout(buttons)
         note = QLabel('Downloads iniciados pelo Lidarr devem ser enviados pelo próprio Lidarr para o qBittorrent, com categoria e importação configuradas no Lidarr. Adições manuais podem não ser importadas automaticamente.')
         note.setWordWrap(True)
@@ -1893,12 +2651,24 @@ class MainWindow(QMainWindow):
             pass
         self.album_cover.setPixmap(QPixmap())
         self.album_cover.setText('♪')
+        if hasattr(self, 'right_cover'):
+            self.right_cover.setPixmap(QPixmap())
+            self.right_cover.setText('♫')
         if cover_bytes and len(cover_bytes) < 15_000_000:
             pix = QPixmap()
             if pix.loadFromData(cover_bytes):
                 self.album_cover.setText('')
                 self.album_cover.setPixmap(pix.scaled(196, 196, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                if hasattr(self, 'right_cover'):
+                    self.right_cover.setText('')
+                    self.right_cover.setPixmap(pix.scaled(256, 200, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         self.file_details.setText(f'{title}\n\nArtista: {artist}\nÁlbum: {album}\n\nFormato: {fmt}\nQualidade: {quality}\n\n{path.name}')
+        if hasattr(self, 'right_track_title'):
+            self.right_track_title.setText(title)
+            self.right_track_meta.setText(f'{artist} • {album}\n{fmt} ({quality})')
+        if hasattr(self, 'bottom_title'):
+            self.bottom_title.setText(f'{title} — {artist}')
+            self.bottom_sub.setText(f'{fmt} • {quality}')
 
     def _make_settings(self):
         scroll = QScrollArea()
@@ -1916,7 +2686,7 @@ class MainWindow(QMainWindow):
         browse.clicked.connect(self.select_folder)
         out.addWidget(browse)
         box.addLayout(out)
-        self.covers = QCheckBox('Incorporar capa no FLAC e salvar cover.jpg quando disponível (TIDAL)')
+        self.covers = QCheckBox('Incorporar capa no FLAC + cover.jpg (TIDAL)')
         self.covers.setChecked(self.settings.value('covers', 'true') == 'true')
         box.addWidget(self.covers)
         save = QPushButton('Salvar configurações')
@@ -1925,7 +2695,7 @@ class MainWindow(QMainWindow):
         box.addWidget(save)
         acc = self._card(layout)
         acc.addWidget(QLabel('Contas e ferramentas'))
-        login = QPushButton('Conectar conta TIDAL (abrir terminal de login)')
+        login = QPushButton('Configurar Token / Conta TIDAL (FLAC)')
         login.clicked.connect(self.tidal_login)
         acc.addWidget(login)
         test = QPushButton('Verificar dependências instaladas')
@@ -2089,14 +2859,15 @@ class MainWindow(QMainWindow):
         desc.setWordWrap(True)
         desc.setObjectName('sub')
         layout.addWidget(desc)
-        controls=QHBoxLayout()
-        for caption, callback in [('Carregar biblioteca',self.load_jellyfin),
-                                  ('Criar playlist da análise FLAC',self.create_jellyfin_playlist),
-                                  ('Atualizar índice do servidor',self.refresh_jellyfin_library),
-                                  ('Abrir Jellyfin',self.open_jellyfin)]:
-            b=QPushButton(caption)
+        controls = QGridLayout()
+        controls.setSpacing(8)
+        for idx, (caption, callback) in enumerate([('Carregar biblioteca', self.load_jellyfin),
+                                                 ('Criar playlist da análise FLAC', self.create_jellyfin_playlist),
+                                                 ('Atualizar índice do servidor', self.refresh_jellyfin_library),
+                                                 ('Abrir Jellyfin', self.open_jellyfin)]):
+            b = QPushButton(caption)
             b.clicked.connect(callback)
-            controls.addWidget(b)
+            controls.addWidget(b, idx // 2, idx % 2)
         layout.addLayout(controls)
         self.jellyfin_info=QLabel('Conecte Jellyfin em Configurações e carregue a biblioteca.\nAs músicas precisam existir no Jellyfin para entrar em suas playlists.')
         self.jellyfin_info.setWordWrap(True)
@@ -2241,23 +3012,24 @@ class MainWindow(QMainWindow):
         self.flac_track_note.setObjectName('sub')
         layout.addWidget(self.flac_track_note)
 
-        actions = QHBoxLayout()
-        self.flac_search_btn = QPushButton('2. Buscar álbuns faltantes no Lidarr')
+        actions = QGridLayout()
+        actions.setSpacing(8)
+        self.flac_search_btn = QPushButton('2. Buscar álbuns no Lidarr')
         self.flac_search_btn.setObjectName('primary')
         self.flac_search_btn.clicked.connect(self.search_missing_flacs)
-        actions.addWidget(self.flac_search_btn)
+        actions.addWidget(self.flac_search_btn, 0, 0)
         self.flac_recheck_btn = QPushButton('↻ Reverificar FLAC')
         self.flac_recheck_btn.clicked.connect(self.recheck_flacs)
-        actions.addWidget(self.flac_recheck_btn)
+        actions.addWidget(self.flac_recheck_btn, 0, 1)
         self.flac_m3u_btn = QPushButton('Exportar .m3u8')
         self.flac_m3u_btn.clicked.connect(self.export_flac_playlist)
-        actions.addWidget(self.flac_m3u_btn)
+        actions.addWidget(self.flac_m3u_btn, 0, 2)
         mobile_btn = QPushButton('Exportar para celular')
         mobile_btn.clicked.connect(self.export_mobile_playlist)
-        actions.addWidget(mobile_btn)
+        actions.addWidget(mobile_btn, 1, 0)
         jelly_btn = QPushButton('Criar no Jellyfin')
         jelly_btn.clicked.connect(self.create_jellyfin_playlist)
-        actions.addWidget(jelly_btn)
+        actions.addWidget(jelly_btn, 1, 1)
         layout.addLayout(actions)
         info = QLabel('IMPORTANTE: cada busca é por álbum completo, não por faixa. Sem artistas/álbuns cadastrados no Lidarr, será indicado “Não catalogada”. A busca não garante FLAC nem disponibilidade. Verificar codec/16-24 bits não comprova a origem lossless: conversões artificiais ainda exigem auditoria especializada.')
         info.setWordWrap(True)
@@ -2510,25 +3282,24 @@ class MainWindow(QMainWindow):
         self.sync_table.itemSelectionChanged.connect(self.sync_select)
         self.sync_table.setMinimumHeight(200)
         layout.addWidget(self.sync_table)
-        row3=QHBoxLayout()
-        for text,handler in [('↻ Sincronizar selecionada',self.sync_run),
-                             ('Sincronizar todas',self.sync_run_all),
-                             ('Solicitar álbuns no Lidarr',self.sync_request_lidarr),
-                             ('Publicar Jellyfin',self.sync_publish_jellyfin)]:
-            btn=QPushButton(text)
+        sync_actions = QGridLayout()
+        sync_actions.setSpacing(8)
+        btn_defs = [
+            ('↻ Sincronizar selecionada', self.sync_run),
+            ('Sincronizar todas', self.sync_run_all),
+            ('Solicitar álbuns no Lidarr', self.sync_request_lidarr),
+            ('Publicar Jellyfin', self.sync_publish_jellyfin),
+            ('Exportar ausentes (.csv)', self.sync_export_missing),
+            ('Exportar para celular', self.sync_export_mobile),
+            ('Abrir playlist .m3u8', self.sync_open_file),
+            ('Salvar modo', self.sync_save_mode),
+            ('Remover do cadastro', self.sync_remove),
+        ]
+        for idx, (text, handler) in enumerate(btn_defs):
+            btn = QPushButton(text)
             btn.clicked.connect(handler)
-            row3.addWidget(btn)
-        layout.addLayout(row3)
-        row4=QHBoxLayout()
-        for text,handler in [('Exportar ausentes (.csv)',self.sync_export_missing),
-                             ('Exportar para celular',self.sync_export_mobile),
-                             ('Abrir playlist .m3u8',self.sync_open_file),
-                             ('Salvar modo',self.sync_save_mode),
-                             ('Remover do cadastro',self.sync_remove)]:
-            btn=QPushButton(text)
-            btn.clicked.connect(handler)
-            row4.addWidget(btn)
-        layout.addLayout(row4)
+            sync_actions.addWidget(btn, idx // 3, idx % 3)
+        layout.addLayout(sync_actions)
         self.sync_state=QLabel('Cadastre uma playlist para iniciar. Músicas existentes são reutilizadas; nenhuma faixa é apagada.')
         self.sync_state.setObjectName('sub')
         self.sync_state.setWordWrap(True)
@@ -2798,10 +3569,65 @@ class MainWindow(QMainWindow):
         # avoid blocking GUI; errors stay visible in status via existing helper
         self._thread_lidarr(lambda:self._sync_jellyfin_now(client,ident),ready,'Jellyfin')
 
-    def _switch(self, page: int):
+    def _switch(self, page: int, record: bool = True):
         self.stack.setCurrentIndex(page)
         for i, b in enumerate(self.nav):
             b.setChecked(i == page)
+        if record:
+            if self.nav_pos < len(self.nav_history) - 1:
+                self.nav_history = self.nav_history[:self.nav_pos + 1]
+            if not self.nav_history or self.nav_history[-1] != page:
+                self.nav_history.append(page)
+                self.nav_pos = len(self.nav_history) - 1
+        if hasattr(self, 'back_btn'):
+            self.back_btn.setEnabled(self.nav_pos > 0)
+            self.fwd_btn.setEnabled(self.nav_pos < len(self.nav_history) - 1)
+
+    def _nav_back(self):
+        if self.nav_pos > 0:
+            self.nav_pos -= 1
+            self._switch(self.nav_history[self.nav_pos], record=False)
+
+    def _nav_forward(self):
+        if self.nav_pos < len(self.nav_history) - 1:
+            self.nav_pos += 1
+            self._switch(self.nav_history[self.nav_pos], record=False)
+
+    def _omni_download(self):
+        raw = self.omni_input.text().strip()
+        if not raw:
+            self._switch(TAB_DOWNLOADS)
+            return
+        svc, reason = identify_url(raw)
+        if svc:
+            self.links.setPlainText(raw)
+            self._switch(TAB_DOWNLOADS)
+            self.add_jobs()
+            if not self.links.toPlainText().strip():
+                self.omni_input.clear()
+        else:
+            QMessageBox.warning(self, 'Link inválido', reason)
+
+    def _omni_ref(self):
+        raw = self.omni_input.text().strip()
+        if not raw:
+            self._switch(TAB_FLAC_REF)
+            return
+        self.ref_playlist_quick.setText(raw)
+        self.find_flac_from_quick()
+
+    def _filter_sidebar(self, group_key: str):
+        for k, btn in getattr(self, 'side_chip_btns', {}).items():
+            btn.setChecked(k == group_key)
+        for idx, btn in enumerate(self.nav):
+            grp = self.nav_groups.get(idx, 'all')
+            btn.setVisible(group_key == 'all' or grp in ('all', group_key))
+
+    def _filter_home_cards(self, group_key: str):
+        for k, btn in getattr(self, 'home_chips', {}).items():
+            btn.setChecked(k == group_key)
+        for tile, grp in getattr(self, 'home_tile_buttons', []):
+            tile.setVisible(group_key == 'all' or grp == group_key)
 
     def _refresh_deps(self):
         names = ('tiddl', 'spotdl', 'ffmpeg')
@@ -2813,21 +3639,34 @@ class MainWindow(QMainWindow):
             extras.append('streamrip')
         if not missing:
             extra_txt = f' (+ {", ".join(extras)})' if extras else ''
-            self.dep.setText(f'Pronto para baixar{extra_txt}')
+            self.dep.setText(f'Pronto{extra_txt}')
         else:
             self.dep.setText('Faltando: ' + ', '.join(missing))
-        tidal_ok = is_tidal_logged_in()
+        info = read_tidal_token_info()
+        tidal_ok = bool(info.get('connected'))
+        uid_cc = f"{info['user_id'] or '?'} • {info['country_code'] or '?'}" if tidal_ok else ''
         if hasattr(self, 'home_tidal_badge'):
-            self.home_tidal_badge.setText('TIDAL FLAC: Conectado ✓' if tidal_ok else 'TIDAL FLAC: Login pendente')
+            self.home_tidal_badge.setText('TIDAL FLAC: Conectado ✓' if tidal_ok else 'TIDAL FLAC: Token pendente')
         if hasattr(self, 'dl_tidal_label'):
-            self.dl_tidal_label.setText('TIDAL: Conectado ✓' if tidal_ok else 'TIDAL: Conecte sua conta para FLAC')
+            self.dl_tidal_label.setText('TIDAL: Conectado ✓' if tidal_ok else 'TIDAL: Conecte ou cole Token')
+        if hasattr(self, 'top_tidal_btn'):
+            self.top_tidal_btn.setText(f'🔑 TIDAL ({info["country_code"] or "OK"})' if tidal_ok else '🔑 Token TIDAL')
+        if hasattr(self, 'right_tidal_status'):
+            self.right_tidal_status.setText(
+                f'Conectado ({uid_cc})\nFLAC Lossless pronto.' if tidal_ok
+                else 'Sem token ativo.\nConecte pelo navegador ou cole seu Token TIDAL.'
+            )
         return missing
 
     def _sync_folder_labels(self):
         if hasattr(self, 'home_folder_badge'):
-            self.home_folder_badge.setText(f'Pasta de músicas: {self.base}')
+            self.home_folder_badge.setText(f'Pasta automática: {self.base}  •  Velocidade: {self._current_threads()} conexões')
         if hasattr(self, 'dl_folder_label'):
             self.dl_folder_label.setText(f'Destino: {self.base}')
+        if hasattr(self, 'bottom_sub') and self.active is None:
+            self.bottom_sub.setText(f'Destino: {self.base}')
+        if hasattr(self, 'bottom_speed_pill'):
+            self.bottom_speed_pill.setText(f'{self._current_threads()} conexões')
 
     def choose_base(self) -> Path:
         raw = self.path_box.text().strip()
@@ -2879,6 +3718,9 @@ class MainWindow(QMainWindow):
             env.insert('PATH', prefix + (os.pathsep + current_path if current_path else ''))
         if svc == 'TIDAL':
             env.insert('TIDDL_PATH', str(app_data() / 'tiddl'))
+            custom_auth = get_tiddl_auth_client()
+            if custom_auth:
+                env.insert('TIDDL_AUTH', custom_auth)
         return env
 
     def make_tiddl_env(self) -> QProcessEnvironment:
@@ -2900,7 +3742,7 @@ class MainWindow(QMainWindow):
         )
         return major
 
-    def tidal_login(self):
+    def open_tidal_console_login(self):
         path = executable('tiddl')
         if not path:
             QMessageBox.warning(self, APP, 'tiddl não instalado. Execute o arquivo instalar.bat primeiro.')
@@ -2912,17 +3754,26 @@ class MainWindow(QMainWindow):
             env['TIDDL_PATH'] = str(app_data() / 'tiddl')
             env['PYTHONIOENCODING'] = 'utf-8'
             env['PYTHONUTF8'] = '1'
+            custom_auth = get_tiddl_auth_client()
+            if custom_auth:
+                env['TIDDL_AUTH'] = custom_auth
             if os.name == 'nt':
                 subprocess.Popen([path, 'auth', 'login'], env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
                 QMessageBox.information(
                     self, APP,
                     'Uma janela de terminal foi aberta para conectar sua conta TIDAL.\n\n'
-                    'Acesse o link exibido, autorize no navegador e clique em "Verificar dependências" ou inicie seus downloads FLAC.'
+                    'Acesse o link exibido, autorize no navegador e volte ao aplicativo.'
                 )
             else:
                 QMessageBox.information(self, APP, f'Execute no terminal:\nTIDDL_PATH={env["TIDDL_PATH"]} tiddl auth login')
         except Exception as exc:
             QMessageBox.warning(self, APP, f'Falha ao abrir o login: {exc}')
+
+    def tidal_login(self):
+        dlg = TidalTokenDialog(self)
+        dlg.tokenUpdated.connect(self._refresh_deps)
+        dlg.exec()
+        self._refresh_deps()
 
     def add_jobs(self):
         try:
@@ -3024,6 +3875,14 @@ class MainWindow(QMainWindow):
             self._status(row, 'Executando')
             self._update_playlist_status()
             self.progress.setRange(0, 0)
+            if hasattr(self, 'bottom_progress'):
+                self.bottom_progress.setRange(0, 0)
+                self.bottom_title.setText(f'Baixando ({svc})...')
+                self.bottom_sub.setText(url)
+                self.bottom_speed_pill.setText(f'{threads} conexões')
+            if hasattr(self, 'right_track_title'):
+                self.right_track_title.setText(f'Baixando via {svc}')
+                self.right_track_meta.setText(f'Motor: {bin_name}\nDestino: {folder}')
             self._log(f'\n▶ {svc} ({bin_name}): {url}\n  Destino: {folder}')
             if svc == 'TIDAL' and not is_tidal_logged_in():
                 self._log('  Aviso: nenhuma sessão TIDAL ativa encontrada. Se falhar, clique em "Conectar TIDAL".')
@@ -3062,6 +3921,12 @@ class MainWindow(QMainWindow):
                 try:
                     title, fmt, qual, _ = flac_audit(f)
                     self._log(f'  ✓ {fmt}: {title} ({qual})')
+                    if hasattr(self, 'right_track_title'):
+                        self.right_track_title.setText(f'{title}')
+                        self.right_track_meta.setText(f'{svc} • {fmt}\n{qual}')
+                    if hasattr(self, 'bottom_title'):
+                        self.bottom_title.setText(f'Concluído: {title}')
+                        self.bottom_sub.setText(f'{fmt} • {qual}')
                 except Exception:
                     pass
             self._refresh_deps()
@@ -3072,6 +3937,11 @@ class MainWindow(QMainWindow):
         self._update_playlist_status()
         self.progress.setRange(0, 100)
         self.progress.setValue(100 if exit_code == 0 else 0)
+        if hasattr(self, 'bottom_progress'):
+            self.bottom_progress.setRange(0, 100)
+            self.bottom_progress.setValue(100 if exit_code == 0 else 0)
+            if exit_code != 0:
+                self.bottom_title.setText(f'Falha no download (código {exit_code})')
         self._start_next()
 
     def cancel(self):

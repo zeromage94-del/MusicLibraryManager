@@ -134,6 +134,80 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                 (cfg_dir / 'tiddl.json').write_text(json.dumps({'auth': {'token': 'abc123'}}), encoding='utf-8')
                 self.assertTrue(mlm_app.is_tidal_logged_in(cfg_dir))
 
+    def test_tidal_token_parse_save_validate_and_clear(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        raw_parsed = mlm_app.parse_tidal_token_payload('Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.testtoken')
+        self.assertEqual(raw_parsed['token'], 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.testtoken')
+
+        json_parsed = mlm_app.parse_tidal_token_payload(json.dumps({
+            'auth': {'token': 'tok_v2', 'refresh_token': 'ref_v2', 'user_id': '99', 'country_code': 'br'}
+        }))
+        self.assertEqual((json_parsed['token'], json_parsed['refresh_token'], json_parsed['country_code']), ('tok_v2', 'ref_v2', 'BR'))
+
+        with self.assertRaises(ValueError):
+            mlm_app.parse_tidal_token_payload('short')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / 'tiddl'
+            music_dir = Path(tmp) / 'TIDAL'
+            saved = mlm_app.save_tidal_token(
+                cfg_dir, music_dir,
+                'Bearer tok_abc1234567890', 'ref_xyz', '777', 'BR',
+                quality='max', covers=True, threads=8,
+            )
+            self.assertEqual(saved['token'], 'tok_abc1234567890')
+            self.assertEqual(saved['country_code'], 'BR')
+            v2 = json.loads((cfg_dir / 'tiddl.json').read_text(encoding='utf-8'))
+            v3 = json.loads((cfg_dir / 'auth.json').read_text(encoding='utf-8'))
+            self.assertEqual(v2['auth']['token'], 'tok_abc1234567890')
+            self.assertEqual(v3['token'], 'tok_abc1234567890')
+            self.assertEqual(v2['download']['threads'], 8)
+            info = mlm_app.read_tidal_token_info(cfg_dir)
+            self.assertTrue(info['connected'])
+            self.assertEqual(info['user_id'], '777')
+
+            with patch.object(Path, 'home', return_value=Path(tmp)):
+                mlm_app.clear_tidal_token(cfg_dir)
+                self.assertFalse(mlm_app.is_tidal_logged_in(cfg_dir))
+
+        class SessionHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                if self.headers.get('Authorization') == 'Bearer valid-tok-1234567890':
+                    body = json.dumps({'sessionId': 's1', 'userId': 12345, 'countryCode': 'BR'}).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(401)
+                    self.end_headers()
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), SessionHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            real_urlopen = mlm_app.urlopen
+            def fake_urlopen(req, timeout=10):
+                req.full_url = f'http://127.0.0.1:{srv.server_port}/v1/sessions'
+                return real_urlopen(req, timeout=timeout)
+
+            with patch.object(mlm_app, 'urlopen', side_effect=fake_urlopen):
+                res = mlm_app.validate_tidal_access_token('valid-tok-1234567890')
+                self.assertEqual(res['user_id'], '12345')
+                self.assertEqual(res['country_code'], 'BR')
+                with self.assertRaises(ValueError):
+                    mlm_app.validate_tidal_access_token('bad-tok-1234567890')
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
     def test_download_policy_and_flac_audit(self):
         tidal_track = 'https://tidal.com/track/103805726'
         spotify_track = 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC'
