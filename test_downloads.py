@@ -446,6 +446,68 @@ class DownloadConfigAndCliTests(unittest.TestCase):
             mlm_app.clear_download_history(hist_path)
             self.assertEqual(mlm_app.load_download_history(hist_path), [])
 
+    def test_audio_engine_spectral_lrc_progress_cache_and_isrc(self):
+        import audio_engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sr = 44100
+            t = np.linspace(0, 1.5, int(sr * 1.5), endpoint=False)
+            # Genuine wide-spectrum signal (5 kHz + 20.5 kHz) vs low-pass upscaled signal (5 kHz only)
+            sig_full = 0.25 * np.sin(2 * np.pi * 5000 * t) + 0.15 * np.sin(2 * np.pi * 20500 * t)
+            sig_cut = 0.25 * np.sin(2 * np.pi * 5000 * t)
+            f_full = root / 'full.flac'
+            f_cut = root / 'upscale.flac'
+            sf.write(str(f_full), sig_full, sr, subtype='PCM_16', format='FLAC')
+            sf.write(str(f_cut), sig_cut, sr, subtype='PCM_16', format='FLAC')
+
+            res_full = audio_engine.spectral_lossless_check(f_full)
+            res_cut = audio_engine.spectral_lossless_check(f_cut)
+            self.assertIn('Lossless Genuíno', res_full['verdict'])
+            self.assertIn('Upscale', res_cut['verdict'])
+
+            tags = FLAC(f_full)
+            tags['LYRICS'] = ['[00:01.00] Linha de teste']
+            tags.save()
+            lrc = audio_engine.extract_lyrics_to_lrc(f_full)
+            self.assertIsNotNone(lrc)
+            self.assertIn('Linha de teste', lrc.read_text(encoding='utf-8'))
+
+            # Progress parsing
+            p1 = audio_engine.parse_progress_line('[download] Downloading item 12 of 50')
+            self.assertEqual((p1['item_cur'], p1['item_tot']), (12, 50))
+            p2 = audio_engine.parse_progress_line('[download]  48.5% of 10.00MiB at  4.20MiB/s ETA 00:01')
+            self.assertEqual((p2['pct'], p2['speed']), (48, '4.20MiB/s'))
+            p3 = audio_engine.parse_progress_line("INFO 'Lisztomania' • 88.55 Mbps • 26.49 MB")
+            self.assertEqual((p3['track'], p3['speed']), ('Lisztomania', '88.55 Mbps'))
+
+            # Cache & mobile copy
+            cache = audio_engine.DownloadCache(root / 'cache.json')
+            cache.put('TIDAL:https://tidal.com/track/1', f_full)
+            self.assertEqual(cache.has_valid('TIDAL:https://tidal.com/track/1'), f_full)
+
+            with tempfile.TemporaryDirectory() as tmp2:
+                dev = Path(tmp2)
+                copied, skipped = audio_engine.copy_folder_to_device(root, dev)
+                self.assertEqual((copied, skipped), (2, 0))
+                copied2, skipped2 = audio_engine.copy_folder_to_device(root, dev)
+                self.assertEqual((copied2, skipped2), (0, 2))
+
+            # Rename preset numbered
+            spot_num = mlm_app.build_spotdl_download_args('https://open.spotify.com/playlist/123', rename_preset='flat_numbered')
+            self.assertEqual(spot_num[spot_num.index('--output') + 1], '{list-position} - {artists} - {title}.{output-ext}')
+
+            # Mocked Spotify -> TIDAL ISRC matching
+            with patch.object(audio_engine, '_tidal_get_json', return_value={
+                'items': [{'id': 987654, 'title': 'Track X', 'artist': {'name': 'Artist Y'}, 'duration': 200, 'isrc': 'US12345', 'audioQuality': 'HI_RES_LOSSLESS'}]
+            }):
+                upgraded, cnt = audio_engine.match_tracks_to_tidal_flac(
+                    [{'title': 'Track X', 'artist': 'Artist Y', 'duration_s': 200, 'isrc': 'US12345', 'url': 'https://open.spotify.com/track/abc'}],
+                    'tok', 'BR'
+                )
+                self.assertEqual(cnt, 1)
+                self.assertEqual(upgraded[0]['url'], 'https://tidal.com/track/987654')
+
 
 if __name__ == '__main__':
     unittest.main()

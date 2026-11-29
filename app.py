@@ -15,15 +15,27 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QUrl, QThread, Signal
+from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl, QThread, Signal
 from PySide6.QtGui import QDesktopServices
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QStackedWidget, QTableWidget, QTableWidgetItem,
+    QProgressBar, QPushButton, QSlider, QStackedWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QHeaderView, QScrollArea, QAbstractItemView,
 )
 
+from audio_engine import (
+    DownloadCache,
+    apply_replaygain,
+    copy_folder_to_device,
+    export_compact_copy,
+    extract_lyrics_to_lrc,
+    fetch_playlist_preview,
+    match_tracks_to_tidal_flac,
+    parse_progress_line,
+    spectral_lossless_check,
+)
 from playlist_api import can_submit_url
 
 APP = 'Music Library Manager'
@@ -37,6 +49,12 @@ SPOTIFY_QUALITIES = {
     'm4a_raw': ('m4a', 'disable', 'M4A / AAC Original (máxima qualidade sem recodificar)'),
     'opus_raw': ('opus', 'disable', 'Opus Original (máxima eficiência do YouTube Music)'),
     'mp3_320': ('mp3', '320k', 'MP3 320 kbps (compatível com qualquer aparelho)'),
+}
+
+RENAME_PRESETS = {
+    'flat_artist': 'Artista - Título (pasta única p/ celular)',
+    'flat_numbered': '01 - Artista - Título (preservar ordem da playlist)',
+    'organized': 'Artista / Álbum / 01 - Título (biblioteca no PC)',
 }
 
 TAB_DOWNLOADS = 0
@@ -268,6 +286,72 @@ def tidal_poll_device_token(device_code: str, custom_auth: str = '', timeout: in
         raise ValueError(err.get('error_description') or err.get('error') or f'TIDAL OAuth HTTP {exc.code}') from exc
     except (URLError, TimeoutError, OSError) as exc:
         raise ValueError(f'Erro de conexão durante autorização TIDAL: {exc}') from exc
+
+
+def tidal_refresh_token(refresh_token: str, custom_auth: str = '', timeout: int = 12) -> dict:
+    """Refresh an expiring TIDAL OAuth2 access token using refresh_token."""
+    cid, csec = _tidal_oauth_credentials(custom_auth)
+    basic = base64.b64encode(f'{cid}:{csec}'.encode('utf-8')).decode('ascii')
+    body = urlencode({
+        'client_id': cid,
+        'refresh_token': refresh_token.strip(),
+        'grant_type': 'refresh_token',
+        'scope': 'r_usr+w_usr+w_sub',
+    }).encode('utf-8')
+    req = Request(
+        'https://auth.tidal.com/v1/oauth2/token',
+        data=body,
+        headers={
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Accept': 'application/json',
+            'Authorization': f'Basic {basic}',
+        },
+        method='POST',
+    )
+    with urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8', 'replace'))
+
+
+def refresh_tidal_token_if_needed(config_dir: Path | None = None, music_dir: Path | None = None) -> dict:
+    """Silently refresh TIDAL token if <24h remain and refresh_token is available."""
+    info = read_tidal_token_info(config_dir)
+    if not info.get('connected'):
+        return info
+    exp = int(info.get('expires') or 0)
+    ref = str(info.get('refresh_token') or '').strip()
+    if exp > 0 and ref and (exp - int(time.time())) < 86400:
+        try:
+            tok = tidal_refresh_token(ref)
+            if tok.get('access_token'):
+                new_exp = int(time.time()) + int(tok.get('expires_in') or 3600)
+                save_tidal_token(
+                    config_dir or (app_data() / 'tiddl'),
+                    music_dir or (Path.home() / 'Music' / 'Music Library Manager'),
+                    str(tok['access_token']),
+                    str(tok.get('refresh_token') or ref),
+                    info.get('user_id') or '',
+                    info.get('country_code') or 'BR',
+                    new_exp,
+                )
+                return read_tidal_token_info(config_dir)
+        except Exception:
+            pass
+    return info
+
+
+def token_expiry_summary(info: dict) -> tuple[str, bool]:
+    """Return (short_label, is_expiring_soon) for a TIDAL token info dict."""
+    exp = int(info.get('expires') or 0)
+    if exp <= 0:
+        return 'ativo', False
+    rem = exp - int(time.time())
+    if rem <= 0:
+        return 'expirado', True
+    if rem < 86400:
+        hrs = max(1, rem // 3600)
+        return f'expira em {hrs}h', True
+    days = rem // 86400
+    return f'{days}d restantes', False
 
 
 def save_tidal_token(config_dir: Path, music_dir: Path, access_token: str, refresh_token: str = '',
@@ -514,7 +598,7 @@ def flatten_audio_batch(staging_dir: Path, target_dir: Path) -> tuple[list[Path]
 
 def write_tiddl_config(config_dir: Path, music_dir: Path, quality: str, covers: bool,
                        major: int | None = None, threads: int = DEFAULT_THREADS,
-                       flat_mode: bool = False) -> None:
+                       flat_mode: bool = False, rename_preset: str = '') -> None:
     """Write an isolated, app-specific tiddl config (v3 config.toml or v2 tiddl.json)."""
     config_dir.mkdir(parents=True, exist_ok=True)
     music_dir.mkdir(parents=True, exist_ok=True)
@@ -522,6 +606,7 @@ def write_tiddl_config(config_dir: Path, music_dir: Path, quality: str, covers: 
         major = detect_tiddl_major()
     threads = max(1, min(int(threads or DEFAULT_THREADS), 16))
     cli_quality = tiddl_quality_arg(quality, major)
+    preset = rename_preset or ('flat_numbered' if flat_mode else 'organized')
     if major < 3:
         json_path = config_dir / 'tiddl.json'
         existing: dict = {}
@@ -533,21 +618,27 @@ def write_tiddl_config(config_dir: Path, music_dir: Path, quality: str, covers: 
             except Exception:
                 existing = {}
         # Use {artist} instead of {album_artist} so single tracks never format a leading '/' (C:\ on Windows).
-        tpl = (
-            {
+        if preset == 'flat_artist':
+            tpl = {
+                'track': '{artist} - {title}',
+                'video': '{artist} - {title}',
+                'album': '{artist} - {title}',
+                'playlist': '{artist} - {title}',
+            }
+        elif preset == 'flat_numbered' or flat_mode:
+            tpl = {
                 'track': '{artist} - {title}',
                 'video': '{artist} - {title}',
                 'album': '{number:02d}. {artist} - {title}',
                 'playlist': '{playlist_number:02d}. {artist} - {title}',
             }
-            if flat_mode
-            else {
+        else:
+            tpl = {
                 'track': '{artist}/{album}/{number:02d}. {title}',
                 'video': '{artist} - {title}',
                 'album': '{artist}/{album}/{number:02d}. {title}',
                 'playlist': '{playlist}/{playlist_number:02d}. {artist} - {title}',
             }
-        )
         payload = {
             'template': tpl,
             'download': {
@@ -652,11 +743,18 @@ def build_tiddl_download_args(url: str, quality: str, music_dir: Path, major: in
 
 
 def build_spotdl_download_args(url: str, quality_key: str = 'm4a_raw', ffmpeg_path: str | None = None,
-                               threads: int = DEFAULT_THREADS, flat_mode: bool = False) -> list[str]:
+                               threads: int = DEFAULT_THREADS, flat_mode: bool = False,
+                               rename_preset: str = '') -> list[str]:
     """Build high-speed, multi-source spotDL CLI arguments (embeds metadata + cover; never transcodes to FLAC)."""
     fmt, bitrate, _ = SPOTIFY_QUALITIES.get(quality_key, SPOTIFY_QUALITIES['m4a_raw'])
     threads = max(1, min(int(threads or DEFAULT_THREADS), 16))
-    out_tpl = '{artists} - {title}.{output-ext}' if flat_mode else '{artist}/{album}/{track-number} - {title}.{output-ext}'
+    preset = rename_preset or ('flat_artist' if flat_mode else 'organized')
+    if preset == 'flat_numbered':
+        out_tpl = '{list-position} - {artists} - {title}.{output-ext}'
+    elif preset == 'flat_artist' or flat_mode:
+        out_tpl = '{artists} - {title}.{output-ext}'
+    else:
+        out_tpl = '{artist}/{album}/{track-number} - {title}.{output-ext}'
     args = [
         'download', url,
         '--audio', 'youtube-music', 'bandcamp', 'soundcloud', 'youtube',
@@ -674,13 +772,16 @@ def build_spotdl_download_args(url: str, quality_key: str = 'm4a_raw', ffmpeg_pa
 
 
 def build_ytdlp_download_args(url: str, svc: str, quality_key: str = 'm4a_raw',
-                              ffmpeg_path: str | None = None, flat_mode: bool = False) -> list[str]:
+                              ffmpeg_path: str | None = None, flat_mode: bool = False,
+                              rename_preset: str = '') -> list[str]:
     """Build high-speed yt-dlp CLI arguments with embedded metadata + JPG cover art."""
-    out_tpl = (
-        '%(artist,uploader)s - %(title)s.%(ext)s'
-        if flat_mode
-        else '%(uploader,artist)s/%(album,playlist_title)s/%(playlist_index,track_number)02d - %(title)s.%(ext)s'
-    )
+    preset = rename_preset or ('flat_artist' if flat_mode else 'organized')
+    if preset == 'flat_numbered':
+        out_tpl = '%(playlist_index,track_number)02d - %(artist,uploader)s - %(title)s.%(ext)s'
+    elif preset == 'flat_artist' or flat_mode:
+        out_tpl = '%(artist,uploader)s - %(title)s.%(ext)s'
+    else:
+        out_tpl = '%(uploader,artist)s/%(album,playlist_title)s/%(playlist_index,track_number)02d - %(title)s.%(ext)s'
     args = [
         '--yes-playlist',
         '--ignore-errors',
@@ -1226,11 +1327,175 @@ class TidalTokenDialog(QDialog):
         super().closeEvent(event)
 
 
+class PlaylistPreviewDialog(QDialog):
+    """Preview playlist/album tracks, select individual songs, and optionally match Spotify -> TIDAL FLAC."""
+
+    def __init__(self, host: 'MainWindow', url: str):
+        super().__init__(host)
+        self.host = host
+        self.url = url
+        self.tracks: list[dict] = []
+        self._workers: set[BgWorker] = set()
+        self.selected_urls: list[str] = []
+        self.setWindowTitle('Pré-visualizar & Selecionar Faixas')
+        self.resize(760, 520)
+        self._build()
+        self._load_preview()
+
+    def _build(self):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        self.header_lbl = QLabel('Carregando faixas...')
+        self.header_lbl.setStyleSheet('font-size:15px; font-weight:800;')
+        self.header_lbl.setWordWrap(True)
+        layout.addWidget(self.header_lbl)
+
+        bar = QHBoxLayout()
+        self.filter_input = QLineEdit()
+        self.filter_input.setPlaceholderText('Filtrar por título ou artista...')
+        self.filter_input.textChanged.connect(self._apply_filter)
+        bar.addWidget(self.filter_input, stretch=1)
+        b_all = QPushButton('Todas')
+        b_all.setObjectName('chip')
+        b_all.clicked.connect(lambda: self._set_all_checked(True))
+        b_none = QPushButton('Nenhuma')
+        b_none.setObjectName('chip')
+        b_none.clicked.connect(lambda: self._set_all_checked(False))
+        self.match_tidal_btn = QPushButton('💎 Converter Spotify → TIDAL FLAC (ISRC)')
+        self.match_tidal_btn.clicked.connect(self._match_tidal_flac)
+        bar.addWidget(b_all)
+        bar.addWidget(b_none)
+        bar.addWidget(self.match_tidal_btn)
+        layout.addLayout(bar)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(['✓', 'Faixa', 'Artista', 'Álbum', 'Qualidade / Fonte'])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        layout.addWidget(self.table, stretch=1)
+
+        foot = QHBoxLayout()
+        self.status_lbl = QLabel('')
+        self.status_lbl.setObjectName('sub')
+        foot.addWidget(self.status_lbl, stretch=1)
+        b_cancel = QPushButton('Cancelar')
+        b_cancel.clicked.connect(self.reject)
+        self.dl_sel_btn = QPushButton('⬇ Baixar Selecionadas')
+        self.dl_sel_btn.setObjectName('primary')
+        self.dl_sel_btn.setEnabled(False)
+        self.dl_sel_btn.clicked.connect(self._confirm)
+        foot.addWidget(b_cancel)
+        foot.addWidget(self.dl_sel_btn)
+        layout.addLayout(foot)
+
+    def _run_bg(self, fn, on_done):
+        job = BgWorker(fn, self)
+        self._workers.add(job)
+        job.done.connect(on_done)
+        job.finished.connect(lambda: (self._workers.discard(job), job.deleteLater()))
+        job.start()
+
+    def _load_preview(self):
+        info = read_tidal_token_info()
+        tok = info.get('token') or ''
+        cc = info.get('country_code') or 'BR'
+        spot = executable('spotdl')
+        ytd = executable('yt-dlp')
+
+        def task():
+            return fetch_playlist_preview(self.url, tidal_token=tok, country_code=cc, spotdl_bin=spot, ytdlp_bin=ytd)
+
+        def done(data, err):
+            if err or not data:
+                self.header_lbl.setText('Não foi possível carregar pré-visualização')
+                self.status_lbl.setText(str(err))
+                return
+            self.tracks = data.get('tracks') or []
+            src = data.get('source') or ''
+            self.header_lbl.setText(f'{data.get("title") or src} • {len(self.tracks)} faixa(s)')
+            self.match_tidal_btn.setVisible(src == 'Spotify' and bool(tok))
+            self._populate()
+            self.dl_sel_btn.setEnabled(bool(self.tracks))
+
+        self._run_bg(task, done)
+
+    def _populate(self):
+        self.table.setRowCount(0)
+        for tr in self.tracks:
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            chk.setCheckState(Qt.Checked)
+            chk.setData(Qt.UserRole, tr)
+            self.table.setItem(r, 0, chk)
+            self.table.setItem(r, 1, QTableWidgetItem(str(tr.get('title') or '')))
+            self.table.setItem(r, 2, QTableWidgetItem(str(tr.get('artist') or '')))
+            self.table.setItem(r, 3, QTableWidgetItem(str(tr.get('album') or '')))
+            self.table.setItem(r, 4, QTableWidgetItem(str(tr.get('quality') or '')))
+
+    def _apply_filter(self, txt: str):
+        q = txt.strip().lower()
+        for r in range(self.table.rowCount()):
+            t = (self.table.item(r, 1).text() + ' ' + self.table.item(r, 2).text()).lower()
+            self.table.setRowHidden(r, bool(q and q not in t))
+
+    def _set_all_checked(self, checked: bool):
+        state = Qt.Checked if checked else Qt.Unchecked
+        for r in range(self.table.rowCount()):
+            if not self.table.isRowHidden(r):
+                self.table.item(r, 0).setCheckState(state)
+
+    def _match_tidal_flac(self):
+        info = read_tidal_token_info()
+        tok = info.get('token') or ''
+        cc = info.get('country_code') or 'BR'
+        if not tok:
+            QMessageBox.warning(self, APP, 'Configure o Token TIDAL primeiro.')
+            return
+        self.match_tidal_btn.setEnabled(False)
+        self.status_lbl.setText('Buscando equivalentes FLAC no TIDAL por ISRC/título...')
+
+        def task():
+            return match_tracks_to_tidal_flac(self.tracks, tok, cc)
+
+        def done(res, err):
+            self.match_tidal_btn.setEnabled(True)
+            if err or not res:
+                self.status_lbl.setText('Erro na busca TIDAL: ' + str(err))
+                return
+            self.tracks, matched = res
+            self._populate()
+            self.status_lbl.setText(f'{matched} de {len(self.tracks)} faixa(s) convertida(s) para TIDAL FLAC!')
+
+        self._run_bg(task, done)
+
+    def _confirm(self):
+        urls: list[str] = []
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 0)
+            if it and it.checkState() == Qt.Checked:
+                tr = it.data(Qt.UserRole) or {}
+                u = str(tr.get('url') or '').strip()
+                if u:
+                    urls.append(u)
+        self.selected_urls = list(dict.fromkeys(urls))
+        if not self.selected_urls:
+            QMessageBox.information(self, APP, 'Selecione ao menos uma faixa.')
+            return
+        self.accept()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle('Music Library Manager v0.7 — TIDAL FLAC & Spotify Downloader')
-        self.resize(1300, 840)
+        self.resize(1320, 860)
         self.setMinimumSize(980, 680)
         self.settings = QSettings('LocalDesktop', APP_ID)
         default_base = Path.home() / 'Music' / 'Music Library Manager'
@@ -1243,18 +1508,36 @@ class MainWindow(QMainWindow):
             self.settings.setValue('output', str(self.base))
 
         self.queue: list[tuple] = []
+        self.active_jobs: dict[int, dict] = {}
+        self.bg_workers: set[BgWorker] = set()
+        self.download_cache = DownloadCache(app_data() / 'download_cache.json')
         self.last_download_dir: Path | None = None
         self.nav_history: list[int] = [TAB_DOWNLOADS]
         self.nav_pos: int = 0
-        self.active: QProcess | None = None
-        self.active_row: int = 0
-        self.active_job_info = None
         self.shutting_down = False
         self.scan_rows: list[tuple[str, str, str, str, str, str, str]] = []
+
+        # Integrated audio player
+        self.audio_output = QAudioOutput(self)
+        self.audio_output.setVolume(0.85)
+        self.player = QMediaPlayer(self)
+        self.player.setAudioOutput(self.audio_output)
 
         self._build()
         self._refresh_deps()
         self.refresh_history()
+
+    @property
+    def active(self) -> QProcess | None:
+        """Backward-compatible accessor returning first active QProcess or None."""
+        for job in self.active_jobs.values():
+            return job.get('proc')
+        return None
+
+    @active.setter
+    def active(self, value: QProcess | None):
+        if value is None:
+            self.active_jobs.clear()
 
     def _build(self):
         shell = QWidget()
@@ -1651,24 +1934,41 @@ class MainWindow(QMainWindow):
         self.spotify_quality.currentIndexChanged.connect(lambda: self.settings.setValue('spotifyQuality', self.spotify_quality.currentData()))
         q_grid.addWidget(self.spotify_quality, 1, 1)
 
-        q_grid.addWidget(QLabel('Velocidade & Critério:'), 2, 0)
+        q_grid.addWidget(QLabel('Velocidade & Paralelo:'), 2, 0)
         speed_policy_row = QHBoxLayout()
         self.download_threads = QComboBox()
-        self.download_threads.addItem('Rápido (8 conexões)', 8)
-        self.download_threads.addItem('Turbo (12 conexões)', 12)
-        self.download_threads.addItem('Conservador (4 conexões)', 4)
+        self.download_threads.addItem('8 conexões', 8)
+        self.download_threads.addItem('12 conexões', 12)
+        self.download_threads.addItem('4 conexões', 4)
         saved_threads = int(self.settings.value('downloadThreads', DEFAULT_THREADS))
         self.download_threads.setCurrentIndex(max(0, self.download_threads.findData(saved_threads)))
         self.download_threads.currentIndexChanged.connect(lambda: self.settings.setValue('downloadThreads', self.download_threads.currentData()))
         speed_policy_row.addWidget(self.download_threads)
 
+        self.concurrent_combo = QComboBox()
+        for n in (1, 2, 3, 4):
+            self.concurrent_combo.addItem(f'{n} paralelo(s)', n)
+        saved_conc = int(self.settings.value('maxConcurrentJobs', 2))
+        self.concurrent_combo.setCurrentIndex(max(0, self.concurrent_combo.findData(saved_conc)))
+        self.concurrent_combo.currentIndexChanged.connect(lambda: self.settings.setValue('maxConcurrentJobs', self.concurrent_combo.currentData()))
+        speed_policy_row.addWidget(self.concurrent_combo)
+
         self.download_policy = QComboBox()
-        self.download_policy.addItem('Automático (FLAC no TIDAL/Bandcamp, HQ no Spotify/YT)', 'auto')
-        self.download_policy.addItem('Somente fontes FLAC (TIDAL / Qobuz / Deezer)', 'flac')
+        self.download_policy.addItem('Automático (FLAC + HQ)', 'auto')
+        self.download_policy.addItem('Somente FLAC', 'flac')
         self.download_policy.setCurrentIndex(max(0, self.download_policy.findData(str(self.settings.value('downloadPolicy', 'auto')))))
         self.download_policy.currentIndexChanged.connect(lambda: self.settings.setValue('downloadPolicy', self.download_policy.currentData()))
         speed_policy_row.addWidget(self.download_policy, stretch=1)
         q_grid.addLayout(speed_policy_row, 2, 1)
+
+        q_grid.addWidget(QLabel('Nome dos arquivos:'), 3, 0)
+        self.rename_preset_combo = QComboBox()
+        for key, label in RENAME_PRESETS.items():
+            self.rename_preset_combo.addItem(label, key)
+        saved_preset = str(self.settings.value('renamePreset', 'flat_artist'))
+        self.rename_preset_combo.setCurrentIndex(max(0, self.rename_preset_combo.findData(saved_preset)))
+        self.rename_preset_combo.currentIndexChanged.connect(lambda: self.settings.setValue('renamePreset', self.rename_preset_combo.currentData()))
+        q_grid.addWidget(self.rename_preset_combo, 3, 1)
         c.addLayout(q_grid)
 
         self.flat_download_chk = QCheckBox('Pasta única p/ celular (DOWNLOAD FEITO data/hora)')
@@ -1677,7 +1977,15 @@ class MainWindow(QMainWindow):
         self.flat_download_chk.toggled.connect(lambda ch: self.settings.setValue('flatDownloadFolder', 'true' if ch else 'false'))
         c.addWidget(self.flat_download_chk)
 
+        self.skip_existing_chk = QCheckBox('Retomar sem duplicar (pular já baixadas)')
+        self.skip_existing_chk.setChecked(self.settings.value('skipDuplicates', 'true') == 'true')
+        self.skip_existing_chk.toggled.connect(lambda ch: self.settings.setValue('skipDuplicates', 'true' if ch else 'false'))
+        c.addWidget(self.skip_existing_chk)
+
         opt_row = QHBoxLayout()
+        self.preview_btn = QPushButton('🔍 Ver Faixas / Selecionar')
+        self.preview_btn.clicked.connect(self.open_playlist_preview)
+        opt_row.addWidget(self.preview_btn)
         opt_row.addStretch()
         self.download_btn = QPushButton('⬇ Adicionar à Fila e Baixar')
         self.download_btn.setObjectName('primary')
@@ -1765,7 +2073,7 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(9)
 
         top = QHBoxLayout()
         title = QLabel('Músicas Baixadas')
@@ -1779,17 +2087,30 @@ class MainWindow(QMainWindow):
         scan.setObjectName('primary')
         scan.clicked.connect(self.scan_library)
         top.addWidget(scan)
-        open_btn = QPushButton('Abrir Pasta')
-        open_btn.clicked.connect(self._open_library_selected_folder)
-        top.addWidget(open_btn)
         layout.addLayout(top)
 
-        self.lib_summary = QLabel('Selecione uma pasta ou clique em Atualizar para auditar formato, bits/kHz e capas.')
+        act_bar = QGridLayout()
+        act_bar.setSpacing(6)
+        b_spec = QPushButton('🔬 Checar FLAC Falso')
+        b_spec.clicked.connect(self.run_spectral_audit)
+        b_comp = QPushButton('📱 Compactar (Opus)')
+        b_comp.clicked.connect(self.export_compact_for_phone)
+        b_send = QPushButton('📲 Enviar Celular/USB')
+        b_send.clicked.connect(self.send_to_phone_or_usb)
+        b_open = QPushButton('Abrir Pasta')
+        b_open.clicked.connect(self._open_library_selected_folder)
+        act_bar.addWidget(b_spec, 0, 0)
+        act_bar.addWidget(b_comp, 0, 1)
+        act_bar.addWidget(b_send, 1, 0)
+        act_bar.addWidget(b_open, 1, 1)
+        layout.addLayout(act_bar)
+
+        self.lib_summary = QLabel('Selecione uma pasta ou clique em Atualizar para auditar formato, bits/kHz, espectro e capas.')
         self.lib_summary.setObjectName('sub')
         layout.addWidget(self.lib_summary)
 
-        self.lib_table = QTableWidget(0, 6)
-        self.lib_table.setHorizontalHeaderLabels(['Título', 'Artista', 'Formato', 'Qualidade Real', 'Capa', 'Tamanho'])
+        self.lib_table = QTableWidget(0, 7)
+        self.lib_table.setHorizontalHeaderLabels(['Título', 'Artista', 'Formato', 'Qualidade Real', 'Espectro', 'Capa', 'Tamanho'])
         self.lib_table.verticalHeader().setVisible(False)
         self.lib_table.setAlternatingRowColors(True)
         self.lib_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -1797,8 +2118,40 @@ class MainWindow(QMainWindow):
         self.lib_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.lib_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.lib_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.lib_table.doubleClicked.connect(self._open_selected_track)
+        self.lib_table.doubleClicked.connect(self._play_selected_track)
         layout.addWidget(self.lib_table, stretch=1)
+
+        # Integrated Mini Player
+        pcard = QFrame()
+        pcard.setObjectName('card')
+        pl = QHBoxLayout(pcard)
+        pl.setContentsMargins(10, 8, 10, 8)
+        pl.setSpacing(8)
+        self.play_btn = QPushButton('▶')
+        self.play_btn.setObjectName('primary')
+        self.play_btn.setFixedWidth(40)
+        self.play_btn.clicked.connect(self._toggle_play_pause)
+        stop_btn = QPushButton('⏹')
+        stop_btn.setFixedWidth(40)
+        stop_btn.clicked.connect(self.player.stop)
+        self.player_track_lbl = QLabel('Player: duplo clique em uma faixa para ouvir')
+        self.player_track_lbl.setObjectName('sub')
+        self.player_slider = QSlider(Qt.Horizontal)
+        self.player_slider.setRange(0, 0)
+        self.player_slider.sliderMoved.connect(self.player.setPosition)
+        self.player_time_lbl = QLabel('00:00')
+        self.player_time_lbl.setObjectName('sub')
+        pl.addWidget(self.play_btn)
+        pl.addWidget(stop_btn)
+        pl.addWidget(self.player_track_lbl, stretch=1)
+        pl.addWidget(self.player_slider, stretch=1)
+        pl.addWidget(self.player_time_lbl)
+        layout.addWidget(pcard)
+
+        self.player.positionChanged.connect(self._on_player_pos)
+        self.player.durationChanged.connect(self._on_player_dur)
+        self.player.playbackStateChanged.connect(self._on_player_state)
+
         self.stack.addWidget(page)
 
     def _make_settings(self):
@@ -1811,7 +2164,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(12)
 
         box = self._card(layout)
-        box.addWidget(QLabel('<b>Pasta padrão e opções de download</b>'))
+        box.addWidget(QLabel('<b>Pasta padrão e pós-processamento</b>'))
         out = QHBoxLayout()
         self.path_box = QLineEdit(str(self.base))
         out.addWidget(self.path_box, stretch=1)
@@ -1823,6 +2176,18 @@ class MainWindow(QMainWindow):
         self.covers = QCheckBox('Incorporar capa do álbum (1280px) e metadados completos')
         self.covers.setChecked(self.settings.value('covers', 'true') == 'true')
         box.addWidget(self.covers)
+
+        self.replaygain_chk = QCheckBox('Aplicar ReplayGain (nivelar volume)')
+        self.replaygain_chk.setChecked(self.settings.value('applyReplayGain', 'false') == 'true')
+        box.addWidget(self.replaygain_chk)
+
+        self.lrc_chk = QCheckBox('Exportar letras (.lrc) quando disponível')
+        self.lrc_chk.setChecked(self.settings.value('extractLrc', 'false') == 'true')
+        box.addWidget(self.lrc_chk)
+
+        self.compact_copy_chk = QCheckBox('Gerar cópia compacta p/ celular (Opus 160k)')
+        self.compact_copy_chk.setChecked(self.settings.value('autoCompactCopy', 'false') == 'true')
+        box.addWidget(self.compact_copy_chk)
 
         save = QPushButton('Salvar configurações')
         save.setObjectName('primary')
@@ -1880,6 +2245,22 @@ class MainWindow(QMainWindow):
     def select_folder(self):
         self.pick_download_folder()
 
+    def _max_concurrent_jobs(self) -> int:
+        val = self.concurrent_combo.currentData() if hasattr(self, 'concurrent_combo') else 2
+        return max(1, min(int(val or 2), 4))
+
+    def _rename_preset(self) -> str:
+        if hasattr(self, 'rename_preset_combo'):
+            return str(self.rename_preset_combo.currentData() or 'flat_artist')
+        return 'flat_artist' if self._is_flat_download() else 'organized'
+
+    def _run_bg(self, fn, on_done):
+        job = BgWorker(fn, self)
+        self.bg_workers.add(job)
+        job.done.connect(on_done)
+        job.finished.connect(lambda: (self.bg_workers.discard(job), job.deleteLater()))
+        job.start()
+
     def save_settings(self):
         try:
             root = self.choose_base()
@@ -1889,7 +2270,17 @@ class MainWindow(QMainWindow):
             self.settings.setValue('qualityIndex', self.quality.currentIndex())
             self.settings.setValue('spotifyQuality', self.spotify_quality.currentData())
             self.settings.setValue('downloadThreads', self._current_threads())
+            self.settings.setValue('maxConcurrentJobs', self._max_concurrent_jobs())
+            self.settings.setValue('renamePreset', self._rename_preset())
             self.settings.setValue('flatDownloadFolder', 'true' if self._is_flat_download() else 'false')
+            if hasattr(self, 'skip_existing_chk'):
+                self.settings.setValue('skipDuplicates', 'true' if self.skip_existing_chk.isChecked() else 'false')
+            if hasattr(self, 'replaygain_chk'):
+                self.settings.setValue('applyReplayGain', 'true' if self.replaygain_chk.isChecked() else 'false')
+            if hasattr(self, 'lrc_chk'):
+                self.settings.setValue('extractLrc', 'true' if self.lrc_chk.isChecked() else 'false')
+            if hasattr(self, 'compact_copy_chk'):
+                self.settings.setValue('autoCompactCopy', 'true' if self.compact_copy_chk.isChecked() else 'false')
             self._sync_folder_labels()
             QMessageBox.information(self, APP, 'Configurações salvas.')
         except Exception as exc:
@@ -1900,16 +2291,17 @@ class MainWindow(QMainWindow):
         spotdl_bin = executable('spotdl')
         ytdlp_bin = executable('yt-dlp')
         ffmpeg_bin = executable('ffmpeg')
-        info = read_tidal_token_info()
+        info = refresh_tidal_token_if_needed(music_dir=self.base)
         logged = bool(info.get('connected'))
 
         if logged:
             uid = info.get('user_id') or 'ativo'
             cc = info.get('country_code') or 'BR'
-            badge_txt = f'TIDAL FLAC: Conectado ({cc})'
-            detail_txt = f'Token ativo (Conta: {uid} • {cc}).\nPronto para FLAC 16/24-bit.'
-            pill_obj = 'pill'
-            top_txt = f'🔑 TIDAL OK ({cc})'
+            exp_lbl, exp_warn = token_expiry_summary(info)
+            badge_txt = f'TIDAL FLAC: {cc} ({exp_lbl})'
+            detail_txt = f'Token ativo (Conta: {uid} • {cc} • {exp_lbl}).\nPronto para FLAC 16/24-bit.'
+            pill_obj = 'pillwarn' if exp_warn else 'pill'
+            top_txt = f'🔑 TIDAL ({cc} • {exp_lbl})'
         else:
             badge_txt = 'TIDAL: Token pendente'
             detail_txt = 'Clique abaixo para fazer login no navegador ou colar seu Token TIDAL.'
@@ -1959,7 +2351,8 @@ class MainWindow(QMainWindow):
         return env
 
     def prepare_tiddl(self, root: Path, tiddl_bin: str | None = None,
-                      music_dir: Path | None = None, flat_mode: bool = False) -> int:
+                      music_dir: Path | None = None, flat_mode: bool = False,
+                      rename_preset: str = '') -> int:
         major = detect_tiddl_major(tiddl_bin)
         dest = music_dir or (root / 'TIDAL')
         write_tiddl_config(
@@ -1970,8 +2363,19 @@ class MainWindow(QMainWindow):
             major=major,
             threads=self._current_threads(),
             flat_mode=flat_mode,
+            rename_preset=rename_preset,
         )
         return major
+
+    def open_playlist_preview(self):
+        raw_links = [s.strip() for s in self.links.toPlainText().splitlines() if s.strip()]
+        if not raw_links:
+            QMessageBox.information(self, APP, 'Cole um link de playlist ou álbum na caixa de links para pré-visualizar.')
+            return
+        dlg = PlaylistPreviewDialog(self, raw_links[0])
+        if dlg.exec() == QDialog.Accepted and dlg.selected_urls:
+            self.links.setPlainText('\n'.join(dlg.selected_urls))
+            self.add_jobs()
 
     def download_from_omnibar(self):
         text = self.omni_input.text().strip()
@@ -1994,8 +2398,10 @@ class MainWindow(QMainWindow):
             self.settings.setValue('qualityIndex', self.quality.currentIndex())
             self.settings.setValue('spotifyQuality', self.spotify_quality.currentData())
             self.settings.setValue('downloadThreads', self._current_threads())
-            flat_mode = self._is_flat_download()
-            self.settings.setValue('flatDownloadFolder', 'true' if flat_mode else 'false')
+            preset = self._rename_preset()
+            flat_mode = self._is_flat_download() and preset != 'organized'
+            self.settings.setValue('flatDownloadFolder', 'true' if self._is_flat_download() else 'false')
+            self.settings.setValue('renamePreset', preset)
             self._sync_folder_labels()
 
             raw_links = [s.strip() for s in self.links.toPlainText().splitlines() if s.strip()]
@@ -2003,13 +2409,20 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, APP, 'Cole ao menos um link.')
                 return
 
+            skip_dupes = hasattr(self, 'skip_existing_chk') and self.skip_existing_chk.isChecked()
             invalid = []
             valid_items = []
+            skipped = 0
             for raw in dict.fromkeys(raw_links):
                 svc, data = can_submit_url(raw, lossless_only=(self.download_policy.currentData() == 'flac'))
                 if not svc:
                     invalid.append(raw + ': ' + data)
                     continue
+                if skip_dupes and '/track/' in data:
+                    cached = self.download_cache.has_valid(f'{svc}:{data}')
+                    if cached:
+                        skipped += 1
+                        continue
                 valid_items.append((svc, data))
 
             batch_dir = make_download_batch_dir(root) if (valid_items and flat_mode) else None
@@ -2028,9 +2441,11 @@ class MainWindow(QMainWindow):
                 self.table.insertRow(row)
                 for col, value in enumerate([svc, data, q_label, 'Na fila']):
                     self.table.setItem(row, col, QTableWidgetItem(value))
-                self.queue.append((svc, data, row, target_dir, flat_mode, q_label))
+                self.queue.append((svc, data, row, target_dir, flat_mode, q_label, preset, 0))
                 count += 1
 
+            if skipped:
+                self._log(f'ℹ {skipped} faixa(s) já existente(s) no cache/disco foram puladas (anti-duplicata).')
             self._update_queue_summary()
             if invalid:
                 QMessageBox.warning(self, APP, 'Links ignorados:\n' + '\n'.join(invalid[:8]))
@@ -2050,119 +2465,154 @@ class MainWindow(QMainWindow):
 
     def _update_queue_summary(self):
         if hasattr(self, 'right_queue_summary'):
-            running = 1 if self.active else 0
-            self.right_queue_summary.setText(f'Em execução: {running} • Na fila: {len(self.queue)} • {self._current_threads()} conexões')
+            running = len(self.active_jobs)
+            self.right_queue_summary.setText(
+                f'Em execução: {running}/{self._max_concurrent_jobs()} • Na fila: {len(self.queue)} • {self._current_threads()} conexões'
+            )
 
     def _start_next(self):
         self._update_queue_summary()
-        if self.shutting_down or self.active is not None or not self.queue:
-            return
-        queued = self.queue.pop(0)
-        if len(queued) >= 6:
-            svc, url, row, target_dir, flat_mode, q_label = queued[:6]
-        elif len(queued) >= 5:
-            svc, url, row, target_dir, flat_mode = queued[:5]
-            q_label = ''
-        else:
-            svc, url, row = queued[:3]
-            root = self.choose_base()
-            flat_mode = self._is_flat_download()
-            target_dir = make_download_batch_dir(root) if flat_mode else (root / svc)
-            q_label = ''
-
-        threads = self._current_threads()
-        ffmpeg_bin = executable('ffmpeg')
-        spot_quality = str(self.spotify_quality.currentData() or 'm4a_raw')
-
-        if svc == 'TIDAL':
-            bin_name = 'tiddl'
-        elif svc in ('Qobuz', 'Deezer'):
-            bin_name = 'rip'
-        elif svc in ('Bandcamp', 'SoundCloud', 'YouTube Music'):
-            bin_name = 'yt-dlp' if executable('yt-dlp') else ('spotdl' if svc == 'YouTube Music' else 'yt-dlp')
-        else:
-            bin_name = 'spotdl'
-
-        program = executable(bin_name)
-        if not program:
-            self._status(row, f'Faltando {bin_name}')
-            self._log(f'ERRO: {bin_name} não encontrado.')
-            self._start_next()
-            return
-        try:
-            root = self.choose_base()
-            target_dir = Path(target_dir)
-            target_dir.mkdir(parents=True, exist_ok=True)
-            staging_dir = (target_dir / f'.staging_{svc}_{row}') if flat_mode else target_dir
-            staging_dir.mkdir(parents=True, exist_ok=True)
-            if svc == 'TIDAL':
-                major = self.prepare_tiddl(root, program, music_dir=staging_dir, flat_mode=flat_mode)
-                args = build_tiddl_download_args(
-                    url, str(self.quality.currentData()), staging_dir, major, threads=threads, flat_mode=flat_mode
-                )
-            elif bin_name == 'rip':
-                args = build_streamrip_download_args(url, staging_dir)
-            elif bin_name == 'yt-dlp':
-                args = build_ytdlp_download_args(url, svc, spot_quality, ffmpeg_bin, flat_mode=flat_mode)
+        while not self.shutting_down and self.queue and len(self.active_jobs) < self._max_concurrent_jobs():
+            queued = self.queue.pop(0)
+            if len(queued) >= 8:
+                svc, url, row, target_dir, flat_mode, q_label, preset, retry_cnt = queued[:8]
+            elif len(queued) >= 6:
+                svc, url, row, target_dir, flat_mode, q_label = queued[:6]
+                preset = self._rename_preset()
+                retry_cnt = 0
             else:
-                args = build_spotdl_download_args(url, spot_quality, ffmpeg_bin, threads=threads, flat_mode=flat_mode)
+                svc, url, row = queued[:3]
+                root = self.choose_base()
+                flat_mode = self._is_flat_download()
+                preset = self._rename_preset()
+                target_dir = make_download_batch_dir(root) if flat_mode else (root / svc)
+                q_label = ''
+                retry_cnt = 0
 
-            p = QProcess(self)
-            p.setProgram(program)
-            p.setArguments(args)
-            p.setWorkingDirectory(str(staging_dir))
-            p.setProcessChannelMode(QProcess.MergedChannels)
-            p.setProcessEnvironment(self.make_process_env(svc))
-            self.active = p
-            self.active_row = row
-            self.active_job_info = (svc, url, target_dir, staging_dir, time.time(), flat_mode, q_label)
-            p.readyReadStandardOutput.connect(self._on_output)
-            p.errorOccurred.connect(self._process_error)
-            p.finished.connect(self._finished)
-            self._status(row, 'Baixando...')
-            self._update_queue_summary()
-            self.progress.setRange(0, 0)
-            self.bottom_progress.setRange(0, 0)
-            self.bottom_title.setText(f'Baixando ({svc})...')
-            self.bottom_sub.setText(str(target_dir))
-            self.bottom_speed_pill.setText(f'{threads} conexões')
-            self.right_track_title.setText(f'Baixando via {svc}')
-            self.right_track_meta.setText(f'Qualidade: {q_label or "Padrão"}\nPasta: {target_dir.name}')
-            self._log(f'\n▶ {svc} ({bin_name}): {url}\n  Pasta de saída: {target_dir}')
-            if svc == 'TIDAL' and not is_tidal_logged_in():
-                self._log('  Aviso: nenhum token TIDAL configurado. Clique em "Token TIDAL" se falhar.')
-            p.start()
-        except Exception as exc:
-            self._status(row, 'Falha')
-            self._log(f'ERRO: {exc}')
-            self.active = None
-            self._start_next()
+            threads = self._current_threads()
+            ffmpeg_bin = executable('ffmpeg')
+            spot_quality = str(self.spotify_quality.currentData() or 'm4a_raw')
 
-    def _on_output(self):
-        if self.active:
-            data = bytes(self.active.readAllStandardOutput()).decode('utf-8', 'replace')
-            data = ANSI.sub('', data).replace('\r', '\n')
-            if data.strip():
-                self._log(data.strip())
+            if svc == 'TIDAL':
+                bin_name = 'tiddl'
+            elif svc in ('Qobuz', 'Deezer'):
+                bin_name = 'rip'
+            elif svc in ('Bandcamp', 'SoundCloud', 'YouTube Music'):
+                bin_name = 'yt-dlp' if executable('yt-dlp') else ('spotdl' if svc == 'YouTube Music' else 'yt-dlp')
+            else:
+                bin_name = 'spotdl'
 
-    def _process_error(self, error):
-        if self.active is not None:
-            self._log('Erro na execução: ' + self.active.errorString())
+            program = executable(bin_name)
+            if not program:
+                self._status(row, f'Faltando {bin_name}')
+                self._log(f'ERRO: {bin_name} não encontrado.')
+                continue
+            try:
+                root = self.choose_base()
+                target_dir = Path(target_dir)
+                target_dir.mkdir(parents=True, exist_ok=True)
+                staging_dir = (target_dir / f'.staging_{svc}_{row}') if flat_mode else target_dir
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                if svc == 'TIDAL':
+                    major = self.prepare_tiddl(root, program, music_dir=staging_dir, flat_mode=flat_mode, rename_preset=preset)
+                    args = build_tiddl_download_args(
+                        url, str(self.quality.currentData()), staging_dir, major, threads=threads, flat_mode=flat_mode
+                    )
+                elif bin_name == 'rip':
+                    args = build_streamrip_download_args(url, staging_dir)
+                elif bin_name == 'yt-dlp':
+                    args = build_ytdlp_download_args(url, svc, spot_quality, ffmpeg_bin, flat_mode=flat_mode, rename_preset=preset)
+                else:
+                    args = build_spotdl_download_args(url, spot_quality, ffmpeg_bin, threads=threads, flat_mode=flat_mode, rename_preset=preset)
 
-    def _finished(self, exit_code: int, exit_status):
-        self._on_output()
-        row = self.active_row
-        job_info = getattr(self, 'active_job_info', None)
-        self._status(row, 'Concluído' if exit_code == 0 else f'Falha ({exit_code})')
-        self._log(f'Processo encerrado com código {exit_code}.')
+                p = QProcess(self)
+                p.setProgram(program)
+                p.setArguments(args)
+                p.setWorkingDirectory(str(staging_dir))
+                p.setProcessChannelMode(QProcess.MergedChannels)
+                p.setProcessEnvironment(self.make_process_env(svc))
+                self.active_jobs[row] = {
+                    'proc': p, 'svc': svc, 'url': url, 'target_dir': target_dir,
+                    'staging_dir': staging_dir, 'started_at': time.time(),
+                    'flat_mode': flat_mode, 'q_label': q_label, 'preset': preset,
+                    'retry_cnt': retry_cnt,
+                }
+                p.readyReadStandardOutput.connect(lambda r=row: self._on_output(r))
+                p.errorOccurred.connect(lambda err, r=row: self._process_error(r, err))
+                p.finished.connect(lambda code, st, r=row: self._finished(r, code, st))
+                self._status(row, f'Baixando...' if retry_cnt == 0 else f'Tentativa {retry_cnt + 1}...')
+                self._update_queue_summary()
+                self.progress.setRange(0, 100)
+                self.bottom_progress.setRange(0, 100)
+                self.bottom_title.setText(f'Baixando ({len(self.active_jobs)} ativo(s))...')
+                self.bottom_sub.setText(str(target_dir))
+                self.bottom_speed_pill.setText(f'{threads}x • {len(self.active_jobs)} paralelo(s)')
+                self.right_track_title.setText(f'Baixando via {svc}')
+                self.right_track_meta.setText(f'Qualidade: {q_label or "Padrão"}\nPasta: {target_dir.name}')
+                self._log(f'\n▶ [{row + 1}] {svc} ({bin_name}): {url}\n  Pasta: {target_dir}')
+                p.start()
+            except Exception as exc:
+                self._status(row, 'Falha')
+                self._log(f'ERRO: {exc}')
+                self.active_jobs.pop(row, None)
+
+    def _on_output(self, row: int | None = None):
+        if row is None:
+            for r in list(self.active_jobs.keys()):
+                self._on_output(r)
+            return
+        job = self.active_jobs.get(row)
+        if not job:
+            return
+        proc = job['proc']
+        data = bytes(proc.readAllStandardOutput()).decode('utf-8', 'replace')
+        data = ANSI.sub('', data).replace('\r', '\n')
+        for line in data.splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            self._log(clean)
+            prog = parse_progress_line(clean)
+            if prog['pct'] is not None:
+                self.progress.setValue(prog['pct'])
+                self.bottom_progress.setValue(prog['pct'])
+                lbl = f"{prog['pct']}%"
+                if prog['item_cur'] and prog['item_tot']:
+                    lbl = f"{prog['item_cur']}/{prog['item_tot']} ({prog['pct']}%)"
+                if prog['speed']:
+                    lbl += f" • {prog['speed']}"
+                self._status(row, lbl)
+            elif prog['track'] or prog['speed']:
+                self._status(row, prog['speed'] or 'Baixando...')
+                if prog['track']:
+                    self.bottom_title.setText(f"{job['svc']}: {prog['track']}")
+
+    def _process_error(self, row: int, error):
+        job = self.active_jobs.get(row)
+        if job:
+            self._log(f'Erro [{row + 1}]: ' + job['proc'].errorString())
+
+    def _finished(self, row: int, exit_code: int, exit_status):
+        self._on_output(row)
+        job = self.active_jobs.pop(row, None)
+        self._log(f'Tarefa [{row + 1}] encerrada com código {exit_code}.')
         recent: list[Path] = []
-        if job_info:
-            svc, url, target_dir, staging_dir, started_at, flat_mode, q_label = job_info
+        if job:
+            svc = job['svc']
+            url = job['url']
+            target_dir = job['target_dir']
+            staging_dir = job['staging_dir']
+            started_at = job['started_at']
+            flat_mode = job['flat_mode']
+            q_label = job['q_label']
+            preset = job['preset']
+            retry_cnt = job['retry_cnt']
+
             if flat_mode and staging_dir != target_dir and staging_dir.exists():
                 moved, embedded_cov = flatten_audio_batch(staging_dir, target_dir)
                 recent = moved
                 if moved:
-                    self._log(f'  ✓ {len(moved)} faixa(s) pronta(s) para copiar ao celular em: {target_dir}')
+                    self._log(f'  ✓ {len(moved)} faixa(s) reunida(s) em: {target_dir}')
                     if embedded_cov:
                         self._log(f'  ✓ Capa incorporada em {embedded_cov} arquivo(s).')
             elif exit_code == 0:
@@ -2171,7 +2621,32 @@ class MainWindow(QMainWindow):
                 for f in recent:
                     repair_flac_container_if_needed(f)
 
+            # Retry automatically up to 2 times if job failed with 0 downloaded files
+            if exit_code != 0 and not recent and retry_cnt < 2 and not self.shutting_down:
+                next_try = retry_cnt + 1
+                self._status(row, f'Reagendado ({next_try}/2)...')
+                self._log(f'  ↻ Reagendando tentativa {next_try}/2 em 2s...')
+                job['proc'].deleteLater()
+                self.queue.append((svc, url, row, target_dir, flat_mode, q_label, preset, next_try))
+                QTimer.singleShot(2000, self._start_next)
+                self._update_queue_summary()
+                return
+
+            self._status(row, 'Concluído' if exit_code == 0 else (f'Parcial ({len(recent)})' if recent else f'Falha ({exit_code})'))
+
+            ffmpeg_bin = executable('ffmpeg')
+            do_rg = hasattr(self, 'replaygain_chk') and self.replaygain_chk.isChecked()
+            do_lrc = hasattr(self, 'lrc_chk') and self.lrc_chk.isChecked()
+            do_compact = hasattr(self, 'compact_copy_chk') and self.compact_copy_chk.isChecked()
+
             last_summary = q_label or 'Padrão'
+            for f in recent:
+                if do_rg:
+                    apply_replaygain(f, ffmpeg_bin=ffmpeg_bin)
+                if do_lrc:
+                    extract_lyrics_to_lrc(f)
+                if '/track/' in url and len(recent) == 1:
+                    self.download_cache.put(f'{svc}:{url}', f)
             for f in recent[:10]:
                 try:
                     title, fmt, qual, has_cov = flac_audit(f)
@@ -2179,6 +2654,13 @@ class MainWindow(QMainWindow):
                     last_summary = f'{fmt} • {qual} • Capa: {has_cov}'
                 except Exception:
                     pass
+
+            if recent and do_compact and ffmpeg_bin:
+                comp_dir = target_dir / 'Compacto Opus (Celular)'
+                comp = export_compact_copy(recent, comp_dir, codec='opus', bitrate='160k', ffmpeg_bin=ffmpeg_bin)
+                if comp:
+                    self._log(f'  ✓ {len(comp)} cópia(s) compacta(s) Opus 160k gerada(s) em: {comp_dir}')
+
             if recent:
                 self.last_download_dir = target_dir
                 self.open_last_btn.setEnabled(True)
@@ -2202,24 +2684,22 @@ class MainWindow(QMainWindow):
             })
             self.refresh_history()
             self._refresh_deps()
+            job['proc'].deleteLater()
 
-        if self.active:
-            self.active.deleteLater()
-        self.active = None
-        self.active_job_info = None
         self._update_queue_summary()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(100 if exit_code == 0 else 0)
-        self.bottom_progress.setRange(0, 100)
-        self.bottom_progress.setValue(100 if exit_code == 0 else 0)
-        if exit_code != 0 and not recent:
-            self.bottom_title.setText(f'Falha no download (código {exit_code})')
+        if not self.active_jobs:
+            self.progress.setValue(100 if exit_code == 0 else 0)
+            self.bottom_progress.setValue(100 if exit_code == 0 else 0)
+            if exit_code != 0 and not recent:
+                self.bottom_title.setText(f'Falha no download (código {exit_code})')
         self._start_next()
 
     def cancel(self):
-        if self.active:
-            self._log('Cancelamento solicitado.')
-            self.active.kill()
+        if self.active_jobs:
+            self._log(f'Cancelando {len(self.active_jobs)} tarefa(s) ativa(s)...')
+            self.queue.clear()
+            for job in list(self.active_jobs.values()):
+                job['proc'].kill()
         else:
             self._log('Não há processo em execução.')
 
@@ -2347,19 +2827,118 @@ class MainWindow(QMainWindow):
             self.scan_rows.append((title, art, fmt, qual, cov, size_mb, str(p)))
             r = self.lib_table.rowCount()
             self.lib_table.insertRow(r)
-            for c, val in enumerate([title, art or '—', fmt, qual, cov, size_mb]):
+            for c, val in enumerate([title, art or '—', fmt, qual, '—', cov, size_mb]):
                 item = QTableWidgetItem(val)
                 item.setData(Qt.UserRole, str(p))
                 self.lib_table.setItem(r, c, item)
-        self.lib_summary.setText(f'{len(self.scan_rows)} música(s) em {target.name}  •  {flac_count} FLAC  •  {cov_count} com capa embutida (duplo clique abre a faixa)')
+        self.lib_summary.setText(f'{len(self.scan_rows)} música(s) em {target.name}  •  {flac_count} FLAC  •  {cov_count} com capa (duplo clique toca no player)')
 
-    def _open_selected_track(self):
+    def run_spectral_audit(self):
+        if not self.scan_rows:
+            QMessageBox.information(self, APP, 'Nenhuma música listada para auditar.')
+            return
+        ffmpeg_bin = executable('ffmpeg')
+        paths = [Path(row[6]) for row in self.scan_rows[:80]]
+        self.lib_summary.setText('Analisando espectro real (anti-FLAC falso)...')
+
+        def task():
+            results = []
+            for idx, p in enumerate(paths):
+                try:
+                    info = spectral_lossless_check(p, ffmpeg_bin=ffmpeg_bin)
+                    results.append((idx, info['verdict']))
+                except Exception:
+                    results.append((idx, 'Erro'))
+            return results
+
+        def done(res, err):
+            if err or not res:
+                self.lib_summary.setText('Falha na análise espectral: ' + str(err))
+                return
+            upscales = 0
+            for idx, verdict in res:
+                if idx < self.lib_table.rowCount():
+                    self.lib_table.item(idx, 4).setText(verdict)
+                if 'Upscale' in verdict:
+                    upscales += 1
+            self.lib_summary.setText(f'Auditoria espectral concluída em {len(res)} faixa(s) • Suspeitas de upscale: {upscales}')
+
+        self._run_bg(task, done)
+
+    def export_compact_for_phone(self):
+        if not self.scan_rows:
+            QMessageBox.information(self, APP, 'Nenhuma música listada para compactar.')
+            return
+        ffmpeg_bin = executable('ffmpeg')
+        if not ffmpeg_bin:
+            QMessageBox.warning(self, APP, 'FFmpeg necessário para compactar para celular.')
+            return
+        dest = QFileDialog.getExistingDirectory(self, 'Escolher pasta de saída (Opus 160k)', str(self.base))
+        if not dest:
+            return
+        files = [Path(r[6]) for r in self.scan_rows]
+        self.lib_summary.setText(f'Compactando {len(files)} faixa(s) para Opus 160 kbps...')
+
+        def task():
+            return export_compact_copy(files, Path(dest), codec='opus', bitrate='160k', ffmpeg_bin=ffmpeg_bin)
+
+        def done(res, err):
+            if err:
+                QMessageBox.warning(self, APP, str(err))
+                return
+            self.lib_summary.setText(f'{len(res or [])} música(s) compactada(s) em: {dest}')
+            QMessageBox.information(self, APP, f'{len(res or [])} arquivo(s) Opus 160k salvo(s) em:\n{dest}')
+
+        self._run_bg(task, done)
+
+    def send_to_phone_or_usb(self):
+        folder_str = self.lib_folder_combo.currentData() if hasattr(self, 'lib_folder_combo') else str(self.base)
+        src = Path(folder_str or str(self.base))
+        if not src.exists():
+            QMessageBox.warning(self, APP, 'Pasta de origem não encontrada.')
+            return
+        last_dev = str(self.settings.value('lastDeviceDir', str(Path.home())))
+        dest = QFileDialog.getExistingDirectory(self, 'Selecionar pasta do Celular / Pendrive / Cartão SD', last_dev)
+        if not dest:
+            return
+        self.settings.setValue('lastDeviceDir', dest)
+        try:
+            copied, skipped = copy_folder_to_device(src, Path(dest))
+            QMessageBox.information(self, APP, f'Envio concluído!\n\nCopiadas: {copied}\nJá existentes: {skipped}\nDestino: {dest}')
+        except Exception as exc:
+            QMessageBox.warning(self, APP, str(exc))
+
+    def _play_selected_track(self):
         r = self.lib_table.currentRow()
         if r < 0:
             return
         it = self.lib_table.item(r, 0)
-        if it and it.data(Qt.UserRole):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(it.data(Qt.UserRole))))
+        path_str = it.data(Qt.UserRole) if it else ''
+        if not path_str or not Path(path_str).is_file():
+            return
+        self.player.setSource(QUrl.fromLocalFile(path_str))
+        self.player.play()
+        self.player_track_lbl.setText(f'Tocando: {it.text()}')
+
+    def _toggle_play_pause(self):
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self.player.pause()
+        elif self.player.source().isValid():
+            self.player.play()
+        else:
+            self._play_selected_track()
+
+    def _on_player_pos(self, pos_ms: int):
+        if not self.player_slider.isSliderDown():
+            self.player_slider.setValue(pos_ms)
+        dur = max(0, self.player.duration())
+        self.player_time_lbl.setText(f'{pos_ms // 60000:02d}:{(pos_ms // 1000) % 60:02d} / {dur // 60000:02d}:{(dur // 1000) % 60:02d}')
+
+    def _on_player_dur(self, dur_ms: int):
+        self.player_slider.setRange(0, max(0, dur_ms))
+
+    def _on_player_state(self, state):
+        self.play_btn.setText('⏸' if state == QMediaPlayer.PlayingState else '▶')
 
     def _open_library_selected_folder(self):
         folder_str = self.lib_folder_combo.currentData() if hasattr(self, 'lib_folder_combo') else str(self.base)
@@ -2369,9 +2948,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.shutting_down = True
-        if self.active and self.active.state() != QProcess.NotRunning:
-            self.active.kill()
-            self.active.waitForFinished(1500)
+        self.player.stop()
+        for job in list(self.active_jobs.values()):
+            proc = job['proc']
+            if proc.state() != QProcess.NotRunning:
+                proc.kill()
+                proc.waitForFinished(1200)
         super().closeEvent(event)
 
 
