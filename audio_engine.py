@@ -246,6 +246,67 @@ def _tidal_get_json(path_and_query: str, token: str, timeout: int = 12) -> dict:
         raise ValueError(f'Falha de conexão com TIDAL: {exc}') from exc
 
 
+def _fetch_spotify_embed_preview(url: str, timeout: int = 12) -> dict | None:
+    """Fast, zero-CMD, login-free Spotify playlist/album/track parser via Spotify embed JSON."""
+    parts = urlsplit(url.strip())
+    segs = [s for s in parts.path.split('/') if s]
+    if segs and segs[0].lower().startswith('intl-'):
+        segs = segs[1:]
+    if len(segs) < 2 or segs[0].lower() not in ('playlist', 'album', 'track'):
+        return None
+    kind, res_id = segs[0].lower(), segs[1]
+    emb_url = f'https://open.spotify.com/embed/{kind}/{res_id}'
+    req = Request(emb_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}, method='GET')
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            html = resp.read().decode('utf-8', 'replace')
+    except Exception:
+        return None
+    m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(1))
+    except ValueError:
+        return None
+    ent = data.get('props', {}).get('pageProps', {}).get('state', {}).get('data', {}).get('entity', {})
+    if not isinstance(ent, dict):
+        return None
+    title = str(ent.get('name') or ent.get('title') or f'Spotify {kind}')
+    tlist = ent.get('trackList') or []
+    tracks: list[dict] = []
+    if kind == 'track' and not tlist and ent.get('title'):
+        art = ', '.join(a.get('name', '') for a in (ent.get('artists') or []) if a.get('name')) or str(ent.get('subtitle') or '')
+        tracks.append({
+            'index': 1,
+            'title': str(ent.get('title') or title),
+            'artist': art,
+            'album': '',
+            'duration_s': int((ent.get('duration') or 0) // 1000),
+            'isrc': '',
+            'quality': 'Spotify HQ (ou TIDAL FLAC via ISRC)',
+            'url': f'https://open.spotify.com/track/{res_id}',
+        })
+    else:
+        for idx, item in enumerate(tlist, start=1):
+            uri = str(item.get('uri') or '')
+            tid = uri.split(':')[-1] if uri.startswith('spotify:track:') else ''
+            t_url = f'https://open.spotify.com/track/{tid}' if tid else url
+            tracks.append({
+                'index': idx,
+                'title': str(item.get('title') or f'Faixa {idx}'),
+                'artist': str(item.get('subtitle') or ''),
+                'album': title if kind == 'album' else '',
+                'duration_s': int((item.get('duration') or 0) // 1000),
+                'isrc': '',
+                'quality': 'Spotify HQ (ou TIDAL FLAC via ISRC)',
+                'url': t_url,
+            })
+    if not tracks:
+        return None
+    return {'title': title, 'source': 'Spotify', 'tracks': tracks}
+
+
 def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 'BR',
                            spotdl_bin: str | None = None, ytdlp_bin: str | None = None) -> dict:
     """Fetch track list preview for TIDAL, Spotify, YouTube Music, Bandcamp or SoundCloud URLs."""
@@ -318,11 +379,14 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
         return {'title': title, 'source': 'TIDAL', 'tracks': tracks}
 
     if svc == 'Spotify':
+        fast = _fetch_spotify_embed_preview(ident)
+        if fast and fast.get('tracks'):
+            return fast
         if not spotdl_bin:
-            raise ValueError('spotDL não encontrado para pré-visualizar links do Spotify.')
+            raise ValueError('Não foi possível ler a playlist do Spotify (verifique se o link é público).')
         with tempfile.TemporaryDirectory() as tmp:
             meta_file = Path(tmp) / 'meta.spotdl'
-            songs = export_spotify_playlist(ident, spotdl_bin, meta_file, timeout=120)
+            songs = export_spotify_playlist(ident, spotdl_bin, meta_file, timeout=90)
             tracks = []
             for idx, s in enumerate(songs, start=1):
                 tracks.append({

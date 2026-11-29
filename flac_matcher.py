@@ -107,9 +107,10 @@ def export_spotify_playlist(url: str, spotdl_program: str, file: Path, timeout=2
     if file.exists():
         file.unlink()  # Never reuse stale playlist data
     args = [spotdl_program, 'save', url, '--save-file', str(file)]
+    no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     try:
         proc = subprocess.run(args, cwd=str(file.parent), capture_output=True, text=True,
-                              timeout=timeout, check=False, errors='replace')
+                              timeout=timeout, check=False, errors='replace', creationflags=no_win)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MatchError('Não foi possível consultar os metadados Spotify pelo spotDL: ' + str(exc)) from exc
     if proc.returncode != 0:

@@ -529,6 +529,34 @@ class DownloadConfigAndCliTests(unittest.TestCase):
         self.assertEqual(chosen.id, 202)
         self.assertEqual(stream.audioQuality, 'HI_RES_LOSSLESS')
 
+    def test_spotify_embed_preview_zero_cmd(self):
+        import audio_engine
+        sample_html = (
+            '<html><script id="__NEXT_DATA__" type="application/json">'
+            + json.dumps({
+                'props': {'pageProps': {'state': {'data': {'entity': {
+                    'name': 'Minha Playlist Teste',
+                    'trackList': [
+                        {'uri': 'spotify:track:4uLU6hMCjMI75M1A2tKUQC', 'title': 'Never Gonna Give You Up', 'subtitle': 'Rick Astley', 'duration': 213000}
+                    ],
+                }}}}}
+            })
+            + '</script></html>'
+        ).encode('utf-8')
+
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return sample_html
+
+        with patch.object(audio_engine, 'urlopen', return_value=FakeResp()):
+            prev = audio_engine.fetch_playlist_preview('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M')
+        self.assertEqual(prev['source'], 'Spotify')
+        self.assertEqual(prev['title'], 'Minha Playlist Teste')
+        self.assertEqual(len(prev['tracks']), 1)
+        self.assertEqual(prev['tracks'][0]['title'], 'Never Gonna Give You Up')
+        self.assertEqual(prev['tracks'][0]['artist'], 'Rick Astley')
+
 
 if __name__ == '__main__':
     unittest.main()

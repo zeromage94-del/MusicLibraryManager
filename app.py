@@ -1598,40 +1598,100 @@ class NativeDownloadWorker(QThread):
                         exit_code = 1
                         self.log_sig.emit(f'Erro {svc}: {exc}')
             else:
-                # spotdl / streamrip hidden subprocess (CREATE_NO_WINDOW)
-                cmd = [c['program'], *c['args']]
-                self.proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(staging_dir),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    env=c['env'],
-                    creationflags=NO_WINDOW,
-                )
-                assert self.proc.stdout is not None
-                for raw_line in iter(self.proc.stdout.readline, b''):
+                unmatched_urls: list[str] = [url]
+                if svc == 'Spotify' and c.get('spotify_to_tidal') and c.get('tidal_token'):
+                    try:
+                        self.log_sig.emit('💎 Lendo faixas do Spotify para converter para TIDAL FLAC (ISRC)...')
+                        prev = fetch_playlist_preview(url, spotdl_bin=c.get('program'))
+                        result_title = prev.get('title') or result_title
+                        tracks = prev.get('tracks') or []
+                        matched_tracks, matched_cnt = match_tracks_to_tidal_flac(
+                            tracks, c['tidal_token'], c.get('tidal_cc', 'BR')
+                        )
+                        self.log_sig.emit(f'💎 {matched_cnt}/{len(matched_tracks)} faixa(s) encontrada(s) em FLAC no TIDAL.')
+                        tidal_urls = [t['url'] for t in matched_tracks if str(t.get('url', '')).startswith('https://tidal.com/')]
+                        unmatched_urls = [t['url'] for t in matched_tracks if not str(t.get('url', '')).startswith('https://tidal.com/')]
+                        tot_all = max(1, len(matched_tracks))
+                        for idx_t, t_url in enumerate(tidal_urls, start=1):
+                            if cancel_ev.is_set():
+                                exit_code = 130
+                                break
+                            sub_res = download_tidal_resource_native(
+                                url=t_url,
+                                token=c['tidal_token'],
+                                user_id=c.get('tidal_uid', ''),
+                                country_code=c.get('tidal_cc', 'BR'),
+                                out_dir=staging_dir,
+                                quality=c.get('tidal_quality', 'max'),
+                                covers=c.get('covers', True),
+                                threads=c.get('threads', DEFAULT_THREADS),
+                                rename_preset=c.get('preset', 'flat_artist'),
+                                ffmpeg_bin=ffmpeg_bin,
+                                fallback_404=c.get('fallback_404', True),
+                                spot_quality=c.get('spot_quality', 'm4a_raw'),
+                                pause_event=pause_ev,
+                                cancel_event=cancel_ev,
+                                on_log=self.log_sig.emit,
+                            )
+                            recent.extend(sub_res.get('files') or [])
+                            failed_items.extend(sub_res.get('failed') or [])
+                            self.progress_sig.emit(self.row, {
+                                'title': result_title, 'cur': idx_t, 'total': tot_all,
+                                'pct': int(idx_t * 100 / tot_all), 'track': sub_res.get('title', ''), 'speed': 'FLAC',
+                            })
+                        if not unmatched_urls or cancel_ev.is_set():
+                            raise StopIteration()
+                        # Download remaining unmatched tracks via spotdl below
+                        c['args'] = build_spotdl_download_args(
+                            unmatched_urls[0] if len(unmatched_urls) == 1 else url,
+                            c.get('spot_quality', 'm4a_raw'), ffmpeg_bin,
+                            threads=c.get('threads', DEFAULT_THREADS),
+                            flat_mode=flat_mode, rename_preset=c.get('preset', 'flat_artist'),
+                        ) if len(unmatched_urls) == 1 else c['args']
+                        if len(unmatched_urls) > 1:
+                            self.log_sig.emit(f'ℹ Baixando {len(unmatched_urls)} faixa(s) restante(s) sem equivalente TIDAL via spotDL HQ...')
+                    except StopIteration:
+                        pass
+                    except Exception as conv_exc:
+                        self.log_sig.emit(f'ℹ Conversão ISRC indisponível ({conv_exc}); usando spotDL HQ...')
+
+                if unmatched_urls and not cancel_ev.is_set():
+                    if svc == 'Spotify' and c.get('spotify_to_tidal') and not c.get('tidal_token'):
+                        self.log_sig.emit('ℹ Token TIDAL não conectado — baixando Spotify em HQ padrão.')
+                    # spotdl / streamrip hidden subprocess (CREATE_NO_WINDOW)
+                    cmd = [c['program'], *c['args']]
+                    self.proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(staging_dir),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        env=c['env'],
+                        creationflags=NO_WINDOW,
+                    )
+                    assert self.proc.stdout is not None
+                    for raw_line in iter(self.proc.stdout.readline, b''):
+                        if cancel_ev.is_set():
+                            self.abort_process_tree()
+                            exit_code = 130
+                            break
+                        line = ANSI.sub('', raw_line.decode('utf-8', 'replace')).strip()
+                        if not line:
+                            continue
+                        self.log_sig.emit(line)
+                        prog = parse_progress_line(line)
+                        if prog['pct'] is not None or prog['track'] or prog['speed']:
+                            self.progress_sig.emit(self.row, {
+                                'title': result_title,
+                                'cur': prog['item_cur'] or 0,
+                                'total': prog['item_tot'] or 0,
+                                'pct': prog['pct'],
+                                'track': prog['track'],
+                                'speed': prog['speed'],
+                            })
+                    if exit_code == 0:
+                        exit_code = self.proc.wait()
                     if cancel_ev.is_set():
-                        self.abort_process_tree()
                         exit_code = 130
-                        break
-                    line = ANSI.sub('', raw_line.decode('utf-8', 'replace')).strip()
-                    if not line:
-                        continue
-                    self.log_sig.emit(line)
-                    prog = parse_progress_line(line)
-                    if prog['pct'] is not None or prog['track'] or prog['speed']:
-                        self.progress_sig.emit(self.row, {
-                            'title': result_title,
-                            'cur': prog['item_cur'] or 0,
-                            'total': prog['item_tot'] or 0,
-                            'pct': prog['pct'],
-                            'track': prog['track'],
-                            'speed': prog['speed'],
-                        })
-                if exit_code == 0:
-                    exit_code = self.proc.wait()
-                if cancel_ev.is_set():
-                    exit_code = 130
         except Exception as exc:
             exit_code = 1
             self.log_sig.emit(f'ERRO: {exc}')
@@ -2187,6 +2247,14 @@ class MainWindow(QMainWindow):
         self.fallback_404_chk.setChecked(self.settings.value('fallback404', 'true') == 'true')
         self.fallback_404_chk.toggled.connect(lambda ch: self.settings.setValue('fallback404', 'true' if ch else 'false'))
         c.addWidget(self.fallback_404_chk)
+
+        self.spotify_to_tidal_chk = QCheckBox('💎 Converter Spotify → TIDAL FLAC (ISRC) automaticamente (requer Token TIDAL)')
+        self.spotify_to_tidal_chk.setToolTip(
+            'Lê as faixas da playlist Spotify e busca o equivalente lossless no TIDAL (requer assinatura/Token TIDAL ativo).'
+        )
+        self.spotify_to_tidal_chk.setChecked(self.settings.value('spotifyToTidalFlac', 'false') == 'true')
+        self.spotify_to_tidal_chk.toggled.connect(lambda ch: self.settings.setValue('spotifyToTidalFlac', 'true' if ch else 'false'))
+        c.addWidget(self.spotify_to_tidal_chk)
 
         opt_row = QHBoxLayout()
         self.preview_btn = QPushButton('🔍 Ver Faixas / Selecionar')
@@ -2815,6 +2883,7 @@ class MainWindow(QMainWindow):
                     'tidal_uid': tidal_info.get('user_id', ''),
                     'tidal_cc': tidal_info.get('country_code', 'BR'),
                     'fallback_404': hasattr(self, 'fallback_404_chk') and self.fallback_404_chk.isChecked(),
+                    'spotify_to_tidal': hasattr(self, 'spotify_to_tidal_chk') and self.spotify_to_tidal_chk.isChecked(),
                     'do_rg': hasattr(self, 'replaygain_chk') and self.replaygain_chk.isChecked(),
                     'do_lrc': hasattr(self, 'lrc_chk') and self.lrc_chk.isChecked(),
                     'do_compact': hasattr(self, 'compact_copy_chk') and self.compact_copy_chk.isChecked(),
