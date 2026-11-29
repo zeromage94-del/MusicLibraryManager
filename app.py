@@ -41,7 +41,7 @@ from audio_engine import (
     spectral_lossless_check,
 )
 from playlist_api import can_submit_url
-from tidal_engine import download_tidal_resource_native, download_ytdlp_native
+from tidal_engine import download_tidal_resource_native, download_ytdlp_native, preload_engine_modules
 
 APP = 'Music Library Manager'
 APP_ID = 'MusicLibraryManager'
@@ -3669,30 +3669,64 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
+_CRASH_LOG_HANDLE = None
+
+
 def _install_crash_logger():
-    """Persist any unexpected fatal Python/Qt exception to crash.log instead of vanishing silently in GUI builds."""
+    """Persist fatal Python/Qt/thread crashes and timestamps to crash.log in app_data()."""
+    global _CRASH_LOG_HANDLE
     import faulthandler, traceback
+    from PySide6.QtCore import QtMsgType, qInstallMessageHandler
     try:
         log_path = app_data() / 'crash.log'
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.is_file() and log_path.stat().st_size > 262144:
+            bak = log_path.with_suffix('.log.bak')
+            try:
+                log_path.replace(bak)
+            except OSError:
+                pass
         fh = log_path.open('a', encoding='utf-8')
+        _CRASH_LOG_HANDLE = fh
+        fh.write(f'\n=== [{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] Start MusicLibraryManager (frozen={getattr(sys, "frozen", False)}) ===\n')
+        fh.flush()
         faulthandler.enable(file=fh, all_threads=True)
+
         prev_hook = sys.excepthook
 
         def hook(exc_type, exc_val, exc_tb):
+            fh.write(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] Unhandled exception:\n')
             traceback.print_exception(exc_type, exc_val, exc_tb, file=fh)
             fh.flush()
             if prev_hook:
                 prev_hook(exc_type, exc_val, exc_tb)
 
         sys.excepthook = hook
+
+        def thread_hook(args):
+            fh.write(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] Thread exception in {getattr(args.thread, "name", "?")}: \n')
+            traceback.print_exception(args.exc_type, args.exc_value, args.exc_traceback, file=fh)
+            fh.flush()
+
+        threading.excepthook = thread_hook
+
+        def qt_msg_handler(mode, ctx, message):
+            if mode in (QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg):
+                fh.write(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] QT {mode}: {message}\n')
+                fh.flush()
+
+        qInstallMessageHandler(qt_msg_handler)
     except Exception:
         pass
 
 
 def main():
+    preload_engine_modules()
     if '--build-check' in sys.argv:
-        import mutagen  # noqa: F401
+        from concurrent.futures import ThreadPoolExecutor
+        from tidal_engine import _make_tidal_api
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda _: _make_tidal_api('test', '1', 'BR').session.close(), range(4)))
         print(f'Music Library Manager - Qt {QApplication.applicationVersion() or "6.12.0"} - importacoes OK')
         return
     _install_crash_logger()

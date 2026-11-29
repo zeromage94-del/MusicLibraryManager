@@ -20,6 +20,28 @@ from audio_engine import make_pooled_session, rank_tidal_candidates
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 _SAFE_RE = re.compile(r'[\\/:*?"<>|]+')
 _FLAC_QUALITIES = frozenset({'LOSSLESS', 'HI_RES_LOSSLESS'})
+_PRELOADED = False
+
+
+def preload_engine_modules() -> None:
+    """Import heavy downloader/Pydantic/mutagen modules on the main thread before QThread workers run."""
+    global _PRELOADED
+    if _PRELOADED:
+        return
+    import pydantic  # noqa: F401
+    import tiddl.api  # noqa: F401
+    import tiddl.download  # noqa: F401
+    import tiddl.metadata  # noqa: F401
+    import m3u8  # noqa: F401
+    import mutagen  # noqa: F401
+    import mutagen.flac  # noqa: F401
+    import mutagen.id3  # noqa: F401
+    import mutagen.mp4  # noqa: F401
+    try:
+        import yt_dlp  # noqa: F401
+    except ImportError:
+        pass
+    _PRELOADED = True
 
 
 def _try_flac_stream_pair(apis: list, track_id, want_hires: bool):
