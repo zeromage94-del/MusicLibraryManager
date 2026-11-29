@@ -1,6 +1,7 @@
 """Audio analysis, ReplayGain, LRC extraction, compact export, playlist preview, and ISRC matching."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -21,6 +22,12 @@ from flac_matcher import export_spotify_playlist, norm
 from playlist_api import identify_media_url
 
 AUDIO_EXTS = frozenset({'.flac', '.m4a', '.opus', '.mp3', '.ogg', '.wav'})
+_SPOTIFY_PATHFINDER_HASHES = {
+    'fetchPlaylist': '21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf',
+    'getAlbum': '0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f',
+}
+_VARIANT_WORDS = frozenset({'remix', 'karaoke', 'cover', 'tribute', 'instrumental', 'acapella', 'acoustic', 'live', 'sped', 'slowed'})
+_BASE_SUFFIX_RE = re.compile(r'\s*(?:-\s*(?:remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+remaster(?:ed)?|album version|radio edit|single version|explicit|clean).*|\((?:feat\.|ft\.|with|remaster(?:ed)?|\d{4}\s+remaster)[^)]*\)|\[[^\]]*(?:remaster|version|edit)[^\]]*\])\s*$', re.I)
 
 
 def _read_pcm_slice(filepath: Path, ffmpeg_bin: str | None = None, max_seconds: int = 30) -> tuple[np.ndarray, int]:
@@ -246,15 +253,175 @@ def _tidal_get_json(path_and_query: str, token: str, timeout: int = 12) -> dict:
         raise ValueError(f'Falha de conexão com TIDAL: {exc}') from exc
 
 
-def _fetch_spotify_embed_preview(url: str, timeout: int = 12) -> dict | None:
-    """Fast, zero-CMD, login-free Spotify playlist/album/track parser via Spotify embed JSON."""
-    parts = urlsplit(url.strip())
-    segs = [s for s in parts.path.split('/') if s]
+def _parse_spotify_resource(url: str) -> tuple[str, str] | None:
+    segs = [s for s in urlsplit(url.strip()).path.split('/') if s]
     if segs and segs[0].lower().startswith('intl-'):
         segs = segs[1:]
     if len(segs) < 2 or segs[0].lower() not in ('playlist', 'album', 'track'):
         return None
-    kind, res_id = segs[0].lower(), segs[1]
+    return segs[0].lower(), segs[1]
+
+
+def _refresh_spotify_pathfinder_hash(op_name: str, html: str = '', timeout: int = 8) -> str:
+    """Refresh a Spotify GraphQL persistedQuery sha256Hash from live open.spotify.com bundles."""
+    pat = re.compile(rf'"{re.escape(op_name)}"[^}}]{{0,140}}"([0-9a-f]{{64}})"')
+    js_urls = re.findall(r'https://[^"\']+?\.js', html) if html else []
+    if not js_urls:
+        try:
+            req = Request('https://open.spotify.com/', headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
+            with urlopen(req, timeout=timeout) as resp:
+                js_urls = re.findall(r'https://open\.spotifycdn\.com/cdn/build/[^"\']+\.js', resp.read().decode('utf-8', 'replace'))
+        except Exception:
+            return ''
+    for jurl in js_urls[:12]:
+        try:
+            with urlopen(Request(jurl, headers={'User-Agent': 'Mozilla/5.0'}), timeout=timeout) as resp:
+                m = pat.search(resp.read().decode('utf-8', 'replace'))
+                if m:
+                    _SPOTIFY_PATHFINDER_HASHES[op_name] = m.group(1)
+                    return m.group(1)
+        except Exception:
+            continue
+    return ''
+
+
+def _fetch_spotify_pathfinder_preview(kind: str, res_id: str, emb_html: str = '', tok: str = '', timeout: int = 12) -> dict | None:
+    """Paginate full Spotify playlists and albums (>100 tracks) via Spotify Web Pathfinder GraphQL."""
+    if kind not in ('playlist', 'album'):
+        return None
+    op_name = 'fetchPlaylist' if kind == 'playlist' else 'getAlbum'
+    if not tok:
+        if not emb_html:
+            try:
+                req = Request(f'https://open.spotify.com/embed/{kind}/{res_id}', headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
+                with urlopen(req, timeout=timeout) as resp:
+                    emb_html = resp.read().decode('utf-8', 'replace')
+            except Exception:
+                return None
+        m_tok = re.search(r'"accessToken":"([^"]+)"', emb_html)
+        if not m_tok:
+            return None
+        tok = m_tok.group(1)
+
+    sha = _SPOTIFY_PATHFINDER_HASHES.get(op_name, '')
+    if not sha:
+        return None
+
+    def query_page(offset: int, qhash: str) -> dict:
+        variables = (
+            {'uri': f'spotify:playlist:{res_id}', 'offset': offset, 'limit': 100, 'enableWatchFeedEntrypoint': False}
+            if kind == 'playlist'
+            else {'uri': f'spotify:album:{res_id}', 'locale': '', 'offset': offset, 'limit': 100}
+        )
+        body = json.dumps({
+            'variables': variables,
+            'operationName': op_name,
+            'extensions': {'persistedQuery': {'version': 1, 'sha256Hash': qhash}},
+        }).encode('utf-8')
+        req = Request(
+            'https://api-partner.spotify.com/pathfinder/v2/query',
+            data=body,
+            headers={
+                'Authorization': f'Bearer {tok}',
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'app-platform': 'WebPlayer',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+            },
+            method='POST',
+        )
+        with urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode('utf-8', 'replace'))
+
+    tracks: list[dict] = []
+    title = f'Spotify {kind}'
+    offset = 0
+    refreshed = False
+    while offset < 10000:
+        try:
+            payload = query_page(offset, sha)
+        except Exception:
+            return None
+        if payload.get('errors') and not refreshed:
+            refreshed = True
+            new_sha = _refresh_spotify_pathfinder_hash(op_name, emb_html, timeout=8)
+            if new_sha and new_sha != sha:
+                sha = new_sha
+                try:
+                    payload = query_page(offset, sha)
+                except Exception:
+                    return None
+        data_root = payload.get('data') or {}
+        if kind == 'playlist':
+            root = data_root.get('playlistV2') or {}
+            if offset == 0:
+                title = str(root.get('name') or title)
+            block = root.get('content') or {}
+            total = int(block.get('totalCount') or 0)
+            items = block.get('items') or []
+            for it in items:
+                td = ((it.get('itemV2') or {}).get('data') or {})
+                if td.get('__typename') != 'Track':
+                    continue
+                uri = str(td.get('uri') or '')
+                tid = uri.split(':')[-1] if uri.startswith('spotify:track:') else ''
+                arts = ', '.join(
+                    str((a.get('profile') or {}).get('name') or '')
+                    for a in ((td.get('artists') or {}).get('items') or [])
+                    if (a.get('profile') or {}).get('name')
+                )
+                dur_ms = int((td.get('trackDuration') or {}).get('totalMilliseconds') or 0)
+                tracks.append({
+                    'index': len(tracks) + 1,
+                    'title': str(td.get('name') or f'Faixa {len(tracks) + 1}'),
+                    'artist': arts,
+                    'album': str((td.get('albumOfTrack') or {}).get('name') or ''),
+                    'duration_s': dur_ms // 1000,
+                    'isrc': '',
+                    'quality': 'Spotify HQ (ou TIDAL FLAC)',
+                    'url': f'https://open.spotify.com/track/{tid}' if tid else f'https://open.spotify.com/{kind}/{res_id}',
+                })
+        else:
+            root = data_root.get('albumUnion') or {}
+            if offset == 0:
+                title = str(root.get('name') or title)
+            block = root.get('tracksV2') or root.get('tracks') or {}
+            total = int(block.get('totalCount') or 0)
+            items = block.get('items') or []
+            for it in items:
+                td = it.get('track') or it
+                uri = str(td.get('uri') or '')
+                tid = uri.split(':')[-1] if uri.startswith('spotify:track:') else ''
+                arts = ', '.join(
+                    str((a.get('profile') or {}).get('name') or '')
+                    for a in ((td.get('artists') or {}).get('items') or [])
+                    if (a.get('profile') or {}).get('name')
+                )
+                dur_ms = int((td.get('duration') or {}).get('totalMilliseconds') or 0)
+                tracks.append({
+                    'index': len(tracks) + 1,
+                    'title': str(td.get('name') or f'Faixa {len(tracks) + 1}'),
+                    'artist': arts,
+                    'album': title,
+                    'duration_s': dur_ms // 1000,
+                    'isrc': '',
+                    'quality': 'Spotify HQ (ou TIDAL FLAC)',
+                    'url': f'https://open.spotify.com/track/{tid}' if tid else f'https://open.spotify.com/{kind}/{res_id}',
+                })
+        offset += len(items)
+        if not items or (total and offset >= total):
+            break
+    if not tracks:
+        return None
+    return {'title': title, 'source': 'Spotify', 'tracks': tracks}
+
+
+def _fetch_spotify_embed_preview(url: str, timeout: int = 12) -> dict | None:
+    """Fast, zero-CMD, login-free Spotify playlist/album/track parser via Spotify embed JSON."""
+    parsed = _parse_spotify_resource(url)
+    if not parsed:
+        return None
+    kind, res_id = parsed
     emb_url = f'https://open.spotify.com/embed/{kind}/{res_id}'
     req = Request(emb_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}, method='GET')
     try:
@@ -262,6 +429,11 @@ def _fetch_spotify_embed_preview(url: str, timeout: int = 12) -> dict | None:
             html = resp.read().decode('utf-8', 'replace')
     except Exception:
         return None
+    m_tok = re.search(r'"accessToken":"([^"]+)"', html)
+    if m_tok and kind in ('playlist', 'album'):
+        full = _fetch_spotify_pathfinder_preview(kind, res_id, emb_html=html, tok=m_tok.group(1), timeout=timeout)
+        if full and full.get('tracks'):
+            return full
     m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
     if not m:
         return None
@@ -381,8 +553,8 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
     if svc == 'Spotify':
         fast = _fetch_spotify_embed_preview(ident)
         if fast and fast.get('tracks'):
-            if len(fast['tracks']) >= 100:
-                fast['note'] = 'O embed público do Spotify retorna até 100 faixas por playlist sem login (limitação da API do Spotify).'
+            if len(fast['tracks']) == 100 and '/playlist/' in ident:
+                fast['note'] = 'O embed público do Spotify retornou 100 faixas (fallback). Playlists completas usam paginação Web.'
             return fast
         if spotdl_bin:
             try:
@@ -433,50 +605,130 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
     raise ValueError(f'Pré-visualização indisponível para {svc}.')
 
 
+def _candidate_field(c, name: str, default=None):
+    return c.get(name, default) if isinstance(c, dict) else getattr(c, name, default)
+
+
+def _candidate_quality_rank(c) -> int:
+    """Rank TIDAL track releases: 0=HI_RES_LOSSLESS, 1=LOSSLESS, 2=other."""
+    mm = _candidate_field(c, 'mediaMetadata')
+    tags = (_candidate_field(mm, 'tags') or []) if mm is not None else []
+    aq = str(_candidate_field(c, 'audioQuality') or '')
+    if 'HIRES_LOSSLESS' in tags or aq == 'HI_RES_LOSSLESS':
+        return 0
+    if 'LOSSLESS' in tags or aq == 'LOSSLESS':
+        return 1
+    return 2
+
+
+def _artist_matches(target_artist: str, cand_artist: str) -> bool:
+    if not target_artist or not cand_artist:
+        return True
+    ca = norm(cand_artist)
+    parts = [norm(p) for p in re.split(r',|&|feat\.?|ft\.?', target_artist, flags=re.I) if p.strip()]
+    return any(p and (p in ca or ca in p) for p in parts) or norm(target_artist) in ca
+
+
+def _variant_mismatch(orig_title: str, cand_title: str) -> bool:
+    ow = set(norm(orig_title).split())
+    cw = set(norm(cand_title).split())
+    return any(w in (cw - ow) for w in _VARIANT_WORDS)
+
+
+def rank_tidal_candidates(candidates: list, title: str, artist: str = '', duration_s: int = 0,
+                          isrc: str = '', exclude_id=None) -> list:
+    """Return matching TIDAL track candidates ordered highest lossless quality first (Hi-Res > 16-bit)."""
+    isrc_u = (isrc or '').strip().upper()
+    t_exact = norm(title)
+    t_base = norm(_BASE_SUFFIX_RE.sub('', title or ''))
+    pool = [c for c in candidates if exclude_id is None or _candidate_field(c, 'id') != exclude_id]
+    pool.sort(key=_candidate_quality_rank)
+
+    matches: list = []
+    seen_ids: set = set()
+
+    def add(c):
+        cid = _candidate_field(c, 'id')
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            matches.append(c)
+
+    if isrc_u:
+        for c in pool:
+            if str(_candidate_field(c, 'isrc') or '').strip().upper() == isrc_u:
+                add(c)
+
+    if t_exact or t_base:
+        for strict_title in (True, False):
+            for c in pool:
+                ct_raw = str(_candidate_field(c, 'title') or '')
+                if _variant_mismatch(title, ct_raw):
+                    continue
+                ct = norm(ct_raw)
+                ct_base = norm(_BASE_SUFFIX_RE.sub('', ct_raw))
+                title_ok = (ct == t_exact) if strict_title else (ct_base == t_base and bool(t_base))
+                if not title_ok:
+                    continue
+                c_art_obj = _candidate_field(c, 'artist')
+                c_art = str(_candidate_field(c_art_obj, 'name') or '') if c_art_obj is not None else ''
+                if not _artist_matches(artist, c_art):
+                    continue
+                c_dur = int(_candidate_field(c, 'duration') or 0)
+                if duration_s == 0 or c_dur == 0 or abs(duration_s - c_dur) <= 6:
+                    add(c)
+    matches.sort(key=lambda c: (
+        0 if (isrc_u and str(_candidate_field(c, 'isrc') or '').strip().upper() == isrc_u) else 1,
+        _candidate_quality_rank(c),
+        0 if norm(str(_candidate_field(c, 'title') or '')) == t_exact else 1,
+    ))
+    return matches
+
+
 def match_tracks_to_tidal_flac(tracks: list[dict], tidal_token: str, country_code: str = 'BR') -> tuple[list[dict], int]:
-    """Match Spotify/Web tracks to TIDAL lossless FLAC tracks using ISRC first, then normalized artist+title."""
+    """Match Spotify/Web tracks to highest-resolution TIDAL lossless FLAC releases concurrently."""
     if not tidal_token:
         raise ValueError('Token TIDAL necessário para buscar equivalentes FLAC.')
     cc = (country_code or 'BR').strip().upper()
-    matched_count = 0
-    out: list[dict] = []
-    for item in tracks:
+
+    def match_one(item: dict) -> dict:
         copy = dict(item)
         if str(copy.get('url', '')).startswith('https://tidal.com/'):
-            out.append(copy)
-            continue
+            return copy
         isrc = str(copy.get('isrc') or '').strip().upper()
-        title_n = norm(copy.get('title') or '')
-        artist_n = norm(copy.get('artist') or '')
+        title_s = str(copy.get('title') or '')
+        artist_s = str(copy.get('artist') or '')
         dur = int(copy.get('duration_s') or 0)
-        q_str = f'{copy.get("artist", "")} {copy.get("title", "")}'.strip()
+        primary_art = re.split(r',|&|feat\.?|ft\.?', artist_s, flags=re.I)[0].strip()
+        base_title = _BASE_SUFFIX_RE.sub('', title_s).strip()
+        queries = []
+        for q in (f'{artist_s} {title_s}'.strip(), f'{primary_art} {base_title}'.strip()):
+            if q and q not in queries:
+                queries.append(q)
+
         found = None
-        if q_str:
+        for q_str in queries:
             try:
-                res = _tidal_get_json(f'search/tracks?query={quote(q_str)}&limit=8&countryCode={cc}', tidal_token, timeout=8)
-                candidates = res.get('items') or []
-                # 1. Exact ISRC match
-                if isrc:
-                    found = next((c for c in candidates if str(c.get('isrc') or '').strip().upper() == isrc), None)
-                # 2. Normalized artist + title + duration within 4s
-                if found is None and title_n:
-                    for c in candidates:
-                        c_title = norm(c.get('title') or '')
-                        c_art = norm((c.get('artist') or {}).get('name') or '')
-                        c_dur = int(c.get('duration') or 0)
-                        if c_title == title_n and (not artist_n or artist_n in c_art or c_art in artist_n):
-                            if dur == 0 or c_dur == 0 or abs(dur - c_dur) <= 4:
-                                found = c
-                                break
+                res = _tidal_get_json(f'search/tracks?query={quote(q_str)}&limit=25&countryCode={cc}', tidal_token, timeout=8)
+                ranked = rank_tidal_candidates(res.get('items') or [], title_s, artist_s, duration_s=dur, isrc=isrc)
+                if ranked:
+                    found = ranked[0]
+                    break
             except Exception:
-                found = None
+                continue
+
         if found and found.get('id'):
             copy['url'] = f'https://tidal.com/track/{found["id"]}'
             copy['source_override'] = 'TIDAL'
-            copy['quality'] = str(found.get('audioQuality') or 'LOSSLESS')
+            copy['quality'] = 'HI_RES_LOSSLESS' if _candidate_quality_rank(found) == 0 else str(found.get('audioQuality') or 'LOSSLESS')
             copy['matched_tidal'] = True
-            matched_count += 1
-        out.append(copy)
+        return copy
+
+    if len(tracks) <= 1:
+        out = [match_one(t) for t in tracks]
+    else:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            out = list(pool.map(match_one, tracks))
+    matched_count = sum(1 for c in out if c.get('matched_tidal'))
     return out, matched_count
 
 

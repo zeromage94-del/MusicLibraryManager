@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime
+import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -13,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl, QThread, Signal
@@ -46,7 +48,11 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 AUDIO_DOWNLOAD_EXTS = frozenset({'.flac', '.m4a', '.opus', '.mp3', '.ogg', '.wav'})
 DEFAULT_THREADS = 8
-DEFAULT_TIDAL_AUTH_B64 = 'ZlgySnhkbW50WldLMGl4VDsxTm45QWZEQWp4cmdKRkpiS05XTGVBeUtHVkdtSU51WFBQTEhWWEF2eEFnPQ=='
+# OAuth2 device-flow credentials (4N3n... unlocks 16-bit LOSSLESS FLAC across full TIDAL catalog)
+DEFAULT_TIDAL_AUTH_B64 = 'NE4zbjZRMXg5NUxMNUs3cDtvS09YZkpXMzcxY1g2eGFaMFB5aGdHTkJkTkxsQlpkNEFLS1lvdWdNamlrPQ=='
+LEGACY_HIRES_TIDAL_AUTH_B64 = 'ZlgySnhkbW50WldLMGl4VDsxTm45QWZEQWp4cmdKRkpiS05XTGVBeUtHVkdtSU51WFBQTEhWWEF2eEFnPQ=='
+PKCE_TIDAL_AUTH_B64 = 'NkJEU1JkcEs5aHFFQlRnVTt4ZXVQbVk3bmJwWjlJSWJMQWNROTNzaGthMVZOaGVVQXFONkljc3pqVEc4PQ=='
+PKCE_REDIRECT_URI = 'https://tidal.com/android/login/auth'
 
 SPOTIFY_QUALITIES = {
     'm4a_raw': ('m4a', 'disable', 'M4A / AAC Original (máxima qualidade sem recodificar)'),
@@ -135,6 +141,10 @@ def read_tidal_token_info(config_dir: Path | None = None) -> dict:
             token = str(auth.get('token') or auth.get('access_token') or '').strip()
             if token:
                 claims = _decode_jwt_claims(token)
+                hires_tok = str(auth.get('hires_token') or '').strip()
+                cid_num = claims.get('cid')
+                # cid 13319 (legacy Android Automotive HiRes) alone downgrades 16-bit LOSSLESS tracks to HIGH/M4A
+                lossless_16_blocked = (cid_num == 13319) and not hires_tok
                 return {
                     'connected': True,
                     'token': token,
@@ -142,11 +152,20 @@ def read_tidal_token_info(config_dir: Path | None = None) -> dict:
                     'expires': int(auth.get('expires') or auth.get('expires_at') or claims.get('exp') or 0),
                     'user_id': str(auth.get('user_id') or claims.get('uid') or '').strip(),
                     'country_code': str(auth.get('country_code') or claims.get('cc') or '').strip().upper(),
+                    'cid': cid_num,
+                    'hires_token': hires_tok,
+                    'hires_refresh_token': str(auth.get('hires_refresh_token') or '').strip(),
+                    'hires_expires': int(auth.get('hires_expires') or 0),
+                    'lossless_16_blocked': lossless_16_blocked,
                     'source': str(candidate),
                 }
         except Exception:
             continue
-    return {'connected': False, 'token': '', 'refresh_token': '', 'expires': 0, 'user_id': '', 'country_code': '', 'source': ''}
+    return {
+        'connected': False, 'token': '', 'refresh_token': '', 'expires': 0, 'user_id': '',
+        'country_code': '', 'cid': None, 'hires_token': '', 'hires_refresh_token': '',
+        'hires_expires': 0, 'lossless_16_blocked': False, 'source': '',
+    }
 
 
 def is_tidal_logged_in(config_dir: Path | None = None) -> bool:
@@ -292,16 +311,48 @@ def tidal_poll_device_token(device_code: str, custom_auth: str = '', timeout: in
         raise ValueError(f'Erro de conexão durante autorização TIDAL: {exc}') from exc
 
 
-def tidal_refresh_token(refresh_token: str, custom_auth: str = '', timeout: int = 12) -> dict:
-    """Refresh an expiring TIDAL OAuth2 access token using refresh_token."""
-    cid, csec = _tidal_oauth_credentials(custom_auth)
-    basic = base64.b64encode(f'{cid}:{csec}'.encode('utf-8')).decode('ascii')
+def _decode_auth_b64(b64_str: str) -> tuple[str, str]:
+    cid, csec = base64.b64decode(b64_str).decode('ascii').split(';', 1)
+    return cid, csec
+
+
+def tidal_pkce_start() -> dict:
+    """Create a TIDAL PKCE authorization URL (unlocks BOTH 16-bit LOSSLESS and 24-bit HI_RES_LOSSLESS)."""
+    cid_pkce, _ = _decode_auth_b64(PKCE_TIDAL_AUTH_B64)
+    cv = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b'=').decode('ascii')
+    cc = base64.urlsafe_b64encode(hashlib.sha256(cv.encode('ascii')).digest()).rstrip(b'=').decode('ascii')
+    cuk = secrets.token_hex(8)
+    url = 'https://login.tidal.com/authorize?' + urlencode({
+        'response_type': 'code',
+        'redirect_uri': PKCE_REDIRECT_URI,
+        'client_id': cid_pkce,
+        'lang': 'EN',
+        'appMode': 'android',
+        'client_unique_key': cuk,
+        'code_challenge': cc,
+        'code_challenge_method': 'S256',
+        'restrict_signup': 'true',
+    })
+    return {'url': url, 'code_verifier': cv, 'client_unique_key': cuk}
+
+
+def tidal_pkce_exchange(redirect_url: str, code_verifier: str, client_unique_key: str, timeout: int = 12) -> dict:
+    """Exchange a pasted TIDAL PKCE redirect URL (?code=...) for a full 16+24-bit token dict."""
+    qs = parse_qs(urlsplit(redirect_url.strip()).query)
+    code = (qs.get('code') or [''])[0].strip()
+    if not code:
+        raise ValueError('Cole a URL completa de redirecionamento do TIDAL contendo "?code=...".')
+    cid_pkce, csec_pkce = _decode_auth_b64(PKCE_TIDAL_AUTH_B64)
     body = urlencode({
-        'client_id': cid,
-        'refresh_token': refresh_token.strip(),
-        'grant_type': 'refresh_token',
+        'code': code,
+        'client_id': cid_pkce,
+        'grant_type': 'authorization_code',
+        'redirect_uri': PKCE_REDIRECT_URI,
         'scope': 'r_usr+w_usr+w_sub',
+        'code_verifier': code_verifier,
+        'client_unique_key': client_unique_key,
     }).encode('utf-8')
+    basic = base64.b64encode(f'{cid_pkce}:{csec_pkce}'.encode('utf-8')).decode('ascii')
     req = Request(
         'https://auth.tidal.com/v1/oauth2/token',
         data=body,
@@ -312,34 +363,89 @@ def tidal_refresh_token(refresh_token: str, custom_auth: str = '', timeout: int 
         },
         method='POST',
     )
-    with urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode('utf-8', 'replace'))
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode('utf-8', 'replace'))
+    except HTTPError as exc:
+        raise ValueError(f'Falha no login PKCE (HTTP {exc.code}): {exc.read().decode("utf-8", "replace")[:200]}') from exc
+
+
+def tidal_refresh_token(refresh_token: str, custom_auth: str = '', timeout: int = 12, cid_hint: int | None = None) -> dict:
+    """Refresh an expiring TIDAL OAuth2 access token using refresh_token."""
+    if custom_auth:
+        pairs = [_tidal_oauth_credentials(custom_auth)]
+    elif cid_hint == 13319:
+        pairs = [_decode_auth_b64(LEGACY_HIRES_TIDAL_AUTH_B64)]
+    else:
+        pairs = [_tidal_oauth_credentials(''), _decode_auth_b64(PKCE_TIDAL_AUTH_B64), _decode_auth_b64(LEGACY_HIRES_TIDAL_AUTH_B64)]
+    last_exc = None
+    for cid, csec in pairs:
+        basic = base64.b64encode(f'{cid}:{csec}'.encode('utf-8')).decode('ascii')
+        body = urlencode({
+            'client_id': cid,
+            'refresh_token': refresh_token.strip(),
+            'grant_type': 'refresh_token',
+            'scope': 'r_usr+w_usr+w_sub',
+        }).encode('utf-8')
+        req = Request(
+            'https://auth.tidal.com/v1/oauth2/token',
+            data=body,
+            headers={
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Accept': 'application/json',
+                'Authorization': f'Basic {basic}',
+            },
+            method='POST',
+        )
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode('utf-8', 'replace'))
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc or ValueError('Falha ao atualizar token TIDAL.')
 
 
 def refresh_tidal_token_if_needed(config_dir: Path | None = None, music_dir: Path | None = None) -> dict:
-    """Silently refresh TIDAL token if <24h remain and refresh_token is available."""
+    """Silently refresh TIDAL primary and companion tokens if <24h remain and refresh_token is available."""
     info = read_tidal_token_info(config_dir)
     if not info.get('connected'):
         return info
+    now_ts = int(time.time())
     exp = int(info.get('expires') or 0)
     ref = str(info.get('refresh_token') or '').strip()
-    if exp > 0 and ref and (exp - int(time.time())) < 86400:
+    changed = False
+    new_tok, new_ref, new_exp = info['token'], ref, exp
+    if exp > 0 and ref and (exp - now_ts) < 86400:
         try:
-            tok = tidal_refresh_token(ref)
+            tok = tidal_refresh_token(ref, cid_hint=info.get('cid'))
             if tok.get('access_token'):
-                new_exp = int(time.time()) + int(tok.get('expires_in') or 3600)
-                save_tidal_token(
-                    config_dir or (app_data() / 'tiddl'),
-                    music_dir or (Path.home() / 'Music' / 'Music Library Manager'),
-                    str(tok['access_token']),
-                    str(tok.get('refresh_token') or ref),
-                    info.get('user_id') or '',
-                    info.get('country_code') or 'BR',
-                    new_exp,
-                )
-                return read_tidal_token_info(config_dir)
+                new_tok = str(tok['access_token'])
+                new_ref = str(tok.get('refresh_token') or ref)
+                new_exp = now_ts + int(tok.get('expires_in') or 3600)
+                changed = True
         except Exception:
             pass
+    href = str(info.get('hires_refresh_token') or '').strip()
+    hexp = int(info.get('hires_expires') or 0)
+    htok = str(info.get('hires_token') or '').strip()
+    if htok and href and hexp > 0 and (hexp - now_ts) < 86400:
+        try:
+            ht = tidal_refresh_token(href, cid_hint=13319)
+            if ht.get('access_token'):
+                htok = str(ht['access_token'])
+                href = str(ht.get('refresh_token') or href)
+                hexp = now_ts + int(ht.get('expires_in') or 3600)
+                changed = True
+        except Exception:
+            pass
+    if changed:
+        save_tidal_token(
+            config_dir or (app_data() / 'tiddl'),
+            music_dir or (Path.home() / 'Music' / 'Music Library Manager'),
+            new_tok, new_ref, info.get('user_id') or '', info.get('country_code') or 'BR', new_exp,
+            hires_token=htok, hires_refresh_token=href, hires_expires=hexp,
+        )
+        return read_tidal_token_info(config_dir)
     return info
 
 
@@ -360,8 +466,9 @@ def token_expiry_summary(info: dict) -> tuple[str, bool]:
 
 def save_tidal_token(config_dir: Path, music_dir: Path, access_token: str, refresh_token: str = '',
                      user_id: str = '', country_code: str = '', expires: int = 0,
-                     quality: str = 'max', covers: bool = True, threads: int = DEFAULT_THREADS) -> dict:
-    """Persist TIDAL token atomically for both tiddl 2.x (tiddl.json) and tiddl 3.x (auth.json)."""
+                     quality: str = 'max', covers: bool = True, threads: int = DEFAULT_THREADS,
+                     hires_token: str = '', hires_refresh_token: str = '', hires_expires: int = 0) -> dict:
+    """Persist TIDAL token atomically for both tiddl 2.x (tiddl.json) and tiddl 3.x (auth.json), preserving companion HiRes token."""
     token = access_token.strip()
     if token.lower().startswith('bearer '):
         token = token[7:].strip()
@@ -375,6 +482,18 @@ def save_tidal_token(config_dir: Path, music_dir: Path, access_token: str, refre
         exp = int(time.time()) + (604800 if not refresh_token.strip() else 3600)
     uid = str(user_id or claims.get('uid') or '').strip()
     cc = str(country_code or claims.get('cc') or 'US').strip().upper() or 'US'
+
+    prev_info = read_tidal_token_info(config_dir)
+    if not hires_token and claims.get('cid') != 13319:
+        if prev_info.get('cid') == 13319 and prev_info.get('token'):
+            hires_token = str(prev_info['token'])
+            hires_refresh_token = str(prev_info.get('refresh_token') or '')
+            hires_expires = int(prev_info.get('expires') or 0)
+        elif prev_info.get('hires_token'):
+            hires_token = str(prev_info['hires_token'])
+            hires_refresh_token = str(prev_info.get('hires_refresh_token') or '')
+            hires_expires = int(prev_info.get('hires_expires') or 0)
+
     auth_v2 = {
         'token': token,
         'refresh_token': refresh_token.strip(),
@@ -382,6 +501,10 @@ def save_tidal_token(config_dir: Path, music_dir: Path, access_token: str, refre
         'user_id': uid,
         'country_code': cc,
     }
+    if hires_token:
+        auth_v2['hires_token'] = hires_token
+        auth_v2['hires_refresh_token'] = hires_refresh_token
+        auth_v2['hires_expires'] = hires_expires
     write_tiddl_config(config_dir, music_dir, quality, covers, major=2, threads=threads)
     json_path = config_dir / 'tiddl.json'
     loaded = {}
@@ -404,6 +527,10 @@ def save_tidal_token(config_dir: Path, music_dir: Path, access_token: str, refre
         'user_id': auth_v2['user_id'],
         'country_code': auth_v2['country_code'],
     }
+    if hires_token:
+        auth_v3['hires_token'] = hires_token
+        auth_v3['hires_refresh_token'] = hires_refresh_token
+        auth_v3['hires_expires'] = hires_expires
     staging_v3 = config_dir / 'auth.json.tmp'
     staging_v3.write_text(json.dumps(auth_v3, indent=2, ensure_ascii=False), encoding='utf-8')
     staging_v3.replace(config_dir / 'auth.json')
@@ -1079,7 +1206,7 @@ class TidalTokenDialog(QDialog):
         d1.setWordWrap(True)
         ol.addWidget(d1)
         row1 = QHBoxLayout()
-        self.browser_btn = QPushButton('Abrir login TIDAL no navegador')
+        self.browser_btn = QPushButton('⚡ Conectar TIDAL 1-Clique (FLAC 16-bit + Hi-Res Híbrido)')
         self.browser_btn.setObjectName('primary')
         self.browser_btn.clicked.connect(self._start_browser_auth)
         row1.addWidget(self.browser_btn)
@@ -1091,6 +1218,21 @@ class TidalTokenDialog(QDialog):
         self.device_lbl.setObjectName('sub')
         self.device_lbl.setWordWrap(True)
         ol.addWidget(self.device_lbl)
+
+        pkce_row = QHBoxLayout()
+        self.pkce_btn = QPushButton('💎 Login Completo PKCE (16-bit + 24-bit Hi-Res em 1 Token)')
+        self.pkce_btn.clicked.connect(self._start_pkce_auth)
+        pkce_row.addWidget(self.pkce_btn)
+        self.pkce_url_input = QLineEdit()
+        self.pkce_url_input.setPlaceholderText('Cole aqui a URL final https://tidal.com/android/login/auth?code=...')
+        self.pkce_url_input.setVisible(False)
+        pkce_row.addWidget(self.pkce_url_input, stretch=1)
+        self.pkce_confirm_btn = QPushButton('Confirmar PKCE')
+        self.pkce_confirm_btn.setObjectName('primary')
+        self.pkce_confirm_btn.setVisible(False)
+        self.pkce_confirm_btn.clicked.connect(self._finish_pkce_auth)
+        pkce_row.addWidget(self.pkce_confirm_btn)
+        ol.addLayout(pkce_row)
         layout.addWidget(oauth_card)
 
         manual_card = QFrame()
@@ -1170,13 +1312,70 @@ class TidalTokenDialog(QDialog):
         if info.get('connected'):
             uid = info.get('user_id') or 'ativo'
             cc = info.get('country_code') or 'BR'
-            self.status_banner.setObjectName('pill')
-            self.status_banner.setText(f'Token TIDAL ativo — Conta: {uid} ({cc})')
+            if info.get('lossless_16_blocked'):
+                self.status_banner.setObjectName('pillwarn')
+                self.status_banner.setText(
+                    f'⚠ Token TIDAL antigo (Conta {uid} • {cc}): só baixa 24-bit Hi-Res e faixas 16-bit vêm M4A.\n'
+                    'Clique em "Conectar TIDAL 1-Clique" acima para destravar FLAC em 100% do catálogo (preservando 24-bit).'
+                )
+            elif info.get('hires_token'):
+                self.status_banner.setObjectName('pill')
+                self.status_banner.setText(f'Token Híbrido TIDAL ativo (FLAC 16-bit + 24-bit Hi-Res) — Conta: {uid} ({cc})')
+            else:
+                self.status_banner.setObjectName('pill')
+                self.status_banner.setText(f'Token TIDAL FLAC ativo — Conta: {uid} ({cc})')
         else:
             self.status_banner.setObjectName('pillwarn')
             self.status_banner.setText('Nenhum token TIDAL salvo — faça login ou cole o Token abaixo para baixar FLAC.')
         self.status_banner.style().unpolish(self.status_banner)
         self.status_banner.style().polish(self.status_banner)
+
+    def _start_pkce_auth(self):
+        self._pkce_state = tidal_pkce_start()
+        self.pkce_url_input.clear()
+        self.pkce_url_input.setVisible(True)
+        self.pkce_confirm_btn.setVisible(True)
+        self.device_lbl.setText(
+            '1) Faça login no TIDAL no navegador.\n'
+            '2) Após concluir, copie a URL da barra de endereços (https://tidal.com/android/login/auth?code=...) '
+            'e cole no campo acima, depois clique em "Confirmar PKCE".'
+        )
+        QDesktopServices.openUrl(QUrl(self._pkce_state['url']))
+
+    def _finish_pkce_auth(self):
+        st = getattr(self, '_pkce_state', None)
+        redir = self.pkce_url_input.text().strip()
+        if not st or not redir:
+            QMessageBox.warning(self, APP, 'Abra o login PKCE primeiro e cole a URL com ?code=...')
+            return
+        self.pkce_confirm_btn.setEnabled(False)
+        self.device_lbl.setText('Validando login PKCE junto ao TIDAL...')
+
+        def task():
+            return tidal_pkce_exchange(redir, st['code_verifier'], st['client_unique_key'])
+
+        def done(tok, err):
+            self.pkce_confirm_btn.setEnabled(True)
+            if err or not tok:
+                self.device_lbl.setText('Erro no PKCE: ' + str(err))
+                return
+            user_obj = tok.get('user') or {}
+            save_tidal_token(
+                app_data() / 'tiddl', self.host.choose_base(),
+                str(tok['access_token']), str(tok.get('refresh_token') or ''),
+                str(user_obj.get('userId') or ''), str(user_obj.get('countryCode') or 'BR'),
+                int(time.time()) + int(tok.get('expires_in') or 3600),
+                str(self.host.quality.currentData()),
+                self.host.covers.isChecked(),
+                self.host._current_threads(),
+            )
+            self.pkce_url_input.setVisible(False)
+            self.pkce_confirm_btn.setVisible(False)
+            self.device_lbl.setText('Login PKCE salvo com sucesso (FLAC 16-bit + 24-bit Hi-Res)!')
+            self._refresh_status()
+            self.tokenUpdated.emit()
+
+        self._run_bg(task, done)
 
     def _run_bg(self, fn, on_done):
         job = BgWorker(fn, self)
@@ -1548,6 +1747,22 @@ class NativeDownloadWorker(QThread):
         failed_items: list[dict] = []
         recent: list[Path] = []
 
+        fallback_q = 'm4a_raw' if c.get('spot_quality') == 'tidal_flac' else c.get('spot_quality', 'm4a_raw')
+
+        def run_ytdlp(target_url: str, with_progress: bool = False):
+            return download_ytdlp_native(
+                url=target_url,
+                svc=svc,
+                out_dir=staging_dir,
+                quality_key=fallback_q,
+                rename_preset=c.get('preset', 'flat_artist'),
+                ffmpeg_bin=ffmpeg_bin,
+                pause_event=pause_ev,
+                cancel_event=cancel_ev,
+                on_progress=(lambda d: self.progress_sig.emit(self.row, d)) if with_progress else None,
+                on_log=self.log_sig.emit,
+            )
+
         try:
             if svc == 'TIDAL' and c.get('tidal_token'):
                 res = download_tidal_resource_native(
@@ -1562,11 +1777,12 @@ class NativeDownloadWorker(QThread):
                     rename_preset=c.get('preset', 'flat_artist'),
                     ffmpeg_bin=ffmpeg_bin,
                     fallback_404=c.get('fallback_404', True),
-                    spot_quality=c.get('spot_quality', 'm4a_raw'),
+                    spot_quality=fallback_q,
                     pause_event=pause_ev,
                     cancel_event=cancel_ev,
                     on_progress=lambda d: self.progress_sig.emit(self.row, d),
                     on_log=self.log_sig.emit,
+                    secondary_token=c.get('tidal_hires_token', ''),
                 )
                 result_title = res.get('title') or result_title
                 failed_items = res.get('failed') or []
@@ -1577,18 +1793,7 @@ class NativeDownloadWorker(QThread):
                     exit_code = 1
             elif svc in ('Bandcamp', 'SoundCloud', 'YouTube Music') and not (c.get('spotify_to_tidal') and c.get('tidal_token')):
                 try:
-                    res = download_ytdlp_native(
-                        url=url,
-                        svc=svc,
-                        out_dir=staging_dir,
-                        quality_key=c.get('spot_quality', 'm4a_raw'),
-                        rename_preset=c.get('preset', 'flat_artist'),
-                        ffmpeg_bin=ffmpeg_bin,
-                        pause_event=pause_ev,
-                        cancel_event=cancel_ev,
-                        on_progress=lambda d: self.progress_sig.emit(self.row, d),
-                        on_log=self.log_sig.emit,
-                    )
+                    res = run_ytdlp(url, with_progress=True)
                     result_title = res.get('title') or result_title
                     recent = res.get('files') or []
                     if res.get('cancelled'):
@@ -1600,123 +1805,91 @@ class NativeDownloadWorker(QThread):
                         exit_code = 1
                         self.log_sig.emit(f'Erro {svc}: {exc}')
             else:
-                unmatched_urls: list[str] = [url]
-                if svc in ('Spotify', 'YouTube Music', 'Bandcamp', 'SoundCloud') and c.get('spotify_to_tidal') and c.get('tidal_token'):
+                use_subprocess = True
+                if svc in ('Spotify', 'YouTube Music', 'Bandcamp', 'SoundCloud'):
                     try:
-                        self.log_sig.emit(f'💎 Lendo faixas de {svc} para converter para TIDAL FLAC (ISRC)...')
-                        prev = fetch_playlist_preview(url, spotdl_bin=c.get('program') or executable('spotdl'), ytdlp_bin=executable('yt-dlp'))
-                        result_title = prev.get('title') or result_title
-                        tracks = prev.get('tracks') or []
-                        matched_tracks, matched_cnt = match_tracks_to_tidal_flac(
-                            tracks, c['tidal_token'], c.get('tidal_cc', 'BR')
-                        )
-                        self.log_sig.emit(f'💎 {matched_cnt}/{len(matched_tracks)} faixa(s) encontrada(s) em FLAC no TIDAL.')
-                        tidal_urls = [t['url'] for t in matched_tracks if str(t.get('url', '')).startswith('https://tidal.com/')]
-                        unmatched_urls = [t['url'] for t in matched_tracks if not str(t.get('url', '')).startswith('https://tidal.com/')]
-                        tot_all = max(1, len(matched_tracks))
-                        for idx_t, t_url in enumerate(tidal_urls, start=1):
-                            if cancel_ev.is_set():
-                                exit_code = 130
-                                break
-                            sub_res = download_tidal_resource_native(
-                                url=t_url,
-                                token=c['tidal_token'],
-                                user_id=c.get('tidal_uid', ''),
-                                country_code=c.get('tidal_cc', 'BR'),
-                                out_dir=staging_dir,
-                                quality=c.get('tidal_quality', 'max'),
-                                covers=c.get('covers', True),
-                                threads=c.get('threads', DEFAULT_THREADS),
-                                rename_preset=c.get('preset', 'flat_artist'),
-                                ffmpeg_bin=ffmpeg_bin,
-                                fallback_404=c.get('fallback_404', True),
-                                spot_quality=c.get('spot_quality', 'm4a_raw'),
-                                pause_event=pause_ev,
-                                cancel_event=cancel_ev,
-                                on_log=self.log_sig.emit,
+                        tracks: list[dict] = []
+                        if c.get('spotify_to_tidal') and c.get('tidal_token'):
+                            self.log_sig.emit(f'💎 Lendo todas as faixas de {svc} para converter para TIDAL FLAC...')
+                            prev = fetch_playlist_preview(url, spotdl_bin=c.get('program') or executable('spotdl'), ytdlp_bin=executable('yt-dlp'))
+                            result_title = prev.get('title') or result_title
+                            tracks = prev.get('tracks') or []
+                            matched_tracks, matched_cnt = match_tracks_to_tidal_flac(
+                                tracks, c['tidal_token'], c.get('tidal_cc', 'BR')
                             )
-                            recent.extend(sub_res.get('files') or [])
-                            failed_items.extend(sub_res.get('failed') or [])
-                            self.progress_sig.emit(self.row, {
-                                'title': result_title, 'cur': idx_t, 'total': tot_all,
-                                'pct': int(idx_t * 100 / tot_all), 'track': sub_res.get('title', ''), 'speed': 'FLAC',
-                            })
-                        if not unmatched_urls or cancel_ev.is_set():
-                            raise StopIteration()
-                        # Download remaining unmatched tracks via native yt-dlp (YTM/Bandcamp/SoundCloud) or spotDL (Spotify)
-                        fallback_q = 'm4a_raw' if c.get('spot_quality') == 'tidal_flac' else c.get('spot_quality', 'm4a_raw')
-                        if svc in ('YouTube Music', 'Bandcamp', 'SoundCloud'):
-                            self.log_sig.emit(f'ℹ Baixando {len(unmatched_urls)} faixa(s) restante(s) sem equivalente TIDAL via {svc} HQ...')
-                            for idx_u, u_url in enumerate(unmatched_urls, start=1):
+                            self.log_sig.emit(f'💎 {matched_cnt}/{len(matched_tracks)} faixa(s) localizada(s) em FLAC no TIDAL.')
+                        elif svc == 'Spotify':
+                            if c.get('spotify_to_tidal') and not c.get('tidal_token'):
+                                self.log_sig.emit('ℹ Token TIDAL não conectado — baixando Spotify em HQ padrão.')
+                            prev = fetch_playlist_preview(url, spotdl_bin=c.get('program') or executable('spotdl'), ytdlp_bin=executable('yt-dlp'))
+                            result_title = prev.get('title') or result_title
+                            matched_tracks = prev.get('tracks') or []
+                        else:
+                            matched_tracks = []
+
+                        if matched_tracks:
+                            use_subprocess = False
+                            tidal_tracks = [t for t in matched_tracks if str(t.get('url', '')).startswith('https://tidal.com/')]
+                            other_tracks = [t for t in matched_tracks if not str(t.get('url', '')).startswith('https://tidal.com/')]
+                            tot_all = max(1, len(matched_tracks))
+                            done_cnt = 0
+                            for t in tidal_tracks:
                                 if cancel_ev.is_set():
                                     exit_code = 130
                                     break
-                                sub_yt = download_ytdlp_native(
-                                    url=u_url,
+                                sub_res = download_tidal_resource_native(
+                                    url=t['url'],
+                                    token=c['tidal_token'],
+                                    user_id=c.get('tidal_uid', ''),
+                                    country_code=c.get('tidal_cc', 'BR'),
                                     out_dir=staging_dir,
-                                    quality_key=fallback_q,
+                                    quality=c.get('tidal_quality', 'max'),
                                     covers=c.get('covers', True),
+                                    threads=c.get('threads', DEFAULT_THREADS),
+                                    rename_preset=c.get('preset', 'flat_artist'),
                                     ffmpeg_bin=ffmpeg_bin,
+                                    fallback_404=c.get('fallback_404', True),
+                                    spot_quality=fallback_q,
                                     pause_event=pause_ev,
                                     cancel_event=cancel_ev,
                                     on_log=self.log_sig.emit,
+                                    secondary_token=c.get('tidal_hires_token', ''),
                                 )
-                                recent.extend(sub_yt.get('files') or [])
-                                failed_items.extend(sub_yt.get('failed') or [])
-                            raise StopIteration()
-                        c['args'] = build_spotdl_download_args(
-                            unmatched_urls[0] if len(unmatched_urls) == 1 else url,
-                            fallback_q, ffmpeg_bin,
-                            threads=c.get('threads', DEFAULT_THREADS),
-                            flat_mode=flat_mode, rename_preset=c.get('preset', 'flat_artist'),
-                        ) if len(unmatched_urls) == 1 else c['args']
-                        if len(unmatched_urls) > 1:
-                            self.log_sig.emit(f'ℹ Baixando {len(unmatched_urls)} faixa(s) restante(s) sem equivalente TIDAL via spotDL HQ...')
-                    except StopIteration:
-                        pass
+                                recent.extend(sub_res.get('files') or [])
+                                failed_items.extend(sub_res.get('failed') or [])
+                                done_cnt += 1
+                                self.progress_sig.emit(self.row, {
+                                    'title': result_title, 'cur': done_cnt, 'total': tot_all,
+                                    'pct': int(done_cnt * 100 / tot_all), 'track': sub_res.get('title', ''), 'speed': 'FLAC',
+                                })
+                            if other_tracks and not cancel_ev.is_set():
+                                self.log_sig.emit(f'ℹ Baixando {len(other_tracks)} faixa(s) sem equivalente TIDAL em HQ nativa...')
+                                for t in other_tracks:
+                                    if cancel_ev.is_set():
+                                        exit_code = 130
+                                        break
+                                    q_target = t['url'] if svc != 'Spotify' else f'ytsearch1:{t.get("artist", "")} - {t.get("title", "")}'.strip()
+                                    sub_yt = run_ytdlp(q_target)
+                                    recent.extend(sub_yt.get('files') or [])
+                                    failed_items.extend(sub_yt.get('failed') or [])
+                                    done_cnt += 1
+                                    self.progress_sig.emit(self.row, {
+                                        'title': result_title, 'cur': done_cnt, 'total': tot_all,
+                                        'pct': int(done_cnt * 100 / tot_all), 'track': f'{t.get("artist", "")} - {t.get("title", "")}'.strip(' -'), 'speed': 'HQ',
+                                    })
                     except Exception as conv_exc:
                         if svc in ('YouTube Music', 'Bandcamp', 'SoundCloud'):
-                            self.log_sig.emit(f'ℹ Conversão ISRC indisponível ({conv_exc}); usando {svc} HQ...')
-                            fallback_q = 'm4a_raw' if c.get('spot_quality') == 'tidal_flac' else c.get('spot_quality', 'm4a_raw')
-                            res_yt = download_ytdlp_native(
-                                url=url,
-                                out_dir=staging_dir,
-                                quality_key=fallback_q,
-                                covers=c.get('covers', True),
-                                ffmpeg_bin=ffmpeg_bin,
-                                pause_event=pause_ev,
-                                cancel_event=cancel_ev,
-                                on_log=self.log_sig.emit,
-                            )
+                            use_subprocess = False
+                            self.log_sig.emit(f'ℹ Conversão indisponível ({conv_exc}); usando {svc} HQ...')
+                            res_yt = run_ytdlp(url, with_progress=True)
                             recent = res_yt.get('files') or []
                             failed_items = res_yt.get('failed') or []
                             result_title = res_yt.get('title') or result_title
                             exit_code = 130 if cancel_ev.is_set() else (0 if recent or not failed_items else 1)
-                            unmatched_urls = []
                         else:
-                            self.log_sig.emit(f'ℹ Conversão ISRC indisponível ({conv_exc}); usando spotDL HQ...')
+                            self.log_sig.emit(f'ℹ Pré-leitura Web indisponível ({conv_exc}); usando spotDL HQ...')
 
-                if unmatched_urls and not cancel_ev.is_set():
-                    if c.get('spotify_to_tidal') and not c.get('tidal_token'):
-                        self.log_sig.emit('ℹ Token TIDAL não conectado — baixando em HQ padrão.')
-                        if svc in ('YouTube Music', 'Bandcamp', 'SoundCloud'):
-                            fallback_q = 'm4a_raw' if c.get('spot_quality') == 'tidal_flac' else c.get('spot_quality', 'm4a_raw')
-                            res_yt = download_ytdlp_native(
-                                url=url,
-                                out_dir=staging_dir,
-                                quality_key=fallback_q,
-                                covers=c.get('covers', True),
-                                ffmpeg_bin=ffmpeg_bin,
-                                pause_event=pause_ev,
-                                cancel_event=cancel_ev,
-                                on_log=self.log_sig.emit,
-                            )
-                            recent = res_yt.get('files') or []
-                            failed_items = res_yt.get('failed') or []
-                            result_title = res_yt.get('title') or result_title
-                            exit_code = 130 if cancel_ev.is_set() else (0 if recent or not failed_items else 1)
-                            unmatched_urls = []
-                if unmatched_urls and not cancel_ev.is_set() and c.get('program'):
+                if use_subprocess and not cancel_ev.is_set() and c.get('program'):
                     # spotdl / streamrip hidden subprocess (CREATE_NO_WINDOW)
                     cmd = [c['program'], *c['args']]
                     self.proc = subprocess.Popen(
@@ -2652,10 +2825,20 @@ class MainWindow(QMainWindow):
             uid = info.get('user_id') or 'ativo'
             cc = info.get('country_code') or 'BR'
             exp_lbl, exp_warn = token_expiry_summary(info)
-            badge_txt = f'TIDAL FLAC: {cc} ({exp_lbl})'
-            detail_txt = f'Token ativo (Conta: {uid} • {cc} • {exp_lbl}).\nPronto para FLAC 16/24-bit.'
-            pill_obj = 'pillwarn' if exp_warn else 'pill'
-            top_txt = f'🔑 TIDAL ({cc} • {exp_lbl})'
+            if info.get('lossless_16_blocked'):
+                badge_txt = f'TIDAL: {cc} (só 24-bit — reconecte p/ 16-bit FLAC)'
+                detail_txt = (
+                    f'⚠ Token antigo (Conta {uid} • {cc}): faixas 16-bit saem M4A.\n'
+                    'Clique abaixo para reconectar e destravar 100% FLAC!'
+                )
+                pill_obj = 'pillwarn'
+                top_txt = f'⚠ TIDAL ({cc} • reconectar)'
+            else:
+                mode_lbl = 'FLAC 16+24-bit Híbrido' if info.get('hires_token') else 'FLAC 16/24-bit'
+                badge_txt = f'TIDAL FLAC: {cc} ({exp_lbl})'
+                detail_txt = f'Token ativo (Conta: {uid} • {cc} • {exp_lbl}).\nPronto para {mode_lbl}.'
+                pill_obj = 'pillwarn' if exp_warn else 'pill'
+                top_txt = f'🔑 TIDAL ({cc} • {exp_lbl})'
         else:
             badge_txt = 'TIDAL: Token pendente'
             detail_txt = 'Clique abaixo para fazer login no navegador ou colar seu Token TIDAL.'
@@ -2940,6 +3123,7 @@ class MainWindow(QMainWindow):
                     'tidal_quality': str(self.quality.currentData()),
                     'spot_quality': spot_quality,
                     'tidal_token': tidal_info.get('token', ''),
+                    'tidal_hires_token': tidal_info.get('hires_token', ''),
                     'tidal_uid': tidal_info.get('user_id', ''),
                     'tidal_cc': tidal_info.get('country_code', 'BR'),
                     'fallback_404': hasattr(self, 'fallback_404_chk') and self.fallback_404_chk.isChecked(),
@@ -2968,6 +3152,8 @@ class MainWindow(QMainWindow):
                 self.right_track_title.setText(disp if disp != url else f'Baixando via {svc}')
                 self.right_track_meta.setText(f'Qualidade: {q_label or "Padrão"}\nPasta: {target_dir.name}')
                 self._log(f'\n▶ [{row + 1}] {svc}: {disp}\n  Pasta: {target_dir}')
+                if tidal_info.get('lossless_16_blocked') and (svc == 'TIDAL' or cfg['spotify_to_tidal']):
+                    self._log('⚠ Token TIDAL antigo (cid 13319): faixas 16-bit vêm M4A. Reconecte em "Configurar Token TIDAL" p/ destravar 100% FLAC!')
                 worker.start()
             except Exception as exc:
                 self._status(row, 'Falha')

@@ -593,6 +593,113 @@ class DownloadConfigAndCliTests(unittest.TestCase):
         finally:
             win.close()
 
+    def test_spotify_pathfinder_gt100_dual_token_flac_and_variant_guard(self):
+        import base64
+        import audio_engine, tidal_engine
+        from types import SimpleNamespace
+
+        # 1) Pathfinder paginates >100 Spotify tracks cleanly across 2 pages
+        emb_html = '<html><script>var x={"accessToken":"tok_abc"};</script></html>'.encode('utf-8')
+        page1 = {
+            'data': {'playlistV2': {
+                'name': 'Playlist Grande',
+                'content': {
+                    'totalCount': 102,
+                    'items': [
+                        {'itemV2': {'data': {
+                            '__typename': 'Track',
+                            'uri': f'spotify:track:tr{i}',
+                            'name': f'Track {i}',
+                            'artists': {'items': [{'profile': {'name': 'Artist A'}}]},
+                            'albumOfTrack': {'name': 'Album X'},
+                            'trackDuration': {'totalMilliseconds': 200000},
+                        }}}
+                        for i in range(1, 101)
+                    ],
+                },
+            }}
+        }
+        page2 = {
+            'data': {'playlistV2': {
+                'name': 'Playlist Grande',
+                'content': {
+                    'totalCount': 102,
+                    'items': [
+                        {'itemV2': {'data': {
+                            '__typename': 'Track',
+                            'uri': f'spotify:track:tr{i}',
+                            'name': f'Track {i}',
+                            'artists': {'items': [{'profile': {'name': 'Artist A'}}]},
+                            'albumOfTrack': {'name': 'Album X'},
+                            'trackDuration': {'totalMilliseconds': 200000},
+                        }}}
+                        for i in (101, 102)
+                    ],
+                },
+            }}
+        }
+        call_n = {'n': 0}
+
+        class FakeResp:
+            def __init__(self, data): self._d = data
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return self._d
+
+        def fake_urlopen(req, timeout=12):
+            u = req.full_url if hasattr(req, 'full_url') else str(req)
+            if 'embed/playlist' in u:
+                return FakeResp(emb_html)
+            call_n['n'] += 1
+            return FakeResp(json.dumps(page1 if call_n['n'] == 1 else page2).encode('utf-8'))
+
+        with patch.object(audio_engine, 'urlopen', side_effect=fake_urlopen):
+            prev = audio_engine.fetch_playlist_preview('https://open.spotify.com/playlist/6lUszg6R0pKgphRnQDKkUB')
+        self.assertEqual(len(prev['tracks']), 102)
+        self.assertEqual(prev['tracks'][-1]['album'], 'Album X')
+
+        # 2) rank_tidal_candidates rejects Remix/Karaoke while ranking Hi-Res > 16-bit
+        cands = [
+            {'id': 1, 'title': 'Last Nite (Remix)', 'artist': {'name': 'The Strokes'}, 'duration': 193, 'audioQuality': 'HI_RES_LOSSLESS'},
+            {'id': 2, 'title': 'Last Nite', 'artist': {'name': 'The Strokes'}, 'duration': 193, 'audioQuality': 'LOSSLESS'},
+            {'id': 3, 'title': 'Last Nite - 2001 Remaster', 'artist': {'name': 'The Strokes'}, 'duration': 193, 'audioQuality': 'HI_RES_LOSSLESS'},
+        ]
+        ranked = audio_engine.rank_tidal_candidates(cands, 'Last Nite', 'The Strokes', duration_s=193)
+        self.assertEqual([c['id'] for c in ranked], [3, 2])
+
+        # 3) Dual-token fallback upgrades primary HIGH (cid 13319 behavior) via secondary 16-bit token
+        tr = SimpleNamespace(id=1798871, title='Last Nite', artist=SimpleNamespace(name='The Strokes'), duration=193, isrc='', audioQuality='LOSSLESS')
+
+        class PrimaryApi:
+            def getTrackStream(self, tid, quality='HI_RES_LOSSLESS'):
+                return SimpleNamespace(audioQuality='HIGH')
+            def getSearch(self, q):
+                return SimpleNamespace(tracks=SimpleNamespace(items=[]))
+
+        class SecondaryApi:
+            def getTrackStream(self, tid, quality='LOSSLESS'):
+                return SimpleNamespace(audioQuality='LOSSLESS' if quality == 'LOSSLESS' else 'HIGH')
+
+        stream, chosen = tidal_engine._fetch_best_tidal_stream(PrimaryApi(), tr, 'HI_RES_LOSSLESS', secondary_api=SecondaryApi())
+        self.assertEqual(chosen.id, 1798871)
+        self.assertEqual(stream.audioQuality, 'LOSSLESS')
+
+        # 4) save_tidal_token preserves legacy cid=13319 as hires_token when connecting new 4N3n token
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / 'cfg'
+            mus_dir = Path(tmp) / 'mus'
+            p_old = base64.urlsafe_b64encode(json.dumps({'uid': 99, 'cc': 'BR', 'cid': 13319, 'exp': 1900000000}).encode()).decode().rstrip('=')
+            p_new = base64.urlsafe_b64encode(json.dumps({'uid': 99, 'cc': 'BR', 'cid': 22222, 'exp': 1900000000}).encode()).decode().rstrip('=')
+            t_old = f'eyJ0eXAiOiJKV1QifQ.{p_old}.sig'
+            t_new = f'eyJ0eXAiOiJKV1QifQ.{p_new}.sig'
+            mlm_app.save_tidal_token(cfg_dir, mus_dir, t_old, 'ref_old')
+            self.assertTrue(mlm_app.read_tidal_token_info(cfg_dir)['lossless_16_blocked'])
+            mlm_app.save_tidal_token(cfg_dir, mus_dir, t_new, 'ref_new')
+            info2 = mlm_app.read_tidal_token_info(cfg_dir)
+            self.assertFalse(info2['lossless_16_blocked'])
+            self.assertEqual(info2['hires_token'], t_old)
+            self.assertEqual(info2['token'], t_new)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -15,67 +15,65 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from flac_matcher import norm
+from audio_engine import rank_tidal_candidates
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 _SAFE_RE = re.compile(r'[\\/:*?"<>|]+')
 _FLAC_QUALITIES = frozenset({'LOSSLESS', 'HI_RES_LOSSLESS'})
 
 
-def _fetch_best_tidal_stream(api, tr, tidal_q: str, on_log=None):
-    """Fetch highest genuine FLAC stream for track, upgrading non-FLAC releases via TIDAL catalog search."""
-    want_flac = tidal_q in _FLAC_QUALITIES
-    stream = None
-    orig_err = None
-    try:
-        stream = api.getTrackStream(tr.id, quality=tidal_q)
-        if want_flac and getattr(stream, 'audioQuality', '') not in _FLAC_QUALITIES and tidal_q == 'HI_RES_LOSSLESS':
+def _try_flac_stream_pair(apis: list, track_id, want_hires: bool):
+    """Attempt HI_RES_LOSSLESS then LOSSLESS across candidate TidalApi sessions, returning highest genuine FLAC stream."""
+    qualities = ('HI_RES_LOSSLESS', 'LOSSLESS') if want_hires else ('LOSSLESS',)
+    best_non_flac = None
+    last_err = None
+    for q in qualities:
+        for client in apis:
             try:
-                s_lo = api.getTrackStream(tr.id, quality='LOSSLESS')
-                if getattr(s_lo, 'audioQuality', '') in _FLAC_QUALITIES:
-                    stream = s_lo
-            except Exception:
-                pass
-    except Exception as exc:
-        orig_err = exc
+                s = client.getTrackStream(track_id, quality=q)
+                aq = getattr(s, 'audioQuality', '')
+                if aq in _FLAC_QUALITIES:
+                    return s, None
+                if best_non_flac is None:
+                    best_non_flac = s
+            except Exception as exc:
+                last_err = exc
+    return best_non_flac, last_err
 
-    if want_flac and (stream is None or getattr(stream, 'audioQuality', '') not in _FLAC_QUALITIES):
-        art_name = getattr(getattr(tr, 'artist', None), 'name', '') or ''
-        tr_title = getattr(tr, 'title', '') or ''
-        tr_isrc = str(getattr(tr, 'isrc', '') or '').strip().upper()
-        tr_dur = int(getattr(tr, 'duration', 0) or 0)
-        q_str = f'{art_name} {tr_title}'.strip()
-        if q_str:
-            try:
-                search_res = api.getSearch(q_str)
-                items = list(getattr(getattr(search_res, 'tracks', None), 'items', None) or [])
-                # Prefer HI_RES_LOSSLESS first, then LOSSLESS
-                ranked = sorted(
-                    (c for c in items if getattr(c, 'id', None) != tr.id and getattr(c, 'audioQuality', '') in _FLAC_QUALITIES),
-                    key=lambda c: 0 if getattr(c, 'audioQuality', '') == 'HI_RES_LOSSLESS' else 1,
-                )
-                title_n = norm(tr_title)
-                art_n = norm(art_name)
-                upgrade = None
-                if tr_isrc:
-                    upgrade = next((c for c in ranked if str(getattr(c, 'isrc', '') or '').strip().upper() == tr_isrc), None)
-                if upgrade is None and title_n:
-                    for c in ranked:
-                        c_title = norm(getattr(c, 'title', '') or '')
-                        c_art = norm(getattr(getattr(c, 'artist', None), 'name', '') or '')
-                        c_dur = int(getattr(c, 'duration', 0) or 0)
-                        if c_title == title_n and (not art_n or art_n in c_art or c_art in art_n):
-                            if tr_dur == 0 or c_dur == 0 or abs(tr_dur - c_dur) <= 4:
-                                upgrade = c
-                                break
-                if upgrade is not None:
-                    up_q = 'HI_RES_LOSSLESS' if getattr(upgrade, 'audioQuality', '') == 'HI_RES_LOSSLESS' and tidal_q == 'HI_RES_LOSSLESS' else 'LOSSLESS'
-                    s_up = api.getTrackStream(upgrade.id, quality=up_q)
-                    if getattr(s_up, 'audioQuality', '') in _FLAC_QUALITIES:
-                        if on_log:
-                            on_log(f'  💎 Upgrade p/ FLAC no catálogo TIDAL: {art_name} - {tr_title} ({s_up.audioQuality})')
-                        return s_up, upgrade
-            except Exception:
-                pass
+
+def _fetch_best_tidal_stream(api, tr, tidal_q: str, on_log=None, secondary_api=None):
+    """Fetch highest genuine FLAC stream (Hi-Res > 16-bit), checking companion tokens and TIDAL catalog releases."""
+    want_flac = tidal_q in _FLAC_QUALITIES
+    apis = [a for a in (api, secondary_api) if a is not None]
+    if not want_flac:
+        return api.getTrackStream(tr.id, quality=tidal_q), tr
+
+    want_hires = tidal_q == 'HI_RES_LOSSLESS'
+    stream, orig_err = _try_flac_stream_pair(apis, tr.id, want_hires)
+    if stream is not None and getattr(stream, 'audioQuality', '') in _FLAC_QUALITIES:
+        return stream, tr
+
+    # Track release returned HIGH or failed — search TIDAL catalog for genuine FLAC release
+    art_name = getattr(getattr(tr, 'artist', None), 'name', '') or ''
+    tr_title = getattr(tr, 'title', '') or ''
+    tr_isrc = str(getattr(tr, 'isrc', '') or '').strip().upper()
+    tr_dur = int(getattr(tr, 'duration', 0) or 0)
+    q_str = f'{art_name} {tr_title}'.strip()
+    if q_str:
+        try:
+            search_res = api.getSearch(q_str)
+            items = list(getattr(getattr(search_res, 'tracks', None), 'items', None) or [])
+            ranked = rank_tidal_candidates(
+                items, tr_title, art_name, duration_s=tr_dur, isrc=tr_isrc, exclude_id=tr.id
+            )
+            for cand in ranked[:8]:
+                s_up, _ = _try_flac_stream_pair(apis, cand.id, want_hires)
+                if s_up is not None and getattr(s_up, 'audioQuality', '') in _FLAC_QUALITIES:
+                    if on_log:
+                        on_log(f'  💎 Upgrade p/ FLAC no catálogo TIDAL: {art_name} - {tr_title} ({s_up.audioQuality})')
+                    return s_up, cand
+        except Exception:
+            pass
 
     if stream is None and orig_err is not None:
         raise orig_err
@@ -150,7 +148,7 @@ def _ytdlp_fallback_search(query: str, out_dir: Path, filename_stem: Path, ffmpe
         'no_warnings': True,
         'noplaylist': True,
         'default_search': 'ytsearch1',
-        'format': 'bestaudio[ext=m4a]/bestaudio/best' if quality_key == 'm4a_raw' else 'bestaudio/best',
+        'format': 'bestaudio[ext=m4a]/bestaudio/best' if quality_key in ('m4a_raw', 'tidal_flac') else 'bestaudio/best',
         'outtmpl': out_tpl,
         'postprocessors': [
             {'key': 'FFmpegMetadata', 'add_metadata': True},
@@ -188,6 +186,7 @@ def download_tidal_resource_native(
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[dict], None] | None = None,
     on_log: Callable[[str], None] | None = None,
+    secondary_token: str = '',
 ) -> dict:
     """Download TIDAL track/album/playlist/mix directly in-process using pooled HTTP + ThreadPoolExecutor."""
     from tiddl.api import TidalApi
@@ -207,7 +206,13 @@ def download_tidal_resource_native(
     }
     tidal_q = q_map.get((quality or 'max').lower(), 'HI_RES_LOSSLESS')
 
-    api = TidalApi(token=token, user_id=str(user_id or ''), country_code=(country_code or 'BR').upper())
+    cc_up = (country_code or 'BR').upper()
+    api = TidalApi(token=token, user_id=str(user_id or ''), country_code=cc_up)
+    secondary_api = (
+        TidalApi(token=secondary_token, user_id=str(user_id or ''), country_code=cc_up)
+        if secondary_token and secondary_token != token
+        else None
+    )
     parts = [s for s in urlsplit(url.strip()).path.split('/') if s]
     if parts and parts[0].lower() in ('browse', 'view'):
         parts = parts[1:]
@@ -242,7 +247,7 @@ def download_tidal_resource_native(
         playlist_title = pl.title
         resource_title = pl.title
         offset = 0
-        while offset < 2000:
+        while offset < 10000:
             page = api.getPlaylistItems(res_id, limit=100, offset=offset)
             items = [it.item for it in (page.items or []) if hasattr(it, 'item')]
             tracks.extend(items)
@@ -296,7 +301,7 @@ def download_tidal_resource_native(
         rel_stem = _tidal_track_filename(tr, idx, total, rename_preset, playlist_title=playlist_title)
 
         try:
-            stream, active_tr = _fetch_best_tidal_stream(api, tr, tidal_q, on_log=on_log)
+            stream, active_tr = _fetch_best_tidal_stream(api, tr, tidal_q, on_log=on_log, secondary_api=secondary_api)
             urls, ext = parseTrackStream(stream)
             raw_bytes = bytearray()
             t0 = time.perf_counter()
@@ -446,7 +451,7 @@ def download_ytdlp_native(
     ]
     if svc == 'Bandcamp':
         fmt = 'flac/bestaudio/best'
-    elif quality_key == 'm4a_raw':
+    elif quality_key in ('m4a_raw', 'tidal_flac'):
         fmt = 'bestaudio[ext=m4a]/bestaudio/best'
     elif quality_key == 'opus_raw':
         fmt = 'bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio/best'
