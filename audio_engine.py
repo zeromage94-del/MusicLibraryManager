@@ -56,24 +56,83 @@ def log_perf(event: str, **fields) -> None:
         pass
 
 
+import queue as _queue
+_CA_PEM_DATA: str | None = None
+_ALL_SSL_CONTEXTS: list[ssl.SSLContext] = []
+_SSL_CTX_POOL: _queue.LifoQueue[ssl.SSLContext] = _queue.LifoQueue()
+_ALL_PERMANENT_SESSIONS: list[requests.Session] = []
+_AVAILABLE_SESSIONS: _queue.LifoQueue[requests.Session] = _queue.LifoQueue()
+
+
+def _alloc_ssl_ctx() -> ssl.SSLContext:
+    global _CA_PEM_DATA
+    with _SSL_LOCK:
+        if _CA_PEM_DATA is None:
+            _CA_PEM_DATA = Path(certifi.where()).read_text(encoding='ascii')
+        ctx = ssl.create_default_context(cadata=_CA_PEM_DATA)
+        _ALL_SSL_CONTEXTS.append(ctx)
+        return ctx
+
+
+def init_global_session_pool(ctx_count: int = 64, sess_count: int = 32) -> None:
+    """Pre-allocate SSLContexts and HTTP sessions on the main thread so worker threads NEVER call create_default_context."""
+    if _ALL_PERMANENT_SESSIONS:
+        return
+    with _SSL_LOCK:
+        if _ALL_PERMANENT_SESSIONS:
+            return
+        global _CA_PEM_DATA
+        if _CA_PEM_DATA is None:
+            _CA_PEM_DATA = Path(certifi.where()).read_text(encoding='ascii')
+        for _ in range(ctx_count):
+            ctx = ssl.create_default_context(cadata=_CA_PEM_DATA)
+            _ALL_SSL_CONTEXTS.append(ctx)
+            _SSL_CTX_POOL.put_nowait(ctx)
+    for _ in range(sess_count):
+        s = requests.Session()
+        ad_https = SharedTLSAdapter(pool_connections=8, pool_maxsize=8)
+        ad_http = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        s.mount('https://', ad_https)
+        s.mount('http://', ad_http)
+        def _recycle(s_ref=s):
+            try:
+                s_ref.headers.pop('Authorization', None)
+                _AVAILABLE_SESSIONS.put_nowait(s_ref)
+            except Exception:
+                pass
+        s.close = _recycle
+        _ALL_PERMANENT_SESSIONS.append(s)
+        _AVAILABLE_SESSIONS.put_nowait(s)
+
+
 def get_shared_ssl_context():
-    """Create one shared SSLContext with certifi loaded once (prevents concurrent OpenSSL CA reloads)."""
     global _SHARED_SSL_CTX
     if _SHARED_SSL_CTX is None:
-        with _SSL_LOCK:
-            if _SHARED_SSL_CTX is None:
-                ctx = ssl.create_default_context(cafile=certifi.where())
-                _SHARED_SSL_CTX = ctx
+        _SHARED_SSL_CTX = _alloc_ssl_ctx()
     return _SHARED_SSL_CTX
 
 
 class SharedTLSAdapter(HTTPAdapter):
-    """HTTPAdapter using a per-adapter initialized SSLContext (prevents concurrent OpenSSL state races)."""
+    """HTTPAdapter using pre-allocated never-GCd SSLContext objects (zero worker-thread OpenSSL context creation)."""
 
     def init_poolmanager(self, *args, **kwargs):
-        with _SSL_LOCK:
-            kwargs['ssl_context'] = ssl.create_default_context(cafile=certifi.where())
+        try:
+            ctx = _SSL_CTX_POOL.get_nowait()
+        except _queue.Empty:
+            ctx = _alloc_ssl_ctx()
+        self._leased_ctx = ctx
+        kwargs['ssl_context'] = ctx
         return super().init_poolmanager(*args, **kwargs)
+
+    def close(self):
+        ctx = getattr(self, '_leased_ctx', None)
+        if ctx is not None:
+            self._leased_ctx = None
+            try:
+                _SSL_CTX_POOL.put_nowait(ctx)
+            except Exception:
+                pass
+        super().close()
 
     def cert_verify(self, conn, url, verify, cert):
         if verify is True:
@@ -84,10 +143,16 @@ class SharedTLSAdapter(HTTPAdapter):
 
 
 def make_pooled_session(pool_size: int = 8, session_cls=requests.Session) -> requests.Session:
+    if session_cls is requests.Session:
+        try:
+            return _AVAILABLE_SESSIONS.get_nowait()
+        except _queue.Empty:
+            pass
     s = session_cls()
-    ad = SharedTLSAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
-    s.mount('https://', ad)
-    s.mount('http://', ad)
+    ad_https = SharedTLSAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    ad_http = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    s.mount('https://', ad_https)
+    s.mount('http://', ad_http)
     return s
 
 

@@ -16,7 +16,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from flac_matcher import norm
-from audio_engine import log_perf, make_pooled_session, rank_tidal_candidates, search_tidal_v2_tracks
+from audio_engine import init_global_session_pool, log_perf, make_pooled_session, rank_tidal_candidates, search_tidal_v2_tracks
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 _SAFE_RE = re.compile(r'[\\/:*?"<>|]+')
@@ -42,6 +42,7 @@ def preload_engine_modules() -> None:
         import yt_dlp  # noqa: F401
     except ImportError:
         pass
+    init_global_session_pool()
     _PRELOADED = True
 
 

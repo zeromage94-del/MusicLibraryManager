@@ -3908,7 +3908,7 @@ class MainWindow(QMainWindow):
         self.concurrent_combo = QComboBox()
         for n in (1, 2, 3, 4):
             self.concurrent_combo.addItem(f'{n} paralelo(s)', n)
-        saved_conc = int(self.settings.value('maxConcurrentJobs', 2))
+        saved_conc = int(self.settings.value('maxConcurrentJobs', 1))
         self.concurrent_combo.setCurrentIndex(max(0, self.concurrent_combo.findData(saved_conc)))
         self.concurrent_combo.currentIndexChanged.connect(lambda: self.settings.setValue('maxConcurrentJobs', self.concurrent_combo.currentData()))
         speed_policy_row.addWidget(self.concurrent_combo, stretch=1)
@@ -4609,8 +4609,12 @@ class MainWindow(QMainWindow):
         self.pick_download_folder()
 
     def _max_concurrent_jobs(self) -> int:
-        val = self.concurrent_combo.currentData() if hasattr(self, 'concurrent_combo') else 2
-        return max(1, min(int(val or 2), 4))
+        for job in self.active_jobs.values():
+            u = str(job.get('url') or '')
+            if '/playlist/' in u or '/album/' in u or '/mix/' in u or '(' in str(job.get('disp') or ''):
+                return 1
+        val = self.concurrent_combo.currentData() if hasattr(self, 'concurrent_combo') else 1
+        return max(1, min(int(val or 1), 4))
 
     def _rename_preset(self) -> str:
         if hasattr(self, 'rename_preset_combo'):
