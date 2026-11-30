@@ -1366,16 +1366,71 @@ def parse_lrc_lyrics(raw: str) -> list[tuple[int, str]]:
 
 
 class _LyricLineLabel(QLabel):
+    """Karaoke lyric line widget with progressive horizontal light-sweep illumination."""
     clicked = Signal()
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self._state = "future"  # "past" | "active" | "future"
+        self._fill = 0.0
+
+    def set_karaoke_state(self, state: str, fill: float = 0.0):
+        new_fill = min(1.0, max(0.0, float(fill)))
+        if state == self._state and abs(new_fill - self._fill) < 0.012:
+            return
+        state_changed = (state != self._state)
+        self._state = state
+        self._fill = new_fill
+        if state_changed:
+            if state == "active":
+                self.setStyleSheet("font-size: 26px; font-weight: 900; color: #ffffff; background: transparent; padding: 8px 12px 8px 16px;")
+            elif state == "past":
+                self.setStyleSheet("font-size: 22px; font-weight: 700; color: rgba(255,255,255,0.62); background: transparent; padding: 3px 12px;")
+            else:
+                self.setStyleSheet("font-size: 22px; font-weight: 700; color: rgba(255,255,255,0.34); background: transparent; padding: 3px 12px;")
+        self.update()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.clicked.emit()
         super().mousePressEvent(event)
 
+    def paintEvent(self, event):
+        if self._state != "active":
+            super().paintEvent(event)
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        # Soft ambient glow pill behind active verse + progressive sweep bar
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 229, 255, 20))
+        p.drawRoundedRect(r, 10.0, 10.0)
+        sweep_w = max(6.0, r.width() * self._fill)
+        sweep_grad = QLinearGradient(r.left(), 0, r.left() + sweep_w, 0)
+        sweep_grad.setColorAt(0.0, QColor(0, 229, 255, 42))
+        sweep_grad.setColorAt(1.0, QColor(0, 229, 255, 12))
+        p.setBrush(sweep_grad)
+        p.drawRoundedRect(QRectF(r.left(), r.top(), sweep_w, r.height()), 10.0, 10.0)
+        # Left glowing cyan indicator bar
+        p.setBrush(QColor("#00e5ff"))
+        p.drawRoundedRect(QRectF(r.left() + 3.0, r.top() + 6.0, 3.8, max(8.0, r.height() - 12.0)), 1.9, 1.9)
+        # Draw karaoke text with horizontal illumination gradient matching voice progress
+        text_rect = self.contentsRect()
+        p.setFont(self.font())
+        t_grad = QLinearGradient(text_rect.left(), 0, max(text_rect.left() + 10, text_rect.right()), 0)
+        edge = min(0.96, max(0.04, self._fill))
+        t_grad.setColorAt(0.0, QColor("#ffffff"))
+        t_grad.setColorAt(max(0.0, edge - 0.03), QColor("#00e5ff"))
+        t_grad.setColorAt(min(1.0, edge + 0.04), QColor(255, 255, 255, 115))
+        t_grad.setColorAt(1.0, QColor(255, 255, 255, 105))
+        p.setPen(QPen(t_grad, 0))
+        p.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap, self.text())
+        p.end()
+
 
 class SyncedLyricsView(QScrollArea):
-    """Borderless translucent karaoke lyrics viewer modeled after TIDAL Desktop Now Playing."""
+    """Borderless translucent karaoke lyrics viewer with smooth auto-scroll and progressive line illumination."""
     seekRequested = Signal(int)
 
     def __init__(self, parent=None):
@@ -1392,14 +1447,32 @@ class SyncedLyricsView(QScrollArea):
         self._container = QWidget()
         self._container.setStyleSheet('background: transparent;')
         self._vbox = QVBoxLayout(self._container)
-        self._vbox.setContentsMargins(12, 32, 24, 100)
-        self._vbox.setSpacing(14)
+        self._vbox.setContentsMargins(12, 32, 24, 120)
+        self._vbox.setSpacing(10)
         self.setWidget(self._container)
         self._lines: list[tuple[int, str]] = []
         self._labels: list[_LyricLineLabel] = []
         self._active_idx: int = -1
+        self._last_pos_ms: int = 0
+        self._last_tick_ts: float = time.monotonic()
+        self._scroll_anim = QPropertyAnimation(self.verticalScrollBar(), b"value", self)
+        self._scroll_anim.setDuration(260)
+        self._scroll_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._interp_timer = QTimer(self)
+        self._interp_timer.setInterval(40)
+        self._interp_timer.timeout.connect(self._tick_karaoke_fill)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._lines and not self._interp_timer.isActive():
+            self._interp_timer.start()
+
+    def hideEvent(self, event):
+        self._interp_timer.stop()
+        super().hideEvent(event)
 
     def set_lyrics(self, raw_text: str):
+        self._interp_timer.stop()
         while self._vbox.count():
             item = self._vbox.takeAt(0)
             w = item.widget()
@@ -1419,37 +1492,70 @@ class SyncedLyricsView(QScrollArea):
             lbl = _LyricLineLabel(txt)
             lbl.setWordWrap(True)
             lbl.setCursor(Qt.PointingHandCursor if ts_ms >= 0 else Qt.ArrowCursor)
-            lbl.setStyleSheet('font-size: 23px; font-weight: 700; color: rgba(255,255,255,0.48); background: transparent; padding: 2px 0;')
+            lbl.set_karaoke_state("future", 0.0)
             if ts_ms >= 0:
                 lbl.clicked.connect(lambda t=ts_ms: self.seekRequested.emit(t))
             self._vbox.addWidget(lbl)
             self._labels.append(lbl)
         self._vbox.addStretch()
         self.verticalScrollBar().setValue(0)
+        if self.isVisible():
+            self._interp_timer.start()
+
+    def _effective_timestamps(self) -> list[int]:
+        if not self._lines:
+            return []
+        if self._lines[0][0] >= 0:
+            return [ts for ts, _ in self._lines]
+        # Auto-distribute virtual timestamps for unsynced plain lyrics (3.2s per verse)
+        return [i * 3200 for i in range(len(self._lines))]
+
+    def _tick_karaoke_fill(self):
+        if not self.isVisible() or self._active_idx < 0 or self._active_idx >= len(self._labels):
+            return
+        ts_list = self._effective_timestamps()
+        if not ts_list:
+            return
+        dt_ms = int((time.monotonic() - self._last_tick_ts) * 1000)
+        est_pos = self._last_pos_ms + min(dt_ms, 1000)
+        t_start = ts_list[self._active_idx]
+        t_end = ts_list[self._active_idx + 1] if (self._active_idx + 1) < len(ts_list) else (t_start + 4000)
+        span = max(450, t_end - t_start)
+        fill = min(1.0, max(0.05, (est_pos - t_start) / float(span)))
+        self._labels[self._active_idx].set_karaoke_state("active", fill)
 
     def update_position(self, pos_ms: int):
-        if not self._lines or self._lines[0][0] < 0 or not self._labels:
+        if not self._lines or not self._labels:
             return
+        self._last_pos_ms = max(0, int(pos_ms))
+        self._last_tick_ts = time.monotonic()
+        ts_list = self._effective_timestamps()
         new_idx = -1
-        for i, (ts, _txt) in enumerate(self._lines):
-            if ts <= pos_ms + 250:
+        for i, ts in enumerate(ts_list):
+            if ts <= pos_ms + 180:
                 new_idx = i
             else:
                 break
-        if new_idx == self._active_idx:
-            return
-        if 0 <= self._active_idx < len(self._labels):
-            self._labels[self._active_idx].setStyleSheet(
-                'font-size: 23px; font-weight: 700; color: rgba(255,255,255,0.48); background: transparent; padding: 2px 0;'
-            )
-        self._active_idx = new_idx
-        if 0 <= new_idx < len(self._labels):
-            act_l = self._labels[new_idx]
-            act_l.setStyleSheet(
-                'font-size: 27px; font-weight: 900; color: #ffffff; background: transparent; padding: 4px 0;'
-            )
-            vp_h = max(1, self.viewport().height())
-            self.verticalScrollBar().setValue(max(0, act_l.y() - int(vp_h * 0.36)))
+        if new_idx != self._active_idx:
+            self._active_idx = new_idx
+            for i, lbl in enumerate(self._labels):
+                if i < new_idx:
+                    lbl.set_karaoke_state("past", 1.0)
+                elif i == new_idx:
+                    lbl.set_karaoke_state("active", 0.08)
+                else:
+                    lbl.set_karaoke_state("future", 0.0)
+            if 0 <= new_idx < len(self._labels):
+                act_l = self._labels[new_idx]
+                vp_h = max(1, self.viewport().height())
+                target_y = max(0, act_l.y() - int(vp_h * 0.36))
+                sb = self.verticalScrollBar()
+                if abs(sb.value() - target_y) > 8:
+                    self._scroll_anim.stop()
+                    self._scroll_anim.setStartValue(sb.value())
+                    self._scroll_anim.setEndValue(target_y)
+                    self._scroll_anim.start()
+        self._tick_karaoke_fill()
 
 
 
@@ -2883,7 +2989,7 @@ class NativeDownloadWorker(QThread):
         fallback_q = 'mp3_watch' if c.get('spot_quality') == 'mp3_watch' else ('m4a_raw' if c.get('spot_quality') == 'tidal_flac' else c.get('spot_quality', 'm4a_raw'))
         eff_tidal_q = 'high' if c.get('tidal_quality') == 'mp3_watch' else c.get('tidal_quality', 'max')
 
-        def run_ytdlp(target_url: str, with_progress: bool = False):
+        def run_ytdlp(target_url: str, with_progress: bool = False, track_meta: dict | None = None):
             return download_ytdlp_native(
                 url=target_url,
                 svc=svc,
@@ -2895,6 +3001,7 @@ class NativeDownloadWorker(QThread):
                 cancel_event=cancel_ev,
                 on_progress=emit_prog if with_progress else None,
                 on_log=emit_log,
+                track_meta=track_meta,
             )
 
         try:
@@ -3023,7 +3130,7 @@ class NativeDownloadWorker(QThread):
                                     q_target = t['url'] if svc != 'Spotify' else f'ytsearch1:{t.get("artist", "")} - {t.get("title", "")}'.strip()
                                     disp_t = f'{t.get("artist", "")} - {t.get("title", "")}'.strip(' -')
                                     try:
-                                        sub_yt = run_ytdlp(q_target)
+                                        sub_yt = run_ytdlp(q_target, track_meta=t)
                                         with fallback_lock:
                                             recent.extend(sub_yt.get('files') or [])
                                             failed_items.extend(sub_yt.get('failed') or [])

@@ -978,17 +978,48 @@ def search_tidal_v2_tracks(query: str, tidal_token: str, country_code: str = 'BR
     return []
 
 
+_MATCH_CACHE_LOCK = threading.Lock()
+_MATCH_CACHE_MEM: dict[str, dict] = {}
+
+
+def _load_match_cache() -> dict[str, dict]:
+    if _MATCH_CACHE_MEM:
+        return _MATCH_CACHE_MEM
+    cp = get_perf_log_path().parent / "tidal_match_cache.json"
+    if cp.is_file():
+        try:
+            data = json.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                _MATCH_CACHE_MEM.update(data)
+        except Exception:
+            pass
+    return _MATCH_CACHE_MEM
+
+
+def _save_match_cache() -> None:
+    cp = get_perf_log_path().parent / "tidal_match_cache.json"
+    try:
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        with _MATCH_CACHE_LOCK:
+            payload = dict(list(_MATCH_CACHE_MEM.items())[-5000:])
+        cp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def match_tracks_to_tidal_flac(
     tracks: list[dict],
     tidal_token: str,
     country_code: str = 'BR',
     cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict], int]:
-    """Match Spotify/Web tracks to highest-resolution TIDAL lossless FLAC releases via TIDAL v2 search."""
+    """Match Spotify/Web tracks to highest-resolution TIDAL FLAC releases via fast v1 search + persistent cache."""
     if not tidal_token:
         raise ValueError('Token TIDAL necessário para buscar equivalentes FLAC.')
     cc = (country_code or 'BR').strip().upper()
     cancel_ev = cancel_event or threading.Event()
+    cache_map = _load_match_cache()
+    cache_dirty = [False]
 
     def match_one(item: dict) -> dict:
         copy = dict(item)
@@ -1003,6 +1034,15 @@ def match_tracks_to_tidal_flac(
         primary_art = re.split(r',|&|feat\.?|ft\.?', artist_s, flags=re.I)[0].strip()
         base_title = _strip_chained_suffixes(title_s)
         core_title = re.split(r'\s+-\s+', base_title, maxsplit=1)[0].strip()
+        cache_key = f"{cc}:{isrc or norm(primary_art)}:{norm(base_title or title_s)}"
+        cached_hit = cache_map.get(cache_key)
+        if cached_hit and cached_hit.get("id"):
+            copy["id"] = str(cached_hit["id"])
+            copy["url"] = f"https://tidal.com/track/{cached_hit['id']}"
+            copy["source_override"] = "TIDAL"
+            copy["quality"] = str(cached_hit.get("quality") or "LOSSLESS")
+            copy["matched_tidal"] = True
+            return copy
         queries = []
         for q in (
             f'{primary_art} {base_title}'.strip(),
@@ -1017,7 +1057,9 @@ def match_tracks_to_tidal_flac(
             if cancel_ev.is_set():
                 return copy
             try:
-                items = search_tidal_v2_tracks(q_str, tidal_token, country_code=cc, limit=25, timeout=8)
+                items = _fast_v1_track_search(q_str, tidal_token, country_code=cc, limit=18)
+                if not items:
+                    items = search_tidal_v2_tracks(q_str, tidal_token, country_code=cc, limit=15, timeout=6)
                 ranked = rank_tidal_candidates(items, title_s, artist_s, duration_s=dur, isrc=isrc)
                 if ranked:
                     found = ranked[0]
@@ -1026,10 +1068,15 @@ def match_tracks_to_tidal_flac(
                 continue
 
         if found and found.get('id'):
+            q_found = 'HI_RES_LOSSLESS' if _candidate_quality_rank(found) == 0 else str(found.get('audioQuality') or 'LOSSLESS')
+            copy['id'] = str(found['id'])
             copy['url'] = f'https://tidal.com/track/{found["id"]}'
             copy['source_override'] = 'TIDAL'
-            copy['quality'] = 'HI_RES_LOSSLESS' if _candidate_quality_rank(found) == 0 else str(found.get('audioQuality') or 'LOSSLESS')
+            copy['quality'] = q_found
             copy['matched_tidal'] = True
+            with _MATCH_CACHE_LOCK:
+                cache_map[cache_key] = {"id": str(found["id"]), "quality": q_found}
+                cache_dirty[0] = True
         return copy
 
     if len(tracks) <= 1:
@@ -1054,6 +1101,8 @@ def match_tracks_to_tidal_flac(
                         pass
         finally:
             pool.shutdown(wait=not cancel_ev.is_set(), cancel_futures=True)
+    if cache_dirty[0]:
+        _save_match_cache()
     matched_count = sum(1 for c in out if c.get('matched_tidal'))
     return out, matched_count
 

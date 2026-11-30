@@ -700,6 +700,45 @@ def download_tidal_resource_native(
     }
 
 
+def _tag_spotify_local_file(filepath: Path, meta: dict) -> None:
+    """Write clean Spotify title, artist, album and track number directly via mutagen."""
+    if not meta or not filepath.is_file():
+        return
+    ext = filepath.suffix.lower()
+    title = str(meta.get("title") or "").strip()
+    artist = str(meta.get("artist") or "").strip()
+    album = str(meta.get("album") or "").strip()
+    idx = int(meta.get("index") or 0)
+    try:
+        if ext == ".m4a":
+            from mutagen.mp4 import MP4
+            tag = MP4(filepath)
+            if tag.tags is None:
+                tag.add_tags()
+            if title: tag.tags["\xa9nam"] = [title]
+            if artist: tag.tags["\xa9ART"] = [artist]
+            if album: tag.tags["\xa9alb"] = [album]
+            if idx > 0: tag.tags["trkn"] = [(idx, 0)]
+            tag.save()
+        elif ext == ".mp3":
+            from mutagen.easyid3 import EasyID3
+            try:
+                ez = EasyID3(filepath)
+            except Exception:
+                from mutagen import File as _MF
+                mf = _MF(filepath, easy=True)
+                if mf is None: return
+                mf.add_tags()
+                ez = mf
+            if title: ez["title"] = [title]
+            if artist: ez["artist"] = [artist]
+            if album: ez["album"] = [album]
+            if idx > 0: ez["tracknumber"] = [str(idx)]
+            ez.save()
+    except Exception:
+        pass
+
+
 def download_ytdlp_native(
     url: str,
     svc: str,
@@ -711,6 +750,7 @@ def download_ytdlp_native(
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[dict], None] | None = None,
     on_log: Callable[[str], None] | None = None,
+    track_meta: dict | None = None,
 ) -> dict:
     """Download YouTube Music / Bandcamp / SoundCloud directly via yt-dlp Python API (zero CMD windows)."""
     import yt_dlp
@@ -719,7 +759,16 @@ def download_ytdlp_native(
     cancel_ev = cancel_event or threading.Event()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if rename_preset == 'flat_numbered':
+    is_single_search = url.startswith("ytsearch") or bool(track_meta)
+    if track_meta and (track_meta.get("title") or track_meta.get("artist")):
+        m_art = _safe_name(str(track_meta.get("artist") or "Unknown"))
+        m_tit = _safe_name(str(track_meta.get("title") or "Track"))
+        m_idx = int(track_meta.get("index") or 1)
+        if rename_preset == "flat_numbered":
+            tpl = f"{m_idx:02d} - {m_art} - {m_tit}.%(ext)s"
+        else:
+            tpl = f"{m_art} - {m_tit}.%(ext)s"
+    elif rename_preset == 'flat_numbered':
         tpl = '%(playlist_index,track_number)02d - %(artist,uploader)s - %(title)s.%(ext)s'
     elif rename_preset == 'organized':
         tpl = '%(uploader,artist)s/%(album,playlist_title)s/%(playlist_index,track_number)02d - %(title)s.%(ext)s'
@@ -773,7 +822,8 @@ def download_ytdlp_native(
         'quiet': True,
         'no_warnings': True,
         'ignoreerrors': True,
-        'yes_playlist': True,
+        'yes_playlist': not is_single_search,
+        'noplaylist': is_single_search,
         'concurrent_fragment_downloads': 4,
         'format': fmt,
         'outtmpl': str(out_dir / tpl),
@@ -793,5 +843,20 @@ def download_ytdlp_native(
                 raise
 
     exts = {'.flac', '.m4a', '.opus', '.mp3', '.ogg', '.wav'}
-    final_files = [p for p in out_dir.rglob('*') if p.is_file() and p.suffix.lower() in exts and p.stat().st_size > 0]
+    if is_single_search and downloaded_files:
+        final_files = []
+        for df in downloaded_files:
+            if df.is_file() and df.suffix.lower() in exts:
+                final_files.append(df)
+            else:
+                for ext_c in (".m4a", ".mp3", ".opus", ".flac", ".ogg"):
+                    cand_f = df.with_suffix(ext_c)
+                    if cand_f.is_file() and cand_f.stat().st_size > 0:
+                        final_files.append(cand_f)
+                        break
+        for ff in final_files:
+            if track_meta:
+                _tag_spotify_local_file(ff, track_meta)
+    else:
+        final_files = [p for p in out_dir.rglob('*') if p.is_file() and p.suffix.lower() in exts and p.stat().st_size > 0]
     return {'title': title_holder[0], 'total': len(final_files), 'files': final_files, 'failed': [], 'cancelled': cancel_ev.is_set()}
