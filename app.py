@@ -21,8 +21,8 @@ from urllib.request import Request, urlopen
 
 import requests
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QProcess, QProcessEnvironment, QSettings, QSize, Qt, QTimer, QUrl, QThread, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtCore import QAbstractNativeEventFilter, QPointF, QProcess, QProcessEnvironment, QSettings, QSize, Qt, QTimer, QUrl, QThread, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
@@ -1198,7 +1198,208 @@ QHeaderView::section { background: transparent; padding: 8px 6px; border: none; 
 QProgressBar { background: #1f1f27; border: 0; border-radius: 3px; height: 4px; }
 QProgressBar::chunk { background: #00e5ff; border-radius: 3px; }
 QCheckBox { spacing: 9px; background: transparent; }
+QPushButton#player_icon { border: none; background: transparent; color: #a1a1aa; padding: 4px 6px; border-radius: 8px; }
+QPushButton#player_icon:hover { background: rgba(255,255,255,0.08); color: #ffffff; }
+QPushButton#player_icon:checked { color: #00e5ff; }
+QPushButton#player_play { border: none; background: transparent; color: #ffffff; padding: 2px 6px; border-radius: 14px; }
+QPushButton#player_play:hover { background: rgba(255,255,255,0.12); color: #00e5ff; }
+QSlider#tidalseek { background: transparent; min-height: 16px; }
+QSlider#tidalseek::groove:horizontal { background: rgba(255,255,255,0.22); height: 3px; border-radius: 1px; }
+QSlider#tidalseek::sub-page:horizontal { background: #ffffff; height: 3px; border-radius: 1px; }
+QSlider#tidalseek::add-page:horizontal { background: rgba(255,255,255,0.22); height: 3px; border-radius: 1px; }
+QSlider#tidalseek::handle:horizontal { background: #ffffff; width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; }
+QPushButton#np_tab { border: none; background: transparent; color: rgba(255,255,255,0.72); font-size: 13px; font-weight: 700; padding: 6px 14px; border-radius: 16px; }
+QPushButton#np_tab:hover { color: #ffffff; background: rgba(255,255,255,0.10); }
+QPushButton#np_tab:checked { color: #ffffff; background: rgba(255,255,255,0.18); border: 1.5px solid rgba(255,255,255,0.78); }
 '''
+
+
+def _make_player_icon(kind: str, color: str = '#ffffff', size: int = 20) -> QIcon:
+    """Draw razor-sharp white TIDAL-style monochrome vector icons for player controls."""
+    pix = QPixmap(size, size)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    col = QColor(color)
+    s = float(size)
+
+    if kind == 'play':
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        tri = QPolygonF([QPointF(s * 0.28, s * 0.16), QPointF(s * 0.84, s * 0.50), QPointF(s * 0.28, s * 0.84)])
+        p.drawPolygon(tri)
+    elif kind == 'pause':
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        bw = max(2.2, s * 0.17)
+        p.drawRoundedRect(int(s * 0.25), int(s * 0.18), int(bw), int(s * 0.64), 1, 1)
+        p.drawRoundedRect(int(s * 0.58), int(s * 0.18), int(bw), int(s * 0.64), 1, 1)
+    elif kind == 'prev':
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawRect(int(s * 0.20), int(s * 0.22), max(2, int(s * 0.11)), int(s * 0.56))
+        tri = QPolygonF([QPointF(s * 0.80, s * 0.20), QPointF(s * 0.34, s * 0.50), QPointF(s * 0.80, s * 0.80)])
+        p.drawPolygon(tri)
+    elif kind == 'next':
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        tri = QPolygonF([QPointF(s * 0.20, s * 0.20), QPointF(s * 0.66, s * 0.50), QPointF(s * 0.20, s * 0.80)])
+        p.drawPolygon(tri)
+        p.drawRect(int(s * 0.69), int(s * 0.22), max(2, int(s * 0.11)), int(s * 0.56))
+    elif kind == 'shuffle':
+        pen = QPen(col, max(1.6, s * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p1 = QPainterPath()
+        p1.moveTo(s * 0.16, s * 0.30)
+        p1.cubicTo(s * 0.44, s * 0.30, s * 0.52, s * 0.70, s * 0.82, s * 0.70)
+        p.drawPath(p1)
+        p2 = QPainterPath()
+        p2.moveTo(s * 0.16, s * 0.70)
+        p2.cubicTo(s * 0.44, s * 0.70, s * 0.52, s * 0.30, s * 0.82, s * 0.30)
+        p.drawPath(p2)
+        p.drawLine(QPointF(s * 0.72, s * 0.20), QPointF(s * 0.84, s * 0.30))
+        p.drawLine(QPointF(s * 0.72, s * 0.40), QPointF(s * 0.84, s * 0.30))
+        p.drawLine(QPointF(s * 0.72, s * 0.60), QPointF(s * 0.84, s * 0.70))
+        p.drawLine(QPointF(s * 0.72, s * 0.80), QPointF(s * 0.84, s * 0.70))
+    elif kind == 'repeat':
+        pen = QPen(col, max(1.6, s * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p1 = QPainterPath()
+        p1.moveTo(s * 0.18, s * 0.46)
+        p1.lineTo(s * 0.18, s * 0.30)
+        p1.lineTo(s * 0.80, s * 0.30)
+        p.drawPath(p1)
+        p.drawLine(QPointF(s * 0.70, s * 0.20), QPointF(s * 0.82, s * 0.30))
+        p.drawLine(QPointF(s * 0.70, s * 0.40), QPointF(s * 0.82, s * 0.30))
+        p2 = QPainterPath()
+        p2.moveTo(s * 0.82, s * 0.54)
+        p2.lineTo(s * 0.82, s * 0.70)
+        p2.lineTo(s * 0.20, s * 0.70)
+        p.drawPath(p2)
+        p.drawLine(QPointF(s * 0.30, s * 0.60), QPointF(s * 0.18, s * 0.70))
+        p.drawLine(QPointF(s * 0.30, s * 0.80), QPointF(s * 0.18, s * 0.70))
+    p.end()
+    return QIcon(pix)
+
+
+_RE_LRC_LINE = re.compile(r'\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]')
+
+
+def parse_lrc_lyrics(raw: str) -> list[tuple[int, str]]:
+    """Parse LRC timestamped lyrics or plain lyrics into [(time_ms, line_text)] without visible tags."""
+    if not raw or not raw.strip():
+        return []
+    synced: list[tuple[int, str]] = []
+    unsynced: list[tuple[int, str]] = []
+    for raw_line in raw.splitlines():
+        tags = list(_RE_LRC_LINE.finditer(raw_line))
+        clean = _RE_LRC_LINE.sub('', raw_line).strip()
+        if not clean:
+            continue
+        if tags:
+            for m in tags:
+                mins = int(m.group(1))
+                secs = int(m.group(2))
+                frac = m.group(3) or '0'
+                ms = int(frac) * 10 if len(frac) == 2 else (int(frac) * 100 if len(frac) == 1 else int(frac))
+                synced.append(((mins * 60 + secs) * 1000 + ms, clean))
+        else:
+            # Skip metadata tags like [ti:...], [ar:...]
+            if re.match(r'^\[[a-zA-Z]{2,4}:.*\]$', raw_line.strip()):
+                continue
+            unsynced.append((-1, clean))
+    if synced:
+        synced.sort(key=lambda pair: pair[0])
+        return synced
+    return unsynced
+
+
+class _LyricLineLabel(QLabel):
+    clicked = Signal()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
+class SyncedLyricsView(QScrollArea):
+    """Borderless translucent karaoke lyrics viewer modeled after TIDAL Desktop Now Playing."""
+    seekRequested = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setStyleSheet(
+            'QScrollArea { background: transparent; border: none; }'
+            'QScrollBar:vertical { background: transparent; width: 4px; margin: 12px 0; }'
+            'QScrollBar::handle:vertical { background: rgba(255,255,255,0.28); border-radius: 2px; min-height: 28px; }'
+            'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }'
+        )
+        self._container = QWidget()
+        self._container.setStyleSheet('background: transparent;')
+        self._vbox = QVBoxLayout(self._container)
+        self._vbox.setContentsMargins(12, 32, 24, 100)
+        self._vbox.setSpacing(14)
+        self.setWidget(self._container)
+        self._lines: list[tuple[int, str]] = []
+        self._labels: list[_LyricLineLabel] = []
+        self._active_idx: int = -1
+
+    def set_lyrics(self, raw_text: str):
+        while self._vbox.count():
+            item = self._vbox.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._labels.clear()
+        self._active_idx = -1
+        self._lines = parse_lrc_lyrics(raw_text)
+        if not self._lines:
+            lbl = QLabel('Letra não disponível para esta faixa.')
+            lbl.setStyleSheet('font-size: 20px; font-weight: 700; color: rgba(255,255,255,0.55); background: transparent;')
+            lbl.setWordWrap(True)
+            self._vbox.addWidget(lbl)
+            self._vbox.addStretch()
+            return
+        for ts_ms, txt in self._lines:
+            lbl = _LyricLineLabel(txt)
+            lbl.setWordWrap(True)
+            lbl.setCursor(Qt.PointingHandCursor if ts_ms >= 0 else Qt.ArrowCursor)
+            lbl.setStyleSheet('font-size: 23px; font-weight: 700; color: rgba(255,255,255,0.48); background: transparent; padding: 2px 0;')
+            if ts_ms >= 0:
+                lbl.clicked.connect(lambda t=ts_ms: self.seekRequested.emit(t))
+            self._vbox.addWidget(lbl)
+            self._labels.append(lbl)
+        self._vbox.addStretch()
+        self.verticalScrollBar().setValue(0)
+
+    def update_position(self, pos_ms: int):
+        if not self._lines or self._lines[0][0] < 0 or not self._labels:
+            return
+        new_idx = -1
+        for i, (ts, _txt) in enumerate(self._lines):
+            if ts <= pos_ms + 250:
+                new_idx = i
+            else:
+                break
+        if new_idx == self._active_idx:
+            return
+        if 0 <= self._active_idx < len(self._labels):
+            self._labels[self._active_idx].setStyleSheet(
+                'font-size: 23px; font-weight: 700; color: rgba(255,255,255,0.48); background: transparent; padding: 2px 0;'
+            )
+        self._active_idx = new_idx
+        if 0 <= new_idx < len(self._labels):
+            act_l = self._labels[new_idx]
+            act_l.setStyleSheet(
+                'font-size: 27px; font-weight: 900; color: #ffffff; background: transparent; padding: 4px 0;'
+            )
+            vp_h = max(1, self.viewport().height())
+            self.verticalScrollBar().setValue(max(0, act_l.y() - int(vp_h * 0.36)))
+
 
 
 class PowerampWaveformBar(QWidget):
@@ -2228,6 +2429,7 @@ class NativeDownloadWorker(QThread):
                     secondary_token=c.get('tidal_hires_token', ''),
                     extra_urls=c.get('batch_urls'),
                     custom_title=c.get('batch_title', ''),
+                    job_row=self.row,
                 )
                 result_title = res.get('title') or result_title
                 failed_items = res.get('failed') or []
@@ -2559,12 +2761,15 @@ class MainWindow(QMainWindow):
         shell.setObjectName('shell')
         outer = QVBoxLayout(shell)
         outer.setContentsMargins(8, 8, 8, 8)
-        outer.setSpacing(8)
+        outer.setSpacing(6)
+        self._outer_layout = outer
+        self._np_active_mode: str = ''
 
         # Top global TIDAL bar
         topbar = QFrame()
         topbar.setObjectName('topbar')
         topbar.setFixedHeight(52)
+        self._topbar_frame = topbar
         tb = QHBoxLayout(topbar)
         tb.setContentsMargins(10, 4, 10, 4)
         tb.setSpacing(8)
@@ -2621,6 +2826,7 @@ class MainWindow(QMainWindow):
         aside = QFrame()
         aside.setObjectName('sidebar')
         aside.setFixedWidth(232)
+        self._sidebar_frame = aside
         side = QVBoxLayout(aside)
         side.setContentsMargins(10, 12, 10, 12)
         side.setSpacing(6)
@@ -2692,6 +2898,7 @@ class MainWindow(QMainWindow):
         # Panoramic main stage (no cramped right panel)
         main_panel = QFrame()
         main_panel.setObjectName('mainstage')
+        self._main_panel_frame = main_panel
         main_l = QVBoxLayout(main_panel)
         main_l.setContentsMargins(18, 14, 18, 14)
         self.stack = QStackedWidget()
@@ -2707,20 +2914,20 @@ class MainWindow(QMainWindow):
 
         outer.addLayout(body, stretch=1)
 
-        # Bottom TIDAL-inspired player + queue bar
+        # Bottom TIDAL-inspired player + minimalist vector controls
         bottombar = QFrame()
         bottombar.setObjectName('bottombar')
-        bottombar.setFixedHeight(74)
+        bottombar.setFixedHeight(78)
         bb = QHBoxLayout(bottombar)
-        bb.setContentsMargins(14, 6, 14, 6)
-        bb.setSpacing(14)
+        bb.setContentsMargins(16, 6, 16, 6)
+        bb.setSpacing(16)
 
         self.bottom_art_thumb = QLabel('♦')
-        self.bottom_art_thumb.setFixedSize(50, 50)
+        self.bottom_art_thumb.setFixedSize(48, 48)
         self.bottom_art_thumb.setAlignment(Qt.AlignCenter)
         self.bottom_art_thumb.setCursor(Qt.PointingHandCursor)
-        self.bottom_art_thumb.setToolTip('Abrir Player Poweramp em Tela Cheia')
-        self.bottom_art_thumb.mousePressEvent = lambda _e: self._switch(TAB_NOW_PLAYING)
+        self.bottom_art_thumb.setToolTip('Abrir / Fechar Player em Tela Cheia')
+        self.bottom_art_thumb.mousePressEvent = lambda _e: self._toggle_now_playing_fullscreen()
         self.bottom_art_thumb.setStyleSheet('background:#141418; border:1px solid #24242d; border-radius:6px; color:#00e5ff; font-size:20px;')
         bb.addWidget(self.bottom_art_thumb)
 
@@ -2734,99 +2941,143 @@ class MainWindow(QMainWindow):
         bl.addWidget(self.bottom_title)
         bl.addWidget(self.bottom_sub)
         bl.addStretch()
-        bb.addLayout(bl, stretch=1)
+        bl_wrap = QWidget()
+        bl_wrap.setStyleSheet('background: transparent;')
+        bl_wrap.setLayout(bl)
+        bl_wrap.setMaximumWidth(280)
+        bb.addWidget(bl_wrap, stretch=1)
 
+        # Center: Pure TIDAL minimalist white vector transport + full-width thin white seekbar
         bc = QVBoxLayout()
-        bc.setSpacing(3)
+        bc.setSpacing(2)
         bc_btns = QHBoxLayout()
         bc_btns.setAlignment(Qt.AlignCenter)
-        bc_btns.setSpacing(6)
-        self.bottom_shuffle_btn = QPushButton('🔀')
-        self.bottom_shuffle_btn.setObjectName('navcircle')
+        bc_btns.setSpacing(18)
+
+        self.bottom_shuffle_btn = QPushButton()
+        self.bottom_shuffle_btn.setObjectName('player_icon')
         self.bottom_shuffle_btn.setCheckable(True)
+        self.bottom_shuffle_btn.setFixedSize(30, 30)
+        self.bottom_shuffle_btn.setIcon(_make_player_icon('shuffle', '#9ea0ab', 18))
+        self.bottom_shuffle_btn.setIconSize(QSize(18, 18))
         self.bottom_shuffle_btn.setToolTip('Modo Aleatório')
         self.bottom_shuffle_btn.toggled.connect(self._set_shuffle_mode)
-        b_prev = QPushButton('⏮')
-        b_prev.setObjectName('navcircle')
+
+        b_prev = QPushButton()
+        b_prev.setObjectName('player_icon')
+        b_prev.setFixedSize(30, 30)
+        b_prev.setIcon(_make_player_icon('prev', '#ffffff', 18))
+        b_prev.setIconSize(QSize(18, 18))
         b_prev.setToolTip('Faixa anterior (tecla Mídia Anterior)')
         b_prev.clicked.connect(self._play_prev_track)
-        self.bottom_play_btn = QPushButton('▶')
-        self.bottom_play_btn.setObjectName('primary')
-        self.bottom_play_btn.setFixedSize(36, 36)
+
+        self.bottom_play_btn = QPushButton()
+        self.bottom_play_btn.setObjectName('player_play')
+        self.bottom_play_btn.setFixedSize(34, 34)
+        self.bottom_play_btn.setIcon(_make_player_icon('play', '#ffffff', 22))
+        self.bottom_play_btn.setIconSize(QSize(22, 22))
         self.bottom_play_btn.setToolTip('Tocar / Pausar (tecla Play/Pause do teclado)')
         self.bottom_play_btn.clicked.connect(self._toggle_play_pause)
-        b_next = QPushButton('⏭')
-        b_next.setObjectName('navcircle')
+
+        b_next = QPushButton()
+        b_next.setObjectName('player_icon')
+        b_next.setFixedSize(30, 30)
+        b_next.setIcon(_make_player_icon('next', '#ffffff', 18))
+        b_next.setIconSize(QSize(18, 18))
         b_next.setToolTip('Próxima faixa (tecla Próxima Mídia)')
         b_next.clicked.connect(self._play_next_track)
-        self.bottom_repeat_btn = QPushButton('🔁')
-        self.bottom_repeat_btn.setObjectName('navcircle')
+
+        self.bottom_repeat_btn = QPushButton()
+        self.bottom_repeat_btn.setObjectName('player_icon')
         self.bottom_repeat_btn.setCheckable(True)
         self.bottom_repeat_btn.setChecked(True)
+        self.bottom_repeat_btn.setFixedSize(30, 30)
+        self.bottom_repeat_btn.setIcon(_make_player_icon('repeat', '#00e5ff', 18))
+        self.bottom_repeat_btn.setIconSize(QSize(18, 18))
         self.bottom_repeat_btn.setToolTip('Reprodução contínua')
         self.bottom_repeat_btn.toggled.connect(self._set_repeat_mode)
-        self.bottom_speed_pill = QLabel(f'{DEFAULT_THREADS} conexões')
-        self.bottom_speed_pill.setObjectName('sub')
-        self.bottom_pause_btn = QPushButton('⏸ Pausar')
-        self.bottom_pause_btn.setObjectName('chip')
-        self.bottom_pause_btn.clicked.connect(self.toggle_pause_queue)
-        b_cancel = QPushButton('✖ Cancelar')
-        b_cancel.setObjectName('chip')
-        b_cancel.clicked.connect(self.cancel)
-        b_open = QPushButton('📂 Pasta')
-        b_open.setObjectName('chip')
-        b_open.clicked.connect(self.open_folder)
+
         bc_btns.addWidget(self.bottom_shuffle_btn)
         bc_btns.addWidget(b_prev)
         bc_btns.addWidget(self.bottom_play_btn)
         bc_btns.addWidget(b_next)
         bc_btns.addWidget(self.bottom_repeat_btn)
-        bc_btns.addSpacing(10)
-        bc_btns.addWidget(self.bottom_speed_pill)
-        bc_btns.addWidget(self.bottom_pause_btn)
-        bc_btns.addWidget(b_cancel)
-        bc_btns.addWidget(b_open)
         bc.addLayout(bc_btns)
 
         seek_row = QHBoxLayout()
-        seek_row.setSpacing(6)
-        self.bottom_time_cur = QLabel('00:00')
+        seek_row.setSpacing(10)
+        self.bottom_time_cur = QLabel('0:00')
         self.bottom_time_cur.setObjectName('sub')
+        self.bottom_time_cur.setFixedWidth(36)
+        self.bottom_time_cur.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.bottom_seek_slider = QSlider(Qt.Horizontal)
+        self.bottom_seek_slider.setObjectName('tidalseek')
         self.bottom_seek_slider.setRange(0, 0)
-        self.bottom_seek_slider.setFixedWidth(250)
+        self.bottom_seek_slider.setMinimumWidth(400)
         self.bottom_seek_slider.sliderMoved.connect(self.player.setPosition)
-        self.bottom_time_tot = QLabel('00:00')
+        self.bottom_time_tot = QLabel('0:00')
         self.bottom_time_tot.setObjectName('sub')
+        self.bottom_time_tot.setFixedWidth(36)
+        seek_row.addWidget(self.bottom_time_cur)
+        seek_row.addWidget(self.bottom_seek_slider, stretch=1)
+        seek_row.addWidget(self.bottom_time_tot)
+        bc.addLayout(seek_row)
+        bb.addLayout(bc, stretch=2)
+
+        # Right: Active Queue Strip (auto-hidden when idle) + Fullscreen/Lyrics + Volume + Quality Pill
+        br = QHBoxLayout()
+        br.setSpacing(8)
+        self.bottom_queue_box = QWidget()
+        self.bottom_queue_box.setStyleSheet('background: transparent;')
+        bq_l = QHBoxLayout(self.bottom_queue_box)
+        bq_l.setContentsMargins(0, 0, 0, 0)
+        bq_l.setSpacing(6)
+        self.bottom_speed_pill = QLabel(f'{DEFAULT_THREADS} conexões')
+        self.bottom_speed_pill.setObjectName('sub')
         self.bottom_progress = QProgressBar()
         self.bottom_progress.setRange(0, 100)
         self.bottom_progress.setValue(0)
-        self.bottom_progress.setFixedWidth(130)
-        seek_row.addWidget(self.bottom_time_cur)
-        seek_row.addWidget(self.bottom_seek_slider)
-        seek_row.addWidget(self.bottom_time_tot)
-        seek_row.addSpacing(8)
-        seek_row.addWidget(self.bottom_progress)
-        bc.addLayout(seek_row)
-        bb.addLayout(bc)
+        self.bottom_progress.setFixedWidth(84)
+        self.bottom_pause_btn = QPushButton('⏸')
+        self.bottom_pause_btn.setObjectName('chip')
+        self.bottom_pause_btn.setToolTip('Pausar / Retomar fila')
+        self.bottom_pause_btn.clicked.connect(self.toggle_pause_queue)
+        b_cancel = QPushButton('✖')
+        b_cancel.setObjectName('chip')
+        b_cancel.setToolTip('Cancelar fila atual')
+        b_cancel.clicked.connect(self.cancel)
+        bq_l.addWidget(self.bottom_speed_pill)
+        bq_l.addWidget(self.bottom_progress)
+        bq_l.addWidget(self.bottom_pause_btn)
+        bq_l.addWidget(b_cancel)
+        self.bottom_queue_box.setVisible(False)
+        br.addWidget(self.bottom_queue_box)
 
-        br = QHBoxLayout()
-        br.setSpacing(6)
-        b_np = QPushButton('🎛')
-        b_np.setObjectName('navcircle')
-        b_np.setToolTip('Abrir Player Poweramp em Tela Cheia')
-        b_np.clicked.connect(lambda: self._switch(TAB_NOW_PLAYING))
+        b_np_lyr = QPushButton('📝')
+        b_np_lyr.setObjectName('player_icon')
+        b_np_lyr.setFixedSize(28, 28)
+        b_np_lyr.setToolTip('Abrir Player Tela Cheia com Letras')
+        b_np_lyr.clicked.connect(lambda: self._open_now_playing_mode('lyrics'))
+
+        b_np = QPushButton('⛶')
+        b_np.setObjectName('player_icon')
+        b_np.setFixedSize(28, 28)
+        b_np.setToolTip('Tela Cheia do Player')
+        b_np.clicked.connect(self._toggle_now_playing_fullscreen)
+
         vol_lbl = QLabel('🔊')
         vol_lbl.setObjectName('sub')
         self.bottom_vol_slider = QSlider(Qt.Horizontal)
+        self.bottom_vol_slider.setObjectName('tidalseek')
         self.bottom_vol_slider.setRange(0, 100)
         self.bottom_vol_slider.setValue(85)
-        self.bottom_vol_slider.setFixedWidth(74)
+        self.bottom_vol_slider.setFixedWidth(70)
         self.bottom_vol_slider.valueChanged.connect(lambda v: self.audio_output.setVolume(v / 100.0))
         self.bottom_quality_pill = QLabel('Hi-Fi Ready')
         self.bottom_quality_pill.setObjectName('pill')
         self.bottom_quality_pill.setFixedHeight(28)
         self.bottom_quality_pill.setAlignment(Qt.AlignCenter)
+        br.addWidget(b_np_lyr)
         br.addWidget(b_np)
         br.addWidget(vol_lbl)
         br.addWidget(self.bottom_vol_slider)
@@ -2853,10 +3104,11 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_MediaTogglePlayPause), self, activated=self._toggle_play_pause)
         QShortcut(QKeySequence(Qt.Key_MediaNext), self, activated=self._play_next_track)
         QShortcut(QKeySequence(Qt.Key_MediaPrevious), self, activated=self._play_prev_track)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=lambda: self._nav_back() if self.stack.currentIndex() == TAB_NOW_PLAYING else None)
 
     def _apply_responsive_wraps(self):
         for lbl in self.stack.findChildren(QLabel):
-            if lbl.objectName() in ('pill', 'pillwarn'):
+            if lbl.objectName() in ('pill', 'pillwarn', 'coverthumb'):
                 continue
             lbl.setMinimumWidth(0)
             par = lbl.parentWidget()
@@ -2872,6 +3124,8 @@ class MainWindow(QMainWindow):
         for btn in self.stack.findChildren(QPushButton):
             btn.setMinimumWidth(0)
         for frm in self.stack.findChildren(QFrame):
+            if frm.objectName() in ('pill', 'pillwarn', 'coverthumb') or isinstance(frm, QLabel):
+                continue
             frm.setMinimumWidth(0)
 
     def _switch(self, idx: int, record: bool = True):
@@ -2880,6 +3134,15 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(idx)
         for btn, tab_idx in zip(self.nav_buttons, self.nav_indices):
             btn.setChecked(tab_idx == idx)
+        is_np = (idx == TAB_NOW_PLAYING)
+        if hasattr(self, '_topbar_frame'):
+            self._topbar_frame.setVisible(not is_np)
+        if hasattr(self, '_sidebar_frame'):
+            self._sidebar_frame.setVisible(not is_np)
+        if hasattr(self, '_outer_layout'):
+            self._outer_layout.setContentsMargins(0 if is_np else 8, 0 if is_np else 8, 0 if is_np else 8, 0)
+        if hasattr(self, '_main_panel_frame') and self._main_panel_frame.layout():
+            self._main_panel_frame.layout().setContentsMargins(0 if is_np else 18, 0 if is_np else 14, 0 if is_np else 18, 0 if is_np else 14)
         if record and (not self.nav_history or self.nav_history[self.nav_pos] != idx):
             self.nav_history = self.nav_history[: self.nav_pos + 1]
             self.nav_history.append(idx)
@@ -2890,6 +3153,23 @@ class MainWindow(QMainWindow):
         elif idx == TAB_LIBRARY:
             self._refresh_library_folder_combo()
             self.scan_library()
+
+    def _toggle_now_playing_fullscreen(self):
+        if self.stack.currentIndex() == TAB_NOW_PLAYING:
+            if self.nav_pos > 0:
+                self._nav_back()
+            else:
+                self._switch(TAB_EXPLORE)
+        else:
+            self._switch(TAB_NOW_PLAYING)
+
+    def _open_now_playing_mode(self, mode: str):
+        if self.stack.currentIndex() != TAB_NOW_PLAYING:
+            self._switch(TAB_NOW_PLAYING)
+        if mode and self._np_active_mode != mode:
+            self._open_np_drawer(mode)
+        elif mode and not self.np_drawer.isVisible():
+            self._open_np_drawer(mode)
 
     def _update_nav_buttons(self):
         self.nav_back_btn.setEnabled(self.nav_pos > 0)
@@ -3227,6 +3507,7 @@ class MainWindow(QMainWindow):
         bl.setContentsMargins(12, 10, 14, 10)
         bl.setSpacing(14)
         self.lib_banner_cover = QLabel('♫')
+        self.lib_banner_cover.setObjectName('coverthumb')
         self.lib_banner_cover.setFixedSize(82, 82)
         self.lib_banner_cover.setAlignment(Qt.AlignCenter)
         self.lib_banner_cover.setCursor(Qt.PointingHandCursor)
@@ -3430,6 +3711,7 @@ class MainWindow(QMainWindow):
         hl.setContentsMargins(16, 12, 16, 12)
         hl.setSpacing(16)
         self.explore_hero_cover = QLabel('♦')
+        self.explore_hero_cover.setObjectName('coverthumb')
         self.explore_hero_cover.setFixedSize(106, 106)
         self.explore_hero_cover.setAlignment(Qt.AlignCenter)
         self.explore_hero_cover.setStyleSheet('background:#121218; border:1px solid #262632; border-radius:8px; color:#00e5ff; font-size:34px;')
@@ -3493,111 +3775,118 @@ class MainWindow(QMainWindow):
         self.now_playing_page = QFrame()
         self.now_playing_page.setObjectName('nowplaying')
         self.now_playing_page.setStyleSheet(
-            'QFrame#nowplaying { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #1d2830, stop:0.65 #09090d, stop:1 #000000); border-radius:12px; }'
+            'QFrame#nowplaying { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #262218, stop:0.65 #12100c, stop:1 #060608); border-radius:0px; }'
         )
         outer_np = QVBoxLayout(self.now_playing_page)
-        outer_np.setContentsMargins(20, 16, 20, 16)
-        outer_np.setSpacing(12)
+        outer_np.setContentsMargins(28, 14, 28, 16)
+        outer_np.setSpacing(10)
 
         top_bar = QHBoxLayout()
-        b_back = QPushButton('← Voltar')
-        b_back.setObjectName('chip')
-        b_back.clicked.connect(self._nav_back)
+        top_bar.setSpacing(8)
+        b_back = QPushButton('⌄')
+        b_back.setObjectName('np_tab')
+        b_back.setToolTip('Sair da tela cheia (Esc)')
+        b_back.clicked.connect(self._toggle_now_playing_fullscreen)
         self.np_badge_lbl = QLabel('POWERAMP HI-RES • TIDAL PLAYER')
-        self.np_badge_lbl.setObjectName('pill')
-        b_np_sim = QPushButton('✨ Músicas semelhantes')
-        b_np_sim.setObjectName('chip')
-        b_np_sim.clicked.connect(lambda: self._open_np_drawer('similar'))
-        b_np_lyr = QPushButton('📝 Letras')
-        b_np_lyr.setObjectName('chip')
-        b_np_lyr.clicked.connect(lambda: self._open_np_drawer('lyrics'))
-        b_np_m3u = QPushButton('📲 .m3u8 Poweramp')
-        b_np_m3u.setObjectName('chip')
+        self.np_badge_lbl.setStyleSheet(
+            'background: rgba(0,0,0,0.28); border: 1px solid rgba(255,255,255,0.16); '
+            'border-radius: 14px; padding: 4px 12px; color: rgba(255,255,255,0.88); font-size: 11px; font-weight: 700;'
+        )
+        self.np_tab_similar = QPushButton('Músicas semelhantes')
+        self.np_tab_similar.setObjectName('np_tab')
+        self.np_tab_similar.setCheckable(True)
+        self.np_tab_similar.clicked.connect(lambda: self._open_np_drawer('similar'))
+        self.np_tab_lyrics = QPushButton('Letras')
+        self.np_tab_lyrics.setObjectName('np_tab')
+        self.np_tab_lyrics.setCheckable(True)
+        self.np_tab_lyrics.clicked.connect(lambda: self._open_np_drawer('lyrics'))
+        b_np_m3u = QPushButton('.m3u8 Poweramp')
+        b_np_m3u.setObjectName('np_tab')
         b_np_m3u.clicked.connect(self._export_library_m3u8)
+
         top_bar.addWidget(b_back)
         top_bar.addWidget(self.np_badge_lbl)
         top_bar.addStretch()
-        top_bar.addWidget(b_np_sim)
-        top_bar.addWidget(b_np_lyr)
+        top_bar.addWidget(self.np_tab_similar)
+        top_bar.addWidget(self.np_tab_lyrics)
         top_bar.addWidget(b_np_m3u)
         outer_np.addLayout(top_bar)
 
         mid = QHBoxLayout()
-        mid.setSpacing(20)
+        mid.setContentsMargins(16, 8, 16, 8)
+        mid.setSpacing(44)
 
         center_col = QVBoxLayout()
         center_col.setAlignment(Qt.AlignCenter)
         center_col.setSpacing(10)
         self.np_cover_lbl = QLabel('♦')
-        self.np_cover_lbl.setFixedSize(300, 300)
+        self.np_cover_lbl.setObjectName('coverthumb')
+        self.np_cover_lbl.setFixedSize(460, 460)
         self.np_cover_lbl.setAlignment(Qt.AlignCenter)
-        self.np_cover_lbl.setStyleSheet('background: rgba(0,0,0,0.45); border:1px solid rgba(255,255,255,0.16); border-radius:14px; color:#00e5ff; font-size:64px;')
+        self.np_cover_lbl.setStyleSheet('background: rgba(0,0,0,0.32); border:none; border-radius:8px; color:#00e5ff; font-size:84px;')
         center_col.addWidget(self.np_cover_lbl, alignment=Qt.AlignCenter)
+
+        self.np_waveform = PowerampWaveformBar('poweramp-np')
+        self.np_waveform.setFixedHeight(28)
+        self.np_waveform.setFixedWidth(460)
+        self.np_waveform.seekRequested.connect(self.player.setPosition)
+        center_col.addWidget(self.np_waveform, alignment=Qt.AlignCenter)
 
         self.np_title_lbl = QLabel('Nenhuma faixa tocando')
         self.np_title_lbl.setAlignment(Qt.AlignCenter)
-        self.np_title_lbl.setMinimumWidth(480)
+        self.np_title_lbl.setMinimumWidth(460)
         self.np_title_lbl.setWordWrap(False)
-        self.np_title_lbl.setStyleSheet('font-size:22px; font-weight:900; color:#ffffff;')
+        self.np_title_lbl.setStyleSheet('font-size:17px; font-weight:800; color: rgba(255,255,255,0.92); background: transparent;')
         center_col.addWidget(self.np_title_lbl)
 
         self.np_artist_lbl = QLabel('Selecione uma faixa local ou do Explorar TIDAL')
         self.np_artist_lbl.setAlignment(Qt.AlignCenter)
-        self.np_artist_lbl.setStyleSheet('font-size:14px; color:#d4d4d8;')
+        self.np_artist_lbl.setStyleSheet('font-size:13px; color: rgba(255,255,255,0.68); background: transparent;')
         center_col.addWidget(self.np_artist_lbl)
 
-        self.np_waveform = PowerampWaveformBar('poweramp-np')
-        self.np_waveform.setFixedHeight(46)
-        self.np_waveform.setFixedWidth(520)
-        self.np_waveform.seekRequested.connect(self.player.setPosition)
-        center_col.addWidget(self.np_waveform, alignment=Qt.AlignCenter)
-
-        ctrl_row = QHBoxLayout()
-        ctrl_row.setAlignment(Qt.AlignCenter)
-        ctrl_row.setSpacing(14)
-        np_prev = QPushButton('⏮')
-        np_prev.setObjectName('navcircle')
-        np_prev.clicked.connect(self._play_prev_track)
-        self.np_play_btn = QPushButton('▶')
-        self.np_play_btn.setObjectName('primary')
-        self.np_play_btn.setFixedSize(48, 48)
-        self.np_play_btn.clicked.connect(self._toggle_play_pause)
-        np_next = QPushButton('⏭')
-        np_next.setObjectName('navcircle')
-        np_next.clicked.connect(self._play_next_track)
-        ctrl_row.addWidget(np_prev)
-        ctrl_row.addWidget(self.np_play_btn)
-        ctrl_row.addWidget(np_next)
-        center_col.addLayout(ctrl_row)
-
+        # Hidden stub reference kept compatible with _on_player_state
+        self.np_play_btn = QPushButton()
+        self.np_play_btn.setVisible(False)
         mid.addLayout(center_col, stretch=1)
 
         self.np_drawer = QFrame()
-        self.np_drawer.setObjectName('card')
-        self.np_drawer.setFixedWidth(320)
+        self.np_drawer.setObjectName('npdrawer')
+        self.np_drawer.setStyleSheet('background: transparent; border: none;')
         self.np_drawer.setVisible(False)
         dl = QVBoxLayout(self.np_drawer)
-        dl.setContentsMargins(12, 12, 12, 12)
-        dl.setSpacing(8)
-        dr_top = QHBoxLayout()
-        self.np_drawer_title = QLabel('Semelhantes / Letras')
-        self.np_drawer_title.setStyleSheet('font-weight:800; font-size:14px;')
+        dl.setContentsMargins(10, 4, 10, 4)
+        dl.setSpacing(10)
+
+        self.np_drawer_hdr = QWidget()
+        self.np_drawer_hdr.setStyleSheet('background: transparent;')
+        dr_top = QHBoxLayout(self.np_drawer_hdr)
+        dr_top.setContentsMargins(4, 4, 4, 4)
+        self.np_drawer_title = QLabel('Músicas semelhantes')
+        self.np_drawer_title.setStyleSheet('font-weight:800; font-size:16px; color:#ffffff; background: transparent;')
         b_close_dr = QPushButton('✕')
-        b_close_dr.setObjectName('navcircle')
-        b_close_dr.setFixedSize(26, 26)
-        b_close_dr.clicked.connect(lambda: self.np_drawer.setVisible(False))
+        b_close_dr.setObjectName('np_tab')
+        b_close_dr.clicked.connect(lambda: self._open_np_drawer(self._np_active_mode or 'similar'))
         dr_top.addWidget(self.np_drawer_title)
         dr_top.addStretch()
         dr_top.addWidget(b_close_dr)
-        dl.addLayout(dr_top)
+        dl.addWidget(self.np_drawer_hdr)
 
+        self.np_lyrics_view = SyncedLyricsView()
+        self.np_lyrics_view.seekRequested.connect(self.player.setPosition)
+        self.np_lyrics_view.setVisible(False)
+        dl.addWidget(self.np_lyrics_view, stretch=1)
+
+        # Hidden plain-text fallback stub
         self.np_lyrics_box = QPlainTextEdit()
-        self.np_lyrics_box.setReadOnly(True)
         self.np_lyrics_box.setVisible(False)
-        dl.addWidget(self.np_lyrics_box, stretch=1)
 
         self.np_similar_list = QListWidget()
-        self.np_similar_list.setIconSize(QSize(34, 34))
+        self.np_similar_list.setIconSize(QSize(40, 40))
+        self.np_similar_list.setStyleSheet(
+            'QListWidget { background: rgba(0,0,0,0.34); border-radius: 12px; padding: 6px; border: 1px solid rgba(255,255,255,0.10); }'
+            'QListWidget::item { padding: 8px; border-radius: 8px; color: #ffffff; }'
+            'QListWidget::item:hover { background: rgba(255,255,255,0.12); }'
+        )
         self.np_similar_list.itemDoubleClicked.connect(self._on_np_similar_double_clicked)
         dl.addWidget(self.np_similar_list, stretch=1)
 
@@ -3606,7 +3895,7 @@ class MainWindow(QMainWindow):
         self.np_drawer_dl_btn.clicked.connect(self._download_np_similar_tracks)
         dl.addWidget(self.np_drawer_dl_btn)
 
-        mid.addWidget(self.np_drawer)
+        mid.addWidget(self.np_drawer, stretch=1)
         outer_np.addLayout(mid, stretch=1)
         self.stack.addWidget(self.now_playing_page)
 
@@ -4051,7 +4340,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'pause_btn'):
             self.pause_btn.setText('▶ Retomar Fila' if paused else '⏸ Pausar Fila')
         if hasattr(self, 'bottom_pause_btn'):
-            self.bottom_pause_btn.setText('▶ Retomar' if paused else '⏸ Pausar')
+            self.bottom_pause_btn.setText('▶' if paused else '⏸')
 
     def toggle_pause_queue(self):
         if self.pause_event.is_set():
@@ -4077,6 +4366,8 @@ class MainWindow(QMainWindow):
             self.right_queue_summary.setText(summary)
         if hasattr(self, 'sidebar_queue_lbl'):
             self.sidebar_queue_lbl.setText(summary)
+        if hasattr(self, 'bottom_queue_box'):
+            self.bottom_queue_box.setVisible(bool(running or self.queue))
 
     def _start_next(self):
         self._update_queue_summary()
@@ -5012,7 +5303,7 @@ class MainWindow(QMainWindow):
         self.explore_status_lbl.setText(f'Conectando stream online: {title_disp}...')
 
         def task():
-            return fetch_tidal_online_stream_url(tid, tok, cc, quality='HIGH')
+            return fetch_tidal_online_stream_url(tid, tok, cc, quality='LOSSLESS')
 
         def done(res, err):
             if err or not res:
@@ -5023,18 +5314,21 @@ class MainWindow(QMainWindow):
             self.player.play()
             self.player_track_lbl.setText(f'Online: {title_disp}')
             self.bottom_title.setText(title_only)
-            self.bottom_sub.setText(f'{artist_only} • Streaming TIDAL Online')
+            self.bottom_sub.setText(f'{artist_only}')
+            q_txt = '16-bit 44.1 kHz FLAC' if aq in ('LOSSLESS', 'HI_RES_LOSSLESS') else f'TIDAL {aq}'
             if hasattr(self, 'bottom_quality_pill'):
-                self.bottom_quality_pill.setText(aq)
-            self.explore_status_lbl.setText(f'▶ Tocando online: {title_disp} ({aq})')
+                self.bottom_quality_pill.setText(q_txt)
+            self.explore_status_lbl.setText(f'▶ Tocando online: {title_disp} ({q_txt})')
             cov_u = str(tr.get('cover_url') or '').replace('/160x160.jpg', '/640x640.jpg')
             if cov_u:
                 self._load_thumb_async(
                     cov_u,
-                    lambda pix: self._apply_pixmap_visuals(pix, title=title_only, artist=artist_only, meta_line=f'Streaming TIDAL Online • {aq}'),
+                    lambda pix: self._apply_pixmap_visuals(pix, title=title_only, artist=artist_only, meta_line=q_txt),
                 )
             else:
-                self._apply_pixmap_visuals(QPixmap(), title=title_only, artist=artist_only, meta_line=f'Streaming TIDAL Online • {aq}')
+                self._apply_pixmap_visuals(QPixmap(), title=title_only, artist=artist_only, meta_line=q_txt)
+            if self._np_active_mode and hasattr(self, 'np_drawer') and self.np_drawer.isVisible():
+                self._load_np_content(self._np_active_mode)
 
         self._run_bg(task, done)
 
@@ -5223,17 +5517,21 @@ class MainWindow(QMainWindow):
     def _apply_pixmap_visuals(self, pix: QPixmap, title: str = '', artist: str = '', meta_line: str = ''):
         r_bg, g_bg, b_bg = 24, 30, 38
         if not pix.isNull():
-            img = pix.toImage().scaled(8, 8, Qt.IgnoreAspectRatio, Qt.FastTransformation)
-            r_sum = g_sum = b_sum = 0
-            for y in range(8):
-                for x in range(8):
+            img = pix.toImage().scaled(12, 12, Qt.IgnoreAspectRatio, Qt.FastTransformation)
+            r_sum = g_sum = b_sum = w_sum = 0
+            for y in range(12):
+                for x in range(12):
                     col = img.pixelColor(x, y)
-                    r_sum += col.red()
-                    g_sum += col.green()
-                    b_sum += col.blue()
-            r_bg = max(16, min(110, (r_sum // 64) // 2))
-            g_bg = max(16, min(110, (g_sum // 64) // 2))
-            b_bg = max(18, min(110, (b_sum // 64) // 2))
+                    cr, cg, cb = col.red(), col.green(), col.blue()
+                    chroma = max(cr, cg, cb) - min(cr, cg, cb)
+                    weight = 6 if chroma > 24 else 1
+                    r_sum += cr * weight
+                    g_sum += cg * weight
+                    b_sum += cb * weight
+                    w_sum += weight
+            r_bg = max(18, min(130, (r_sum // max(1, w_sum)) * 55 // 100))
+            g_bg = max(18, min(130, (g_sum // max(1, w_sum)) * 55 // 100))
+            b_bg = max(20, min(130, (b_sum // max(1, w_sum)) * 55 // 100))
             if hasattr(self, 'lib_banner_cover'):
                 self.lib_banner_cover.setPixmap(pix.scaled(80, 80, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
             if hasattr(self, 'art_cover_lbl'):
@@ -5241,7 +5539,7 @@ class MainWindow(QMainWindow):
             if hasattr(self, 'bottom_art_thumb'):
                 self.bottom_art_thumb.setPixmap(pix.scaled(48, 48, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
             if hasattr(self, 'np_cover_lbl'):
-                self.np_cover_lbl.setPixmap(pix.scaled(296, 296, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                self.np_cover_lbl.setPixmap(pix.scaled(460, 460, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         else:
             for lbl_name, txt in (('lib_banner_cover', '♫'), ('art_cover_lbl', '♦'), ('bottom_art_thumb', '♦'), ('np_cover_lbl', '♦')):
                 lbl = getattr(self, lbl_name, None)
@@ -5255,7 +5553,7 @@ class MainWindow(QMainWindow):
             )
         if hasattr(self, 'now_playing_page'):
             self.now_playing_page.setStyleSheet(
-                f'QFrame#nowplaying {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgb({min(145, int(r_bg * 1.45))},{min(145, int(g_bg * 1.45))},{min(145, int(b_bg * 1.45))}), stop:0.65 rgb({r_bg // 2},{g_bg // 2},{b_bg // 2}), stop:1 #050507); border-radius:12px; }}'
+                f'QFrame#nowplaying {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgb({min(155, int(r_bg * 1.55))},{min(155, int(g_bg * 1.55))},{min(155, int(b_bg * 1.55))}), stop:0.65 rgb({int(r_bg * 0.72)},{int(g_bg * 0.72)},{int(b_bg * 0.72)}), stop:1 #08080a); border-radius:0px; }}'
             )
 
         if hasattr(self, 'lib_banner_title') and title:
@@ -5322,15 +5620,21 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'bottom_quality_pill'):
             self.bottom_quality_pill.setText(f'{fmt} {qual}'.strip())
         self._update_cover_visuals(p, title=it.text(), artist=artist, meta_line=f'{fmt} • {qual}')
+        if getattr(self, '_np_active_mode', '') and hasattr(self, 'np_drawer') and self.np_drawer.isVisible():
+            self._load_np_content(self._np_active_mode)
 
     def _play_selected_track(self):
         self._play_library_row(self.lib_table.currentRow())
 
     def _set_shuffle_mode(self, checked: bool):
         self._shuffle_mode = bool(checked)
+        if hasattr(self, 'bottom_shuffle_btn'):
+            self.bottom_shuffle_btn.setIcon(_make_player_icon('shuffle', '#00e5ff' if checked else '#9ea0ab', 18))
 
     def _set_repeat_mode(self, checked: bool):
         self._repeat_mode = bool(checked)
+        if hasattr(self, 'bottom_repeat_btn'):
+            self.bottom_repeat_btn.setIcon(_make_player_icon('repeat', '#00e5ff' if checked else '#9ea0ab', 18))
 
     def _play_next_track(self):
         import random
@@ -5381,13 +5685,15 @@ class MainWindow(QMainWindow):
         tot_s = f'{dur // 60000:02d}:{(dur // 1000) % 60:02d}'
         self.player_time_lbl.setText(f'{cur_s} / {tot_s}')
         if hasattr(self, 'bottom_time_cur'):
-            self.bottom_time_cur.setText(cur_s)
+            self.bottom_time_cur.setText(f'{pos_ms // 60000}:{(pos_ms // 1000) % 60:02d}')
         if hasattr(self, 'bottom_time_tot'):
-            self.bottom_time_tot.setText(tot_s)
+            self.bottom_time_tot.setText(f'{dur // 60000}:{(dur // 1000) % 60:02d}')
         if hasattr(self, 'lib_waveform'):
             self.lib_waveform.set_progress(pos_ms, dur)
         if hasattr(self, 'np_waveform'):
             self.np_waveform.set_progress(pos_ms, dur)
+        if hasattr(self, 'np_lyrics_view') and self.np_lyrics_view.isVisible():
+            self.np_lyrics_view.update_position(pos_ms)
 
     def _on_player_dur(self, dur_ms: int):
         d = max(0, dur_ms)
@@ -5396,34 +5702,56 @@ class MainWindow(QMainWindow):
             self.bottom_seek_slider.setRange(0, d)
 
     def _on_player_state(self, state):
-        icon = '⏸' if state == QMediaPlayer.PlayingState else '▶'
-        self.play_btn.setText(icon)
+        is_playing = (state == QMediaPlayer.PlayingState)
+        self.play_btn.setText('⏸' if is_playing else '▶')
         if hasattr(self, 'bottom_play_btn'):
-            self.bottom_play_btn.setText(icon)
+            self.bottom_play_btn.setIcon(_make_player_icon('pause' if is_playing else 'play', '#ffffff', 22))
         if hasattr(self, 'np_play_btn'):
-            self.np_play_btn.setText(icon)
+            self.np_play_btn.setIcon(_make_player_icon('pause' if is_playing else 'play', '#ffffff', 22))
 
     def _on_player_media_status(self, status):
         if status == QMediaPlayer.EndOfMedia and self._repeat_mode and not self.shutting_down:
             QTimer.singleShot(120, self._play_next_track)
 
+    def _sync_np_tab_checks(self):
+        active = self._np_active_mode if (hasattr(self, 'np_drawer') and self.np_drawer.isVisible()) else ''
+        if hasattr(self, 'np_tab_lyrics'):
+            self.np_tab_lyrics.setChecked(active == 'lyrics')
+        if hasattr(self, 'np_tab_similar'):
+            self.np_tab_similar.setChecked(active == 'similar')
+
     def _open_np_drawer(self, mode: str):
         if not hasattr(self, 'np_drawer'):
             return
+        if self.np_drawer.isVisible() and self._np_active_mode == mode:
+            self.np_drawer.setVisible(False)
+            self._np_active_mode = ''
+            self._sync_np_tab_checks()
+            return
+        self._np_active_mode = mode
         self.np_drawer.setVisible(True)
+        self._sync_np_tab_checks()
+        self._load_np_content(mode)
+
+    def _load_np_content(self, mode: str):
+        if not hasattr(self, 'np_drawer'):
+            return
         cur = dict(self._current_play_track or {})
         if mode == 'lyrics':
-            self.np_drawer_title.setText('📝 Letras da Faixa')
+            self.np_drawer.setStyleSheet('background: transparent; border: none;')
+            if hasattr(self, 'np_drawer_hdr'):
+                self.np_drawer_hdr.setVisible(False)
             self.np_similar_list.setVisible(False)
             self.np_drawer_dl_btn.setVisible(False)
-            self.np_lyrics_box.setVisible(True)
-            self.np_lyrics_box.setPlainText('Carregando letra...')
+            self.np_lyrics_view.setVisible(True)
+            self.np_lyrics_view.set_lyrics('Carregando letra...')
             path_s = cur.get('path', '')
             if path_s and Path(path_s).is_file():
                 p = Path(path_s)
                 lrc = p.with_suffix('.lrc')
                 if lrc.is_file():
-                    self.np_lyrics_box.setPlainText(lrc.read_text(encoding='utf-8', errors='replace'))
+                    self.np_lyrics_view.set_lyrics(lrc.read_text(encoding='utf-8', errors='replace'))
+                    self.np_lyrics_view.update_position(self.player.position())
                     return
                 try:
                     from mutagen import File as _MFile
@@ -5433,15 +5761,21 @@ class MainWindow(QMainWindow):
                             v = mf.tags.get(k)
                             txt = v[0] if isinstance(v, list) and v else (v if isinstance(v, str) else '')
                             if txt and str(txt).strip():
-                                self.np_lyrics_box.setPlainText(str(txt).strip())
+                                self.np_lyrics_view.set_lyrics(str(txt).strip())
+                                self.np_lyrics_view.update_position(self.player.position())
                                 return
                 except Exception:
                     pass
             info = read_tidal_token_info()
             tok, cc = info.get('token', ''), info.get('country_code', 'BR')
             tid = str(cur.get('id') or '').strip()
+
+            def apply_lyr(txt):
+                if getattr(self, '_np_active_mode', '') == 'lyrics':
+                    self.np_lyrics_view.set_lyrics(txt or 'Letra não disponível para esta faixa.')
+                    self.np_lyrics_view.update_position(self.player.position())
+
             if not tid and cur.get('title') and tok:
-                # Try lookup by artist+title on TIDAL
                 def task_lookup():
                     items = search_tidal_v2_tracks(f"{cur.get('artist', '')} {cur.get('title', '')}".strip(), tok, country_code=cc, limit=3)
                     cand_id = str((items[0] or {}).get('id') or '') if items else ''
@@ -5450,19 +5784,22 @@ class MainWindow(QMainWindow):
                     r = requests.get(f'https://api.tidal.com/v1/tracks/{cand_id}/lyrics?countryCode={cc}', headers={'Authorization': f'Bearer {tok}'}, timeout=8)
                     return str(r.json().get('subtitles') or r.json().get('lyrics') or '') if r.status_code == 200 else ''
 
-                self._run_bg(task_lookup, lambda txt, _e: self.np_lyrics_box.setPlainText(txt or 'Letra não disponível para esta faixa.'))
+                self._run_bg(task_lookup, lambda txt, _e: apply_lyr(txt))
                 return
             if tid and tok:
                 def task_tid():
                     r = requests.get(f'https://api.tidal.com/v1/tracks/{tid}/lyrics?countryCode={cc}', headers={'Authorization': f'Bearer {tok}'}, timeout=8)
                     return str(r.json().get('subtitles') or r.json().get('lyrics') or '') if r.status_code == 200 else ''
 
-                self._run_bg(task_tid, lambda txt, _e: self.np_lyrics_box.setPlainText(txt or 'Letra não disponível para esta faixa.'))
+                self._run_bg(task_tid, lambda txt, _e: apply_lyr(txt))
                 return
-            self.np_lyrics_box.setPlainText('Letra não embutida. Conecte o Token TIDAL para buscar letras online.')
+            self.np_lyrics_view.set_lyrics('Letra não disponível. Conecte o Token TIDAL para buscar online.')
         else:
-            self.np_drawer_title.setText('✨ Semelhantes (Zero Duplicadas)')
-            self.np_lyrics_box.setVisible(False)
+            self.np_drawer.setStyleSheet('background: transparent; border: none;')
+            if hasattr(self, 'np_drawer_hdr'):
+                self.np_drawer_hdr.setVisible(True)
+            self.np_drawer_title.setText('Músicas semelhantes')
+            self.np_lyrics_view.setVisible(False)
             self.np_similar_list.setVisible(True)
             self.np_drawer_dl_btn.setVisible(True)
             self.np_similar_list.clear()
@@ -5486,7 +5823,7 @@ class MainWindow(QMainWindow):
                     it.setData(Qt.UserRole, t)
                     self.np_similar_list.addItem(it)
                     if t.get('cover_url'):
-                        self._load_thumb_async(str(t['cover_url']), lambda pix, ir=it: ir.setIcon(QIcon(pix.scaled(34, 34, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))))
+                        self._load_thumb_async(str(t['cover_url']), lambda pix, ir=it: ir.setIcon(QIcon(pix.scaled(40, 40, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))))
 
             self._run_bg(task_sim, done_sim)
 
@@ -5501,13 +5838,19 @@ class MainWindow(QMainWindow):
             return
         self._current_play_track = dict(tr)
         self._run_bg(
-            lambda: fetch_tidal_online_stream_url(tid, tok, cc, quality='HIGH'),
+            lambda: fetch_tidal_online_stream_url(tid, tok, cc, quality='LOSSLESS'),
             lambda res, _e: (
                 self.player.setSource(QUrl(res[0])),
                 self.player.play(),
                 self.bottom_title.setText(str(tr.get('title') or '')),
-                self.bottom_sub.setText(f"{tr.get('artist', '')} • TIDAL Online"),
-                self._apply_pixmap_visuals(self._thumb_cache.get(str(tr.get('cover_url') or ''), QPixmap()), title=str(tr.get('title') or ''), artist=str(tr.get('artist') or ''), meta_line=f'Streaming TIDAL • {res[1]}'),
+                self.bottom_sub.setText(str(tr.get('artist', '') or '')),
+                self.bottom_quality_pill.setText('16-bit 44.1 kHz FLAC' if res[1] in ('LOSSLESS', 'HI_RES_LOSSLESS') else res[1]),
+                self._apply_pixmap_visuals(
+                    self._thumb_cache.get(str(tr.get('cover_url') or ''), QPixmap()),
+                    title=str(tr.get('title') or ''),
+                    artist=str(tr.get('artist') or ''),
+                    meta_line='16-bit 44.1 kHz FLAC' if res[1] in ('LOSSLESS', 'HI_RES_LOSSLESS') else f'TIDAL {res[1]}',
+                ),
             ) if res else None,
         )
 

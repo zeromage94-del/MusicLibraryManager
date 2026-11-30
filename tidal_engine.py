@@ -313,6 +313,7 @@ def download_tidal_resource_native(
     secondary_token: str = '',
     extra_urls: list[str] | None = None,
     custom_title: str = '',
+    job_row: int = -1,
 ) -> dict:
     """Download TIDAL track/album/playlist/mix/batch directly in-process using shared-TLS HTTP + ThreadPoolExecutor."""
     from tiddl.download import parseTrackStream
@@ -448,7 +449,7 @@ def download_tidal_resource_native(
         try:
             tr = api.getTrack(int(item)) if isinstance(item, int) else item
         except Exception as exc:
-            log_perf('TRACK_ERR', tid=item, stage='getTrack', err=f'"{str(exc)[:180]}"')
+            log_perf('TRACK_ERR', row=job_row, tid=item, stage='getTrack', err=f'"{str(exc)[:180]}"')
             with lock:
                 done_cnt += 1
                 failed_items.append({'url': f'https://tidal.com/track/{item}', 'title': str(item), 'error': str(exc)})
@@ -519,7 +520,7 @@ def download_tidal_resource_native(
             tot_ms = int((time.perf_counter() - t_track0) * 1000)
             log_perf(
                 'TRACK_SLOW' if tot_ms > 5000 else 'TRACK_OK',
-                track=f'"{display}"', qual=getattr(stream, 'audioQuality', ''), ext=target_ext,
+                row=job_row, track=f'"{display}"', qual=getattr(stream, 'audioQuality', ''), ext=target_ext,
                 mb=f'{len(raw_bytes)/1048576:.2f}', mbps=f'{mbps:.1f}',
                 api_ms=api_ms, dl_ms=dl_ms, tag_ms=tag_ms, total_ms=tot_ms,
             )
@@ -536,7 +537,7 @@ def download_tidal_resource_native(
             if cancel_ev.is_set():
                 return
             err_msg = str(exc)
-            log_perf('TRACK_ERR', track=f'"{display}"', tid=getattr(tr, 'id', ''), err=f'"{err_msg[:180]}"')
+            log_perf('TRACK_ERR', row=job_row, track=f'"{display}"', tid=getattr(tr, 'id', ''), err=f'"{err_msg[:180]}"')
             # Optional fallback on TIDAL 404 / unavailable
             if fallback_404 and ('404' in err_msg or 'not found' in err_msg.lower() or '2001' in err_msg):
                 if on_log:

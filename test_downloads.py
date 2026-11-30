@@ -1023,6 +1023,42 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                 finally:
                     win.close()
 
+    def test_fullscreen_now_playing_and_synced_lrc_lyrics(self):
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        lrc = (
+            '[ti:Carry On]\n'
+            '[00:18.17] Well, I woke up\n'
+            '[00:27.46] Every day is a battle I face\n'
+            '[00:40.70] Strange life I live\n'
+        )
+        parsed = mlm_app.parse_lrc_lyrics(lrc)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[0], (18170, 'Well, I woke up'))
+        self.assertEqual(parsed[1], (27460, 'Every day is a battle I face'))
+
+        with patch.object(mlm_app.MainWindow, '_refresh_deps', lambda self: None), \
+             patch.object(mlm_app.MainWindow, 'refresh_history', lambda self: None):
+            win = mlm_app.MainWindow()
+            try:
+                win.np_lyrics_view.set_lyrics(lrc)
+                win.np_lyrics_view.update_position(28000)
+                self.assertEqual(win.np_lyrics_view._active_idx, 1)
+
+                # Fullscreen Now Playing hides topbar & sidebar; leaving restores them
+                win._switch(mlm_app.TAB_NOW_PLAYING, record=True)
+                app.processEvents()
+                self.assertTrue(win._topbar_frame.isHidden())
+                self.assertTrue(win._sidebar_frame.isHidden())
+                self.assertEqual(win.np_cover_lbl.minimumWidth(), 460)
+                self.assertEqual(win.np_cover_lbl.maximumWidth(), 460)
+
+                win._switch(mlm_app.TAB_EXPLORE, record=True)
+                self.assertFalse(win._topbar_frame.isHidden())
+                self.assertFalse(win._sidebar_frame.isHidden())
+            finally:
+                win.close()
+
 
 if __name__ == '__main__':
     unittest.main()
