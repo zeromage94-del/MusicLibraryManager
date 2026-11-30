@@ -2694,6 +2694,17 @@ class NativeDownloadWorker(QThread):
             self.finished_sig.emit(self.row, payload)
 
 
+def _tidal_track_id(tr: dict) -> str:
+    """Return numeric TIDAL track ID from either tr['id'] or tr['url']."""
+    tid = str(tr.get('id') or '').strip()
+    if tid:
+        return tid
+    u = str(tr.get('url') or '').strip()
+    if '/track/' in u:
+        return u.rstrip('/').split('/')[-1].split('?')[0]
+    return ''
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -4161,8 +4172,9 @@ class MainWindow(QMainWindow):
                 if all_tracks:
                     self._preview_cache[dlg.url] = {'title': btitle, 'tracks': list(all_tracks)}
                     for tr in all_tracks:
-                        if tr.get('id'):
-                            self._track_hints_map[str(tr['id'])] = tr
+                        tid_k = _tidal_track_id(tr)
+                        if tid_k:
+                            self._track_hints_map[tid_k] = tr
                 orig_svc, orig_url = can_submit_url(dlg.url, lossless_only=False)
                 tidal_urls = [u for u, _ in entries if 'tidal.com/track/' in u]
                 other_entries = [(u, d) for u, d in entries if 'tidal.com/track/' not in u]
@@ -4268,8 +4280,9 @@ class MainWindow(QMainWindow):
                 if pending_batch and raw == pending_batch.get('key'):
                     b_urls = list(pending_batch['urls'])
                     for tr in (pending_batch.get('tracks') or []):
-                        if tr.get('id'):
-                            self._track_hints_map[str(tr['id'])] = tr
+                        tid_k = _tidal_track_id(tr)
+                        if tid_k:
+                            self._track_hints_map[tid_k] = tr
                     if skip_dupes:
                         filtered = []
                         for bu in b_urls:
@@ -4513,12 +4526,14 @@ class MainWindow(QMainWindow):
                 hints_for_job: dict[str, dict] = dict(getattr(self, '_track_hints_map', {}))
                 if batch_meta and batch_meta.get('tracks'):
                     for ht in batch_meta['tracks']:
-                        if ht.get('id'):
-                            hints_for_job[str(ht['id'])] = ht
+                        tid_k = _tidal_track_id(ht)
+                        if tid_k:
+                            hints_for_job[tid_k] = ht
                 elif url in self._preview_cache:
                     for ht in (self._preview_cache[url].get('tracks') or []):
-                        if ht.get('id'):
-                            hints_for_job[str(ht['id'])] = ht
+                        tid_k = _tidal_track_id(ht)
+                        if tid_k:
+                            hints_for_job[tid_k] = ht
                 cfg = {
                     'svc': svc,
                     'url': url,
@@ -5900,8 +5915,9 @@ class MainWindow(QMainWindow):
         u = str(tr.get('url') or '').strip()
         if not u:
             return
-        if tr.get('id'):
-            self._track_hints_map[str(tr['id'])] = tr
+        tid_k = _tidal_track_id(tr)
+        if tid_k:
+            self._track_hints_map[tid_k] = tr
         disp = f"{tr.get('artist', '')} - {tr.get('title', '')}".strip(' -') or u
         self._queued_display_names = {u: disp}
         existing = self.links.toPlainText().strip()
@@ -6008,7 +6024,7 @@ class MainWindow(QMainWindow):
                 return
             info = read_tidal_token_info()
             tok, cc = info.get('token', ''), info.get('country_code', 'BR')
-            tid = str(cur.get('id') or '').strip()
+            tid = _tidal_track_id(cur)
             if tid and tok:
                 self._run_bg(
                     lambda: fetch_tidal_track_credits(tid, tok, cc),
@@ -6043,7 +6059,7 @@ class MainWindow(QMainWindow):
                     pass
             info = read_tidal_token_info()
             tok, cc = info.get('token', ''), info.get('country_code', 'BR')
-            tid = str(cur.get('id') or '').strip()
+            tid = _tidal_track_id(cur)
 
             def apply_lyr(txt):
                 if getattr(self, '_np_active_mode', '') == 'lyrics':
