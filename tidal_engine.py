@@ -16,7 +16,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from flac_matcher import norm
-from audio_engine import init_global_session_pool, log_perf, make_pooled_session, rank_tidal_candidates, search_tidal_v2_tracks
+from audio_engine import _fast_v1_track_search, _load_match_cache, init_global_session_pool, log_perf, make_pooled_session, rank_tidal_candidates, search_tidal_v2_tracks
 
 NO_WINDOW = (getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0x00004000)) if os.name == 'nt' else 0
 _FFMPEG_SEM = threading.Semaphore(2)
@@ -108,11 +108,14 @@ def _fetch_best_tidal_stream(api, tr, tidal_q: str, on_log=None, secondary_api=N
         try:
             tok = getattr(api, '_auth_token', '')
             if tok and isinstance(getattr(api, 'session', None), _NoCacheSession):
-                raw_items = search_tidal_v2_tracks(q_str, tok, country_code=getattr(api, 'country_code', 'BR'), limit=25, timeout=8)
-                if cur_aq not in _FLAC_QUALITIES and len(raw_items) < 5 and '-' in tr_title:
+                cc_api = getattr(api, 'country_code', 'BR')
+                raw_items = _fast_v1_track_search(q_str, tok, country_code=cc_api, limit=20)
+                if cur_aq not in _FLAC_QUALITIES and '-' in tr_title:
                     q_base = f"{art_name} {tr_title.split('-', 1)[0].strip()}".strip()
                     if q_base and q_base != q_str:
-                        raw_items = list(raw_items) + search_tidal_v2_tracks(q_base, tok, country_code=getattr(api, 'country_code', 'BR'), limit=20, timeout=8)
+                        raw_items = list(raw_items) + _fast_v1_track_search(q_base, tok, country_code=cc_api, limit=15)
+                if not raw_items:
+                    raw_items = search_tidal_v2_tracks(q_str, tok, country_code=cc_api, limit=15, timeout=6)
                 items = [_dict_to_track_ns(it) for it in raw_items if it.get('id')]
             else:
                 search_res = api.getSearch(q_str)

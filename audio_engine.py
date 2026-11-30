@@ -868,7 +868,7 @@ def _artist_matches(target_artist: str, cand_artist: str) -> bool:
     if not target_artist or not cand_artist:
         return True
     ca = norm(cand_artist)
-    parts = [norm(p) for p in re.split(r',|&|feat\.?|ft\.?', target_artist, flags=re.I) if p.strip()]
+    parts = [norm(p) for p in re.split(r',|&|\b(?:feat|ft)\.?\b', target_artist, flags=re.I) if p.strip()]
     return any(p and (p in ca or ca in p) for p in parts) or norm(target_artist) in ca
 
 
@@ -1031,7 +1031,7 @@ def match_tracks_to_tidal_flac(
         title_s = str(copy.get('title') or '')
         artist_s = str(copy.get('artist') or '')
         dur = int(copy.get('duration_s') or 0)
-        primary_art = re.split(r',|&|feat\.?|ft\.?', artist_s, flags=re.I)[0].strip()
+        primary_art = re.split(r',|&|\b(?:feat|ft)\.?\b', artist_s, flags=re.I)[0].strip()
         base_title = _strip_chained_suffixes(title_s)
         core_title = re.split(r'\s+-\s+', base_title, maxsplit=1)[0].strip()
         cache_key = f"{cc}:{isrc or norm(primary_art)}:{norm(base_title or title_s)}"
@@ -1468,7 +1468,7 @@ def fetch_tidal_user_playlists(tidal_token: str, user_id: str, country_code: str
 def _track_dedupe_keys(artist: str, title: str) -> set[tuple[str, str]]:
     """Produce exact and base normalized keys to guarantee zero duplicate song recommendations."""
     a_full = norm(artist or '')
-    a_prim = norm(re.split(r',|&|feat\.?|ft\.?', artist or '', flags=re.I)[0])
+    a_prim = norm(re.split(r',|&|\b(?:feat|ft)\.?\b', artist or '', flags=re.I)[0])
     t_full = norm(title or '')
     t_base = norm(_strip_chained_suffixes(title or ''))
     t_core = norm(re.split(r'\s+-\s+', _strip_chained_suffixes(title or ''), maxsplit=1)[0])
@@ -1957,7 +1957,7 @@ def fetch_lyrics_online(title: str, artist: str, track_id: str = "", tidal_token
     tid = str(track_id or "").strip()
     sess = _get_pooled_session()
     clean_title = _strip_chained_suffixes(title or "").strip() or (title or "").strip()
-    clean_artist = re.split(r",|&|feat\.?|ft\.?", artist or "", flags=re.I)[0].strip() or (artist or "").strip()
+    clean_artist = re.split(r",|&|\b(?:feat|ft)\.?\b", artist or "", flags=re.I)[0].strip() or (artist or "").strip()
     if tidal_token:
         if not tid and clean_title:
             items = _fast_v1_track_search(f"{clean_artist} {clean_title}".strip(), tidal_token, cc, limit=5)

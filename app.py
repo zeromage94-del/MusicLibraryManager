@@ -1383,11 +1383,9 @@ class _LyricLineLabel(QLabel):
         self._fill = new_fill
         if state_changed:
             if state == "active":
-                self.setStyleSheet("font-size: 26px; font-weight: 900; color: #ffffff; background: transparent; padding: 8px 12px 8px 16px;")
-            elif state == "past":
-                self.setStyleSheet("font-size: 22px; font-weight: 700; color: rgba(255,255,255,0.62); background: transparent; padding: 3px 12px;")
+                self.setStyleSheet("font-size: 27px; font-weight: 900; color: #ffffff; background: transparent; padding: 4px 0;")
             else:
-                self.setStyleSheet("font-size: 22px; font-weight: 700; color: rgba(255,255,255,0.34); background: transparent; padding: 3px 12px;")
+                self.setStyleSheet("font-size: 23px; font-weight: 700; color: rgba(255,255,255,0.52); background: transparent; padding: 2px 0;")
         self.update()
 
     def mousePressEvent(self, event):
@@ -1401,29 +1399,15 @@ class _LyricLineLabel(QLabel):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        # Soft ambient glow pill behind active verse + progressive sweep bar
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 229, 255, 20))
-        p.drawRoundedRect(r, 10.0, 10.0)
-        sweep_w = max(6.0, r.width() * self._fill)
-        sweep_grad = QLinearGradient(r.left(), 0, r.left() + sweep_w, 0)
-        sweep_grad.setColorAt(0.0, QColor(0, 229, 255, 42))
-        sweep_grad.setColorAt(1.0, QColor(0, 229, 255, 12))
-        p.setBrush(sweep_grad)
-        p.drawRoundedRect(QRectF(r.left(), r.top(), sweep_w, r.height()), 10.0, 10.0)
-        # Left glowing cyan indicator bar
-        p.setBrush(QColor("#00e5ff"))
-        p.drawRoundedRect(QRectF(r.left() + 3.0, r.top() + 6.0, 3.8, max(8.0, r.height() - 12.0)), 1.9, 1.9)
-        # Draw karaoke text with horizontal illumination gradient matching voice progress
         text_rect = self.contentsRect()
         p.setFont(self.font())
         t_grad = QLinearGradient(text_rect.left(), 0, max(text_rect.left() + 10, text_rect.right()), 0)
-        edge = min(0.96, max(0.04, self._fill))
+        edge = min(0.97, max(0.03, self._fill))
         t_grad.setColorAt(0.0, QColor("#ffffff"))
-        t_grad.setColorAt(max(0.0, edge - 0.03), QColor("#00e5ff"))
-        t_grad.setColorAt(min(1.0, edge + 0.04), QColor(255, 255, 255, 115))
-        t_grad.setColorAt(1.0, QColor(255, 255, 255, 105))
+        t_grad.setColorAt(max(0.0, edge - 0.02), QColor("#ffffff"))
+        t_grad.setColorAt(edge, QColor("#00e5ff"))
+        t_grad.setColorAt(min(1.0, edge + 0.03), QColor(255, 255, 255, 148))
+        t_grad.setColorAt(1.0, QColor(255, 255, 255, 148))
         p.setPen(QPen(t_grad, 0))
         p.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap, self.text())
         p.end()
@@ -1448,7 +1432,7 @@ class SyncedLyricsView(QScrollArea):
         self._container.setStyleSheet('background: transparent;')
         self._vbox = QVBoxLayout(self._container)
         self._vbox.setContentsMargins(12, 32, 24, 120)
-        self._vbox.setSpacing(10)
+        self._vbox.setSpacing(14)
         self.setWidget(self._container)
         self._lines: list[tuple[int, str]] = []
         self._labels: list[_LyricLineLabel] = []
