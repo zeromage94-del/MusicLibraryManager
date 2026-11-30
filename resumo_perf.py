@@ -1,15 +1,19 @@
 import os, re, statistics
 from pathlib import Path
 
-base = Path(os.environ.get("APPDATA", "")) / "MusicLibraryManager"
-perf_p = base / "performance.log"
-crash_p = base / "crash.log"
-lines = perf_p.read_text(encoding="utf-8", errors="replace").splitlines() if perf_p.is_file() else []
+ap = Path(os.environ.get("APPDATA", ""))
+all_lines = []
+for folder in ("MusicLibraryManager", "ZeroMusic"):
+    for fn in ("performance.log.bak", "performance.log"):
+        p = ap / folder / fn
+        if p.is_file():
+            all_lines.extend(p.read_text(encoding="utf-8", errors="replace").splitlines())
 
-# Pegar apenas a ultima sessao (a partir do penultimo ou ultimo APP_START)
-starts = [i for i, l in enumerate(lines) if "APP_START" in l]
-cut = starts[-2] if len(starts) >= 2 else (starts[-1] if starts else 0)
-recent = lines[cut:]
+all_lines = list(dict.fromkeys(all_lines))
+all_lines.sort(key=lambda l: l[:24] if l.startswith("[") else "")
+starts = [i for i, l in enumerate(all_lines) if "APP_START" in l]
+cut = starts[-3] if len(starts) >= 3 else (starts[-1] if starts else max(0, len(all_lines) - 500))
+recent = all_lines[cut:]
 
 api_vals, dl_vals, tag_vals, mbps_vals = [], [], [], []
 slow_tracks, jobs, matches, scans, lyrics, ui_sw = [], [], [], [], [], []
@@ -32,8 +36,8 @@ for l in recent:
         m_ms = re.search(r"ms=(\d+)", l)
         if m_ms: ui_sw.append(int(m_ms.group(1)))
 
-out = ["=== RESUMO COMPACTO DE PERFORMANCE (ULTIMAS SESSOES) ==="]
-out.append(f"Faixas processadas na sessao: {len(api_vals)} | Lentas (>5s): {len(slow_tracks)}")
+out = ["=== RESUMO COMPACTO DE PERFORMANCE (ULTIMAS SESSOES REAIS) ==="]
+out.append(f"Faixas processadas: {len(api_vals)} | Lentas (>5s): {len(slow_tracks)}")
 if api_vals:
     out.append(f"API TIDAL (api_ms) : mediana={int(statistics.median(api_vals))}ms | media={int(statistics.mean(api_vals))}ms | max={max(api_vals)}ms")
 if dl_vals:
@@ -42,17 +46,13 @@ if mbps_vals:
     out.append(f"Velocidade (Mbps)  : mediana={statistics.median(mbps_vals):.1f} Mbps | media={statistics.mean(mbps_vals):.1f} Mbps | pico={max(mbps_vals):.1f} Mbps")
 if ui_sw:
     out.append(f"Troca de Abas (UI) : media={statistics.mean(ui_sw):.1f}ms | max={max(ui_sw)}ms ({len(ui_sw)} trocas)")
-out.append("\n--- Jobs e Conversoes Spotify (MATCH_DONE / JOB_DONE) ---")
-out.extend((matches + jobs)[-12:])
+out.append("\n--- Ultimos Jobs e Conversoes Spotify (MATCH_DONE / JOB_DONE) ---")
+out.extend(sorted(matches + jobs)[-14:])
 out.append("\n--- Ultimos Scans de Biblioteca e Letras (LIB_SCAN / LYRICS_LOAD) ---")
-out.extend((scans[-5:] + lyrics[-5:]))
+out.extend(sorted(scans[-6:] + lyrics[-6:]))
 if slow_tracks:
     out.append("\n--- Ultimas 5 Faixas Lentas (TRACK_SLOW) ---")
     out.extend(slow_tracks[-5:])
-if crash_p.is_file():
-    c_lines = crash_p.read_text(encoding="utf-8", errors="replace").splitlines()[-12:]
-    out.append("\n--- Ultimas 12 linhas do crash.log ---")
-    out.extend(c_lines)
 
 report = "\n".join(out)
 Path("resumo_performance_curto.txt").write_text(report, encoding="utf-8")

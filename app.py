@@ -452,7 +452,7 @@ def refresh_tidal_token_if_needed(config_dir: Path | None = None, music_dir: Pat
     ref = str(info.get('refresh_token') or '').strip()
     changed = False
     new_tok, new_ref, new_exp = info['token'], ref, exp
-    if exp > 0 and ref and (exp - now_ts) < 86400:
+    if exp > 0 and ref and (exp - now_ts) < 300:
         try:
             tok = tidal_refresh_token(ref, cid_hint=info.get('cid'))
             if tok.get('access_token'):
@@ -465,7 +465,7 @@ def refresh_tidal_token_if_needed(config_dir: Path | None = None, music_dir: Pat
     href = str(info.get('hires_refresh_token') or '').strip()
     hexp = int(info.get('hires_expires') or 0)
     htok = str(info.get('hires_token') or '').strip()
-    if htok and href and hexp > 0 and (hexp - now_ts) < 86400:
+    if htok and href and hexp > 0 and (hexp - now_ts) < 300:
         try:
             ht = tidal_refresh_token(href, cid_hint=13319)
             if ht.get('access_token'):
@@ -1230,6 +1230,10 @@ QPushButton#side:checked { background: #1b1b22; color: #00e5ff; font-weight: 700
 QPushButton#navcircle { border-radius: 16px; border: none; background: #15151a; color: #ffffff; min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px; padding: 0; font-size: 14px; font-weight: 700; }
 QPushButton#navcircle:hover { background: #25252e; }
 QPushButton#navcircle:disabled { color: #52525b; background: #0c0c10; }
+QFrame#navpill { background: #1a1a20; border: 1px solid #26262f; border-radius: 17px; min-height: 34px; max-height: 34px; }
+QPushButton#navpill_btn { border: none; background: transparent; border-radius: 15px; min-width: 34px; max-width: 34px; min-height: 30px; max-height: 30px; padding: 0; }
+QPushButton#navpill_btn:hover { background: rgba(255,255,255,0.09); }
+QPushButton#navpill_btn:disabled { background: transparent; }
 QLineEdit#omnibar { background: #15151a; border: 1px solid #23232c; border-radius: 18px; padding: 8px 16px; color: #ffffff; font-size: 13px; }
 QLineEdit#omnibar:focus { border: 1px solid #00e5ff; background: #1b1b22; }
 QLabel#statvalue { color: #00e5ff; font-size: 20px; font-weight: 800; }
@@ -1329,6 +1333,55 @@ def _make_player_icon(kind: str, color: str = '#ffffff', size: int = 20) -> QIco
         p.drawPath(p2)
         p.drawLine(QPointF(s * 0.30, s * 0.60), QPointF(s * 0.18, s * 0.70))
         p.drawLine(QPointF(s * 0.30, s * 0.80), QPointF(s * 0.18, s * 0.70))
+    elif kind == 'chevron_left':
+        pen = QPen(col, max(2.0, s * 0.115), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        path = QPainterPath()
+        path.moveTo(s * 0.64, s * 0.22)
+        path.lineTo(s * 0.34, s * 0.50)
+        path.lineTo(s * 0.64, s * 0.78)
+        p.drawPath(path)
+    elif kind == 'chevron_right':
+        pen = QPen(col, max(2.0, s * 0.115), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        path = QPainterPath()
+        path.moveTo(s * 0.36, s * 0.22)
+        path.lineTo(s * 0.66, s * 0.50)
+        path.lineTo(s * 0.36, s * 0.78)
+        p.drawPath(path)
+    elif kind == 'home':
+        pen = QPen(col, max(1.7, s * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        path = QPainterPath()
+        path.moveTo(s * 0.16, s * 0.48)
+        path.lineTo(s * 0.50, s * 0.18)
+        path.lineTo(s * 0.84, s * 0.48)
+        path.moveTo(s * 0.26, s * 0.44)
+        path.lineTo(s * 0.26, s * 0.82)
+        path.lineTo(s * 0.74, s * 0.82)
+        path.lineTo(s * 0.74, s * 0.44)
+        p.drawPath(path)
+    elif kind == 'settings':
+        pen = QPen(col, max(1.7, s * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        for y_f, cx_f in ((0.28, 0.38), (0.50, 0.64), (0.72, 0.42)):
+            p.drawLine(QPointF(s * 0.18, s * y_f), QPointF(s * 0.82, s * y_f))
+            p.setBrush(QColor('#15151a'))
+            p.drawEllipse(QPointF(s * cx_f, s * y_f), s * 0.09, s * 0.09)
+    elif kind == 'lyrics':
+        pen = QPen(col, max(1.8, s * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p.drawLine(QPointF(s * 0.20, s * 0.28), QPointF(s * 0.80, s * 0.28))
+        p.drawLine(QPointF(s * 0.20, s * 0.50), QPointF(s * 0.68, s * 0.50))
+        p.drawLine(QPointF(s * 0.20, s * 0.72), QPointF(s * 0.54, s * 0.72))
+    elif kind == 'fullscreen':
+        pen = QPen(col, max(1.7, s * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        for dx, dy in ((0.20, 0.20), (0.80, 0.20), (0.20, 0.80), (0.80, 0.80)):
+            sx = 0.16 if dx < 0.5 else -0.16
+            sy = 0.16 if dy < 0.5 else -0.16
+            p.drawLine(QPointF(s * dx, s * dy), QPointF(s * (dx + sx), s * dy))
+            p.drawLine(QPointF(s * dx, s * dy), QPointF(s * dx, s * (dy + sy)))
     p.end()
     return QIcon(pix)
 
@@ -1366,55 +1419,16 @@ def parse_lrc_lyrics(raw: str) -> list[tuple[int, str]]:
 
 
 class _LyricLineLabel(QLabel):
-    """Karaoke lyric line widget with progressive horizontal light-sweep illumination."""
     clicked = Signal()
-
-    def __init__(self, text: str = "", parent=None):
-        super().__init__(text, parent)
-        self._state = "future"  # "past" | "active" | "future"
-        self._fill = 0.0
-
-    def set_karaoke_state(self, state: str, fill: float = 0.0):
-        new_fill = min(1.0, max(0.0, float(fill)))
-        if state == self._state and abs(new_fill - self._fill) < 0.012:
-            return
-        state_changed = (state != self._state)
-        self._state = state
-        self._fill = new_fill
-        if state_changed:
-            if state == "active":
-                self.setStyleSheet("font-size: 27px; font-weight: 900; color: #ffffff; background: transparent; padding: 4px 0;")
-            else:
-                self.setStyleSheet("font-size: 23px; font-weight: 700; color: rgba(255,255,255,0.52); background: transparent; padding: 2px 0;")
-        self.update()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.clicked.emit()
         super().mousePressEvent(event)
 
-    def paintEvent(self, event):
-        if self._state != "active":
-            super().paintEvent(event)
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        text_rect = self.contentsRect()
-        p.setFont(self.font())
-        t_grad = QLinearGradient(text_rect.left(), 0, max(text_rect.left() + 10, text_rect.right()), 0)
-        edge = min(0.97, max(0.03, self._fill))
-        t_grad.setColorAt(0.0, QColor("#ffffff"))
-        t_grad.setColorAt(max(0.0, edge - 0.02), QColor("#ffffff"))
-        t_grad.setColorAt(edge, QColor("#00e5ff"))
-        t_grad.setColorAt(min(1.0, edge + 0.03), QColor(255, 255, 255, 148))
-        t_grad.setColorAt(1.0, QColor(255, 255, 255, 148))
-        p.setPen(QPen(t_grad, 0))
-        p.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap, self.text())
-        p.end()
-
 
 class SyncedLyricsView(QScrollArea):
-    """Borderless translucent karaoke lyrics viewer with smooth auto-scroll and progressive line illumination."""
+    """Borderless translucent lyrics viewer with smooth OutCubic scroll transition."""
     seekRequested = Signal(int)
 
     def __init__(self, parent=None):
@@ -1431,32 +1445,18 @@ class SyncedLyricsView(QScrollArea):
         self._container = QWidget()
         self._container.setStyleSheet('background: transparent;')
         self._vbox = QVBoxLayout(self._container)
-        self._vbox.setContentsMargins(12, 32, 24, 120)
+        self._vbox.setContentsMargins(12, 32, 24, 100)
         self._vbox.setSpacing(14)
         self.setWidget(self._container)
         self._lines: list[tuple[int, str]] = []
         self._labels: list[_LyricLineLabel] = []
         self._active_idx: int = -1
-        self._last_pos_ms: int = 0
-        self._last_tick_ts: float = time.monotonic()
-        self._scroll_anim = QPropertyAnimation(self.verticalScrollBar(), b"value", self)
+        self._scroll_anim = QPropertyAnimation(self.verticalScrollBar(), b'value', self)
         self._scroll_anim.setDuration(260)
         self._scroll_anim.setEasingCurve(QEasingCurve.OutCubic)
-        self._interp_timer = QTimer(self)
-        self._interp_timer.setInterval(40)
-        self._interp_timer.timeout.connect(self._tick_karaoke_fill)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if self._lines and not self._interp_timer.isActive():
-            self._interp_timer.start()
-
-    def hideEvent(self, event):
-        self._interp_timer.stop()
-        super().hideEvent(event)
 
     def set_lyrics(self, raw_text: str):
-        self._interp_timer.stop()
+        self._scroll_anim.stop()
         while self._vbox.count():
             item = self._vbox.takeAt(0)
             w = item.widget()
@@ -1476,71 +1476,45 @@ class SyncedLyricsView(QScrollArea):
             lbl = _LyricLineLabel(txt)
             lbl.setWordWrap(True)
             lbl.setCursor(Qt.PointingHandCursor if ts_ms >= 0 else Qt.ArrowCursor)
-            lbl.set_karaoke_state("future", 0.0)
+            lbl.setStyleSheet('font-size: 23px; font-weight: 700; color: rgba(255,255,255,0.48); background: transparent; padding: 2px 0;')
             if ts_ms >= 0:
                 lbl.clicked.connect(lambda t=ts_ms: self.seekRequested.emit(t))
             self._vbox.addWidget(lbl)
             self._labels.append(lbl)
         self._vbox.addStretch()
         self.verticalScrollBar().setValue(0)
-        if self.isVisible():
-            self._interp_timer.start()
-
-    def _effective_timestamps(self) -> list[int]:
-        if not self._lines:
-            return []
-        if self._lines[0][0] >= 0:
-            return [ts for ts, _ in self._lines]
-        # Auto-distribute virtual timestamps for unsynced plain lyrics (3.2s per verse)
-        return [i * 3200 for i in range(len(self._lines))]
-
-    def _tick_karaoke_fill(self):
-        if not self.isVisible() or self._active_idx < 0 or self._active_idx >= len(self._labels):
-            return
-        ts_list = self._effective_timestamps()
-        if not ts_list:
-            return
-        dt_ms = int((time.monotonic() - self._last_tick_ts) * 1000)
-        est_pos = self._last_pos_ms + min(dt_ms, 1000)
-        t_start = ts_list[self._active_idx]
-        t_end = ts_list[self._active_idx + 1] if (self._active_idx + 1) < len(ts_list) else (t_start + 4000)
-        span = max(450, t_end - t_start)
-        fill = min(1.0, max(0.05, (est_pos - t_start) / float(span)))
-        self._labels[self._active_idx].set_karaoke_state("active", fill)
 
     def update_position(self, pos_ms: int):
-        if not self._lines or not self._labels:
+        if not self._lines or self._lines[0][0] < 0 or not self._labels:
             return
-        self._last_pos_ms = max(0, int(pos_ms))
-        self._last_tick_ts = time.monotonic()
-        ts_list = self._effective_timestamps()
         new_idx = -1
-        for i, ts in enumerate(ts_list):
-            if ts <= pos_ms + 180:
+        for i, (ts, _txt) in enumerate(self._lines):
+            if ts <= pos_ms + 250:
                 new_idx = i
             else:
                 break
-        if new_idx != self._active_idx:
-            self._active_idx = new_idx
-            for i, lbl in enumerate(self._labels):
-                if i < new_idx:
-                    lbl.set_karaoke_state("past", 1.0)
-                elif i == new_idx:
-                    lbl.set_karaoke_state("active", 0.08)
-                else:
-                    lbl.set_karaoke_state("future", 0.0)
-            if 0 <= new_idx < len(self._labels):
-                act_l = self._labels[new_idx]
-                vp_h = max(1, self.viewport().height())
-                target_y = max(0, act_l.y() - int(vp_h * 0.36))
-                sb = self.verticalScrollBar()
-                if abs(sb.value() - target_y) > 8:
-                    self._scroll_anim.stop()
-                    self._scroll_anim.setStartValue(sb.value())
-                    self._scroll_anim.setEndValue(target_y)
-                    self._scroll_anim.start()
-        self._tick_karaoke_fill()
-
+        if new_idx == self._active_idx:
+            return
+        if 0 <= self._active_idx < len(self._labels):
+            self._labels[self._active_idx].setStyleSheet(
+                'font-size: 23px; font-weight: 700; color: rgba(255,255,255,0.48); background: transparent; padding: 2px 0;'
+            )
+        self._active_idx = new_idx
+        if 0 <= new_idx < len(self._labels):
+            act_l = self._labels[new_idx]
+            act_l.setStyleSheet(
+                'font-size: 27px; font-weight: 900; color: #ffffff; background: transparent; padding: 4px 0;'
+            )
+            vp_h = max(1, self.viewport().height())
+            target_y = max(0, act_l.y() - int(vp_h * 0.36))
+            sb = self.verticalScrollBar()
+            if abs(sb.value() - target_y) > 6:
+                self._scroll_anim.stop()
+                self._scroll_anim.setStartValue(sb.value())
+                self._scroll_anim.setEndValue(target_y)
+                self._scroll_anim.start()
+            else:
+                sb.setValue(target_y)
 
 
 class PowerampWaveformBar(QWidget):
@@ -3399,18 +3373,32 @@ class MainWindow(QMainWindow):
         tb.setContentsMargins(10, 4, 10, 4)
         tb.setSpacing(8)
 
-        self.nav_back_btn = QPushButton('‹')
-        self.nav_back_btn.setObjectName('navcircle')
+        nav_pill = QFrame()
+        nav_pill.setObjectName('navpill')
+        np_l = QHBoxLayout(nav_pill)
+        np_l.setContentsMargins(3, 2, 3, 2)
+        np_l.setSpacing(2)
+        self.nav_back_btn = QPushButton()
+        self.nav_back_btn.setObjectName('navpill_btn')
+        self.nav_back_btn.setIcon(_make_player_icon('chevron_left', '#d4d4d8', 18))
+        self.nav_back_btn.setIconSize(QSize(18, 18))
+        self.nav_back_btn.setToolTip('Voltar')
         self.nav_back_btn.clicked.connect(self._nav_back)
-        tb.addWidget(self.nav_back_btn)
+        np_l.addWidget(self.nav_back_btn)
 
-        self.nav_fwd_btn = QPushButton('›')
-        self.nav_fwd_btn.setObjectName('navcircle')
+        self.nav_fwd_btn = QPushButton()
+        self.nav_fwd_btn.setObjectName('navpill_btn')
+        self.nav_fwd_btn.setIcon(_make_player_icon('chevron_right', '#d4d4d8', 18))
+        self.nav_fwd_btn.setIconSize(QSize(18, 18))
+        self.nav_fwd_btn.setToolTip('Avançar')
         self.nav_fwd_btn.clicked.connect(self._nav_forward)
-        tb.addWidget(self.nav_fwd_btn)
+        np_l.addWidget(self.nav_fwd_btn)
+        tb.addWidget(nav_pill)
 
-        home_btn = QPushButton('⌂')
+        home_btn = QPushButton()
         home_btn.setObjectName('navcircle')
+        home_btn.setIcon(_make_player_icon('home', '#ffffff', 17))
+        home_btn.setIconSize(QSize(17, 17))
         home_btn.setToolTip('Início & Explorar TIDAL')
         home_btn.clicked.connect(lambda: self._switch(TAB_EXPLORE))
         tb.addWidget(home_btn)
@@ -3441,8 +3429,10 @@ class MainWindow(QMainWindow):
         self.top_tidal_btn.clicked.connect(self.tidal_login)
         tb.addWidget(self.top_tidal_btn)
 
-        cfg_btn = QPushButton('⚙')
+        cfg_btn = QPushButton()
         cfg_btn.setObjectName('navcircle')
+        cfg_btn.setIcon(_make_player_icon('settings', '#ffffff', 17))
+        cfg_btn.setIconSize(QSize(17, 17))
         cfg_btn.setToolTip('Configurações')
         cfg_btn.clicked.connect(lambda: self._switch(TAB_SETTINGS))
         tb.addWidget(cfg_btn)
@@ -3689,15 +3679,19 @@ class MainWindow(QMainWindow):
         self.bottom_queue_box.setVisible(False)
         br.addWidget(self.bottom_queue_box)
 
-        b_np_lyr = QPushButton('📝')
+        b_np_lyr = QPushButton()
         b_np_lyr.setObjectName('player_icon')
-        b_np_lyr.setFixedSize(28, 28)
+        b_np_lyr.setFixedSize(30, 30)
+        b_np_lyr.setIcon(_make_player_icon('lyrics', '#d4d4d8', 18))
+        b_np_lyr.setIconSize(QSize(18, 18))
         b_np_lyr.setToolTip('Abrir Player Tela Cheia com Letras')
         b_np_lyr.clicked.connect(lambda: self._open_now_playing_mode('lyrics'))
 
-        b_np = QPushButton('⛶')
+        b_np = QPushButton()
         b_np.setObjectName('player_icon')
-        b_np.setFixedSize(28, 28)
+        b_np.setFixedSize(30, 30)
+        b_np.setIcon(_make_player_icon('fullscreen', '#d4d4d8', 18))
+        b_np.setIconSize(QSize(18, 18))
         b_np.setToolTip('Tela Cheia do Player')
         b_np.clicked.connect(self._toggle_now_playing_fullscreen)
 
@@ -3773,9 +3767,7 @@ class MainWindow(QMainWindow):
         return f"{cur.get('orig_path') or cur.get('path') or cur.get('url') or ''}|{cur.get('title') or ''}"
 
     def _animate_widget_reveal(self, widget: QWidget | None, duration: int = 155, force: bool = False):
-        if widget is None or self.shutting_down:
-            return
-        if not force and QApplication.platformName() == 'offscreen':
+        if widget is None or self.shutting_down or not force:
             return
         prev = getattr(self, '_active_reveal_anim', None)
         if prev is not None:
@@ -3881,8 +3873,12 @@ class MainWindow(QMainWindow):
                 self._load_np_content(desired)
 
     def _update_nav_buttons(self):
-        self.nav_back_btn.setEnabled(self.nav_pos > 0)
-        self.nav_fwd_btn.setEnabled(self.nav_pos < len(self.nav_history) - 1)
+        can_b = self.nav_pos > 0
+        can_f = self.nav_pos < len(self.nav_history) - 1
+        self.nav_back_btn.setEnabled(can_b)
+        self.nav_fwd_btn.setEnabled(can_f)
+        self.nav_back_btn.setIcon(_make_player_icon('chevron_left', '#ffffff' if can_b else '#52525b', 18))
+        self.nav_fwd_btn.setIcon(_make_player_icon('chevron_right', '#ffffff' if can_f else '#52525b', 18))
 
     def _nav_back(self):
         if self.nav_pos > 0:
@@ -4500,9 +4496,12 @@ class MainWindow(QMainWindow):
 
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
-        b_back = QPushButton('⌄')
+        b_back = QPushButton('  Voltar')
         b_back.setObjectName('np_tab')
-        b_back.setToolTip('Sair da tela cheia (Esc)')
+        b_back.setIcon(_make_player_icon('chevron_left', '#ffffff', 18))
+        b_back.setIconSize(QSize(18, 18))
+        b_back.setStyleSheet('QPushButton { background: rgba(25,25,31,0.88); border: 1px solid rgba(255,255,255,0.22); border-radius: 17px; padding: 6px 16px 6px 10px; color: #ffffff; font-weight: 700; font-size: 13px; } QPushButton:hover { background: rgba(255,255,255,0.18); }')
+        b_back.setToolTip('Voltar para Músicas (Esc)')
         b_back.clicked.connect(self._toggle_now_playing_fullscreen)
         self.np_badge_lbl = QLabel('POWERAMP HI-RES • TIDAL PLAYER')
         self.np_badge_lbl.setStyleSheet(

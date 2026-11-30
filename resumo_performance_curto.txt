@@ -1,0 +1,33 @@
+=== RESUMO COMPACTO DE PERFORMANCE (ULTIMAS SESSOES) ===
+Faixas processadas na sessao: 313 | Lentas (>5s): 0
+API TIDAL (api_ms) : mediana=514ms | media=581ms | max=2599ms
+Download (dl_ms)   : mediana=463ms | media=567ms | max=2323ms
+Velocidade (Mbps)  : mediana=465.9 Mbps | media=467.7 Mbps | pico=866.3 Mbps
+Troca de Abas (UI) : media=22.0ms | max=124ms (9 trocas)
+
+--- Jobs e Conversoes Spotify (MATCH_DONE / JOB_DONE) ---
+[2026-11-30 02:05:10.376] JOB_START | row=0 svc=TIDAL batch=0 url=https://tidal.com/playlist/db009366-48f6-42f6-a42d-99b16c862568
+[2026-11-30 02:05:13.564] JOB_START | row=1 svc=TIDAL batch=20 url=https://tidal.com/track/2209795
+[2026-11-30 02:05:31.012] JOB_START | row=0 svc=TIDAL batch=0 url=https://tidal.com/playlist/db009366-48f6-42f6-a42d-99b16c862568
+[2026-11-30 02:07:34.720] JOB_DONE | row=0 svc=TIDAL exit=0 files=313 failed=0 ms=123706
+
+--- Ultimos Scans de Biblioteca e Letras (LIB_SCAN / LYRICS_LOAD) ---
+[2026-11-30 02:05:49.105] LIB_SCAN | folder="DOWNLOAD FEITO 30-11-2026 02-05-31" count=33 cached=0 bg_ms=1305 ui_ms=3
+[2026-11-30 02:06:07.297] LIB_SCAN | folder="DOWNLOAD FEITO 30-11-2026 02-05-31" count=79 cached=0 bg_ms=2677 ui_ms=5
+[2026-11-30 02:06:26.135] LIB_SCAN | folder="DOWNLOAD FEITO 30-11-2026 02-05-31" count=120 cached=0 bg_ms=4594 ui_ms=13
+[2026-11-30 02:05:53.647] LYRICS_LOAD | mode=lyrics source=tidal has=0 ms=1193
+[2026-11-30 02:06:06.190] LYRICS_LOAD | mode=lyrics source=tags ms=117
+
+--- Ultimas 12 linhas do crash.log ---
+Thread 0x000049a8 (most recent call first):
+  File "concurrent\futures\thread.py", line 90 in _worker
+  File "threading.py", line 1012 in run
+  File "threading.py", line 1075 in _bootstrap_inner
+  File "threading.py", line 1032 in _bootstrap
+
+Current thread 0x00000c2c (most recent call first):
+  File "app.py", line 2118 in nativeEventFilter
+  File "app.py", line 6719 in main
+  File "app.py", line 6723 in <module>
+
+=== [2026-11-30 02:05:22] Start MusicLibraryManager (frozen=True) ===
