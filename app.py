@@ -5255,6 +5255,13 @@ class MainWindow(QMainWindow):
     def _on_worker_progress(self, row: int, d: dict):
         if row not in self.active_jobs:
             return
+        # Throttle UI updates to max ~8 per second per job to prevent UI flooding
+        now = time.monotonic()
+        last_t = getattr(self, '_last_progress_t', {})
+        if now - last_t.get(row, 0) < 0.125 and d.get('pct') not in (0, 100):
+            return
+        last_t[row] = now
+        self._last_progress_t = last_t
         pct = d.get('pct')
         cur, tot = d.get('cur') or 0, d.get('total') or 0
         tr = str(d.get('track') or '')
@@ -6234,7 +6241,15 @@ class MainWindow(QMainWindow):
                 )
             else:
                 self._apply_pixmap_visuals(QPixmap(), title=title_only, artist=artist_only, meta_line=q_txt)
-            if self._np_active_mode and hasattr(self, 'np_drawer') and not self.np_drawer.isHidden():
+            # Auto-reload lyrics when on Now Playing tab
+            if self.stack.currentIndex() == TAB_NOW_PLAYING:
+                mode = self._np_active_mode or 'lyrics'
+                if hasattr(self, 'np_drawer'):
+                    if self.np_drawer.isHidden():
+                        self._open_np_drawer(mode)
+                    else:
+                        self._load_np_content(mode)
+            elif self._np_active_mode and hasattr(self, 'np_drawer') and not self.np_drawer.isHidden():
                 self._load_np_content(self._np_active_mode)
 
         self._run_bg(task, done)
@@ -6600,6 +6615,14 @@ class MainWindow(QMainWindow):
 
         if open_fullscreen:
             self._open_now_playing_mode('lyrics')
+        elif self.stack.currentIndex() == TAB_NOW_PLAYING:
+            # Auto-reload lyrics/content whenever we're on the Now Playing tab
+            mode = self._np_active_mode or 'lyrics'
+            if hasattr(self, 'np_drawer'):
+                if self.np_drawer.isHidden():
+                    self._open_np_drawer(mode)
+                else:
+                    self._load_np_content(mode)
         elif getattr(self, '_np_active_mode', '') and hasattr(self, 'np_drawer') and not self.np_drawer.isHidden():
             self._load_np_content(self._np_active_mode)
 
@@ -7062,8 +7085,11 @@ class MainWindow(QMainWindow):
                 artist=str(tr.get('artist') or ''),
                 meta_line='16-bit 44.1 kHz FLAC' if res[1] in ('LOSSLESS', 'HI_RES_LOSSLESS') else f'TIDAL {res[1]}',
             )
-            if self._np_active_mode and not self.np_drawer.isHidden():
+            if self._np_active_mode and hasattr(self, 'np_drawer') and not self.np_drawer.isHidden():
                 self._load_np_content(self._np_active_mode)
+            elif self.stack.currentIndex() == TAB_NOW_PLAYING and hasattr(self, 'np_drawer'):
+                mode = self._np_active_mode or 'lyrics'
+                self._open_np_drawer(mode)
 
         self._run_bg(
             lambda: fetch_tidal_online_stream_url(tid, tok, cc, quality='LOSSLESS'),
