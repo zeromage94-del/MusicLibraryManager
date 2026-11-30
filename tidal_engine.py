@@ -18,7 +18,8 @@ from requests.adapters import HTTPAdapter
 from flac_matcher import norm
 from audio_engine import init_global_session_pool, log_perf, make_pooled_session, rank_tidal_candidates, search_tidal_v2_tracks
 
-NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+NO_WINDOW = (getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0x00004000)) if os.name == 'nt' else 0
+_FFMPEG_SEM = threading.Semaphore(2)
 _SAFE_RE = re.compile(r'[\\/:*?"<>|]+')
 _FLAC_QUALITIES = frozenset({'LOSSLESS', 'HI_RES_LOSSLESS'})
 _PRELOADED = False
@@ -94,7 +95,7 @@ def _fetch_best_tidal_stream(api, tr, tidal_q: str, on_log=None, secondary_api=N
     want_hires = tidal_q == 'HI_RES_LOSSLESS'
     stream, orig_err = _try_flac_stream_pair(apis, tr.id, want_hires)
     cur_aq = getattr(stream, 'audioQuality', '') if stream is not None else ''
-    if cur_aq == 'HI_RES_LOSSLESS' or (cur_aq == 'LOSSLESS' and not want_hires):
+    if cur_aq in _FLAC_QUALITIES and (cur_aq == 'HI_RES_LOSSLESS' or not want_hires or isinstance(getattr(api, 'session', None), _NoCacheSession)):
         return stream, tr
 
     # Track release returned HIGH, failed, or 16-bit when 24-bit is requested — search TIDAL catalog for best FLAC
@@ -166,7 +167,8 @@ def unwrap_flac_no_window(filepath: Path, ffmpeg_bin: str | None) -> None:
         return
     tmp = filepath.with_name(f'.unwrap_{filepath.stem}_{threading.get_ident()}.flac')
     ok = False
-    for codec_args in (['-c:a', 'copy'], ['-c:a', 'flac']):
+    with _FFMPEG_SEM:
+      for codec_args in (['-c:a', 'copy'], ['-c:a', 'flac']):
         res = subprocess.run(
             [ffmpeg_bin, '-y', '-v', 'error', '-i', str(filepath), '-vn', *codec_args, '-f', 'flac', str(tmp)],
             capture_output=True,
@@ -610,7 +612,8 @@ def download_tidal_resource_native(
             lyrics_txt = ''
             try:
                 if not cancel_ev.is_set():
-                    lyrics_txt = api.getLyrics(active_tr.id).subtitles or ''
+                    lyr_obj = api.getLyrics(active_tr.id)
+                    lyrics_txt = getattr(lyr_obj, 'subtitles', '') or getattr(lyr_obj, 'lyrics', '') or ''
             except Exception:
                 lyrics_txt = ''
             try:
@@ -664,7 +667,7 @@ def download_tidal_resource_native(
                 if on_progress:
                     on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': display, 'speed': 'Erro'})
 
-    workers = max(1, min(int(threads or 8), 8))
+    workers = max(1, min(int(threads or 4), 4))
     work_items = track_ids_todo if track_ids_todo else tracks
     pool = ThreadPoolExecutor(max_workers=workers)
     try:

@@ -52,6 +52,7 @@ from audio_engine import (
     extract_local_track_credits,
     extract_lyrics_to_lrc,
     fetch_curated_discovery_playlist,
+    fetch_lyrics_online,
     fetch_playlist_preview,
     fetch_similar_tracks_for_seeds,
     fetch_tidal_page_feed,
@@ -3271,7 +3272,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'log'):
             self.log.setMaximumBlockCount(1500)
         self._log_timer = QTimer(self)
-        self._log_timer.setInterval(80)
+        self._log_timer.setInterval(180)
         self._log_timer.timeout.connect(self._drain_log_queue)
         self._log_timer.start()
         self._refresh_deps()
@@ -7031,25 +7032,19 @@ class MainWindow(QMainWindow):
                 self.np_lyrics_view.update_position(self.player.position())
                 log_perf('LYRICS_LOAD', mode='lyrics', source='tidal', has=int(bool(txt)), ms=int((time.perf_counter() - t0) * 1000))
 
-            if not tid and cur.get('title') and tok:
-                def task_lookup():
-                    items = search_tidal_v2_tracks(f"{cur.get('artist', '')} {cur.get('title', '')}".strip(), tok, country_code=cc, limit=3)
-                    cand_id = str((items[0] or {}).get('id') or '') if items else ''
-                    if not cand_id:
-                        return ''
-                    r = _get_pooled_session().get(f'https://api.tidal.com/v1/tracks/{cand_id}/lyrics?countryCode={cc}', headers={'Authorization': f'Bearer {tok}'}, timeout=8)
-                    return str(r.json().get('subtitles') or r.json().get('lyrics') or '') if r.status_code == 200 else ''
+            if cur.get('title') or tid:
+                def task_online_lyr():
+                    txt = fetch_lyrics_online(str(cur.get('title') or ''), str(cur.get('artist') or ''), track_id=tid, tidal_token=tok, country_code=cc)
+                    if txt and path_s and Path(path_s).is_file():
+                        try:
+                            Path(path_s).with_suffix('.lrc').write_text(txt + '\n', encoding='utf-8')
+                        except OSError:
+                            pass
+                    return txt
 
-                self._run_bg(task_lookup, lambda txt, _e: apply_lyr(txt))
+                self._run_bg(task_online_lyr, lambda txt, _e: apply_lyr(txt))
                 return
-            if tid and tok:
-                def task_tid():
-                    r = _get_pooled_session().get(f'https://api.tidal.com/v1/tracks/{tid}/lyrics?countryCode={cc}', headers={'Authorization': f'Bearer {tok}'}, timeout=8)
-                    return str(r.json().get('subtitles') or r.json().get('lyrics') or '') if r.status_code == 200 else ''
-
-                self._run_bg(task_tid, lambda txt, _e: apply_lyr(txt))
-                return
-            self.np_lyrics_view.set_lyrics('Letra não disponível. Conecte o Token TIDAL para buscar online.')
+            self.np_lyrics_view.set_lyrics('Letra não disponível para esta faixa.')
         else:
             self.np_drawer_title.setText('Músicas sugeridas')
             if hasattr(self, 'np_radio_title'):
@@ -7061,6 +7056,7 @@ class MainWindow(QMainWindow):
             if not tok or not cur.get('title'):
                 self.np_similar_list.addItem('Toque uma música e conecte o Token TIDAL.')
                 return
+            self.np_similar_list.addItem('Carregando músicas e rádio semelhantes...')
 
             def task_sim():
                 exclude_all = self._all_known_exclude_tracks(extra=[cur])

@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+NO_WINDOW = (getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0x00004000)) if os.name == 'nt' else 0
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
@@ -1470,10 +1470,11 @@ def fetch_similar_tracks_for_seeds(seed_tracks: list[dict], tidal_token: str, co
             if not q:
                 continue
             try:
-                items = search_tidal_v2_tracks(q, tidal_token, country_code=cc, limit=10, timeout=8)
+                items = _fast_v1_track_search(q, tidal_token, country_code=cc, limit=8)
                 ranked = rank_tidal_candidates(items, str(t.get('title') or ''), str(t.get('artist') or ''), duration_s=int(t.get('duration_s') or 0))
-                if ranked and ranked[0].get('id'):
-                    tid = str(ranked[0]['id'])
+                chosen_list = ranked if ranked else items
+                if chosen_list and chosen_list[0].get('id'):
+                    tid = str(chosen_list[0]['id'])
                     existing_ids.add(tid)
                     seed_ids.append(tid)
             except Exception:
@@ -1483,15 +1484,30 @@ def fetch_similar_tracks_for_seeds(seed_tracks: list[dict], tidal_token: str, co
         return []
 
     def load_radio(tid: str) -> list[dict]:
+        sess = _get_pooled_session()
+        hdrs = {'Authorization': f'Bearer {tidal_token}', 'Accept': 'application/json'}
         try:
-            r = _get_pooled_session().get(
-                f'https://api.tidal.com/v1/tracks/{tid}/radio?countryCode={cc}&limit=25',
-                headers={'Authorization': f'Bearer {tidal_token}', 'Accept': 'application/json'},
-                timeout=8,
-            )
-            return list((r.json() or {}).get('items') or []) if r.status_code == 200 else []
+            r = sess.get(f'https://api.tidal.com/v1/tracks/{tid}/radio?countryCode={cc}&limit=25', headers=hdrs, timeout=5)
+            if r.status_code == 200:
+                items = list((r.json() or {}).get('items') or [])
+                if items:
+                    return items
+            # Fallback para faixas indie sem radio: buscar top faixas de artistas semelhantes + mesmo artista
+            rt = sess.get(f'https://api.tidal.com/v1/tracks/{tid}?countryCode={cc}', headers=hdrs, timeout=5)
+            if rt.status_code == 200:
+                aid = ((rt.json() or {}).get("artist") or {}).get("id")
+                if aid:
+                    out_fb = []
+                    rs = sess.get(f'https://api.tidal.com/v1/artists/{aid}/similar?countryCode={cc}&limit=6', headers=hdrs, timeout=5)
+                    sim_artists = [a.get('id') for a in ((rs.json() or {}).get('items') or []) if a.get('id')] if rs.status_code == 200 else []
+                    for target_aid in ([aid] + sim_artists[:4]):
+                        rtop = sess.get(f'https://api.tidal.com/v1/artists/{target_aid}/toptracks?countryCode={cc}&limit=8', headers=hdrs, timeout=5)
+                        if rtop.status_code == 200:
+                            out_fb.extend((rtop.json() or {}).get('items') or [])
+                    return out_fb
         except Exception:
-            return []
+            pass
+        return []
 
     with ThreadPoolExecutor(max_workers=min(5, len(seed_ids))) as pool:
         pages = list(pool.map(load_radio, seed_ids))
@@ -1865,3 +1881,75 @@ def extract_local_track_credits(filepath: Path) -> dict:
     except Exception:
         pass
     return info
+
+
+def _fast_v1_track_search(query: str, tidal_token: str, country_code: str = "BR", limit: int = 5) -> list[dict]:
+    """Fast v1 track search that never blocks on v2 cooldown locks."""
+    q_clean = (query or "").strip()
+    if not q_clean or not tidal_token:
+        return []
+    cc = (country_code or "BR").strip().upper()
+    try:
+        r = _get_pooled_session().get(
+            f"https://api.tidal.com/v1/search/tracks?query={quote(q_clean)}&limit={int(limit)}&countryCode={cc}",
+            headers={"Authorization": f"Bearer {tidal_token}", "Accept": "application/json"},
+            timeout=5,
+        )
+        if r.status_code == 200:
+            return list((r.json() or {}).get("items") or [])
+    except Exception:
+        pass
+    return []
+
+
+def fetch_lyrics_online(title: str, artist: str, track_id: str = "", tidal_token: str = "", country_code: str = "BR") -> str:
+    """Fetch synced or plain lyrics from TIDAL v1 first (zero cooldown sleep), falling back to LRCLIB."""
+    cc = (country_code or "BR").strip().upper()
+    tid = str(track_id or "").strip()
+    sess = _get_pooled_session()
+    clean_title = _strip_chained_suffixes(title or "").strip() or (title or "").strip()
+    clean_artist = re.split(r",|&|feat\.?|ft\.?", artist or "", flags=re.I)[0].strip() or (artist or "").strip()
+    if tidal_token:
+        if not tid and clean_title:
+            items = _fast_v1_track_search(f"{clean_artist} {clean_title}".strip(), tidal_token, cc, limit=5)
+            ranked = rank_tidal_candidates(items, clean_title, clean_artist)
+            if ranked and ranked[0].get("id"):
+                tid = str(ranked[0]["id"])
+            elif items and items[0].get("id"):
+                tid = str(items[0]["id"])
+        if tid:
+            try:
+                r = sess.get(
+                    f"https://api.tidal.com/v1/tracks/{tid}/lyrics?countryCode={cc}",
+                    headers={"Authorization": f"Bearer {tidal_token}", "Accept": "application/json"},
+                    timeout=5,
+                )
+                if r.status_code == 200:
+                    jd = r.json() or {}
+                    lyr = str(jd.get("subtitles") or jd.get("lyrics") or "").strip()
+                    if lyr:
+                        return lyr
+            except Exception:
+                pass
+    # Fallback to LRCLIB (worldwide open synced LRC database - covers indie tracks missing on TIDAL)
+    if clean_title:
+        for url_lrc in (
+            f"https://lrclib.net/api/get?artist_name={quote(clean_artist)}&track_name={quote(clean_title)}",
+            f"https://lrclib.net/api/search?track_name={quote(clean_title)}&artist_name={quote(clean_artist)}",
+            f"https://lrclib.net/api/search?q={quote(f'{clean_artist} {clean_title}'.strip())}",
+        ):
+            try:
+                rl = sess.get(url_lrc, headers={"User-Agent": "ZeroMusic/1.0"}, timeout=5)
+                if rl.status_code != 200:
+                    continue
+                data = rl.json()
+                rows = [data] if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                for row in rows[:5]:
+                    if not isinstance(row, dict):
+                        continue
+                    txt = str(row.get("syncedLyrics") or row.get("plainLyrics") or "").strip()
+                    if txt:
+                        return txt
+            except Exception:
+                continue
+    return ""
