@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from audio_engine import (
     DownloadCache,
     EQ_PRESETS,
+    _get_pooled_session,
     apply_replaygain,
     copy_files_to_mtp,
     copy_folder_to_device,
@@ -990,22 +991,47 @@ def build_streamrip_download_args(url: str, music_dir: Path) -> list[str]:
     return ['-f', str(music_dir), '-q', '4', 'url', url]
 
 
+_EXE_CACHE: dict[str, tuple[str | None, float]] = {}
+
+
+def clear_executable_cache() -> None:
+    """Clear cached binary path lookups (used when Settings re-checks installed tools)."""
+    _EXE_CACHE.clear()
+
+
 def executable(name: str) -> str | None:
-    """Prefer the executable next to the active Python or project .venv/Scripts."""
+    """Prefer bundled/venv executables cleanly with in-memory path caching."""
+    now = time.monotonic()
+    cached = _EXE_CACHE.get(name)
+    if cached is not None:
+        val, ts = cached
+        if val is not None or (now - ts) < 10.0:
+            return val
     py_dir = Path(sys.executable).resolve().parent
     app_dir = Path(__file__).resolve().parent
+    meipass = getattr(sys, '_MEIPASS', '')
     possible_dirs = [
         py_dir,
+        py_dir / '_internal',
+        *([Path(meipass)] if meipass else []),
         py_dir / '.venv' / 'Scripts',
         py_dir.parent / '.venv' / 'Scripts',
+        app_dir,
         app_dir / '.venv' / 'Scripts',
     ]
+    found: str | None = None
     for root in possible_dirs:
         for filename in [f'{name}.exe', name]:
             candidate = root / filename
             if candidate.exists():
-                return str(candidate)
-    return shutil.which(name)
+                found = str(candidate)
+                break
+        if found:
+            break
+    if found is None:
+        found = shutil.which(name)
+    _EXE_CACHE[name] = (found, now)
+    return found
 
 
 def _ffprobe_audit(filepath: Path) -> tuple[str, str, str, str] | None:
@@ -1433,9 +1459,14 @@ class PowerampWaveformBar(QWidget):
         self.update()
 
     def set_progress(self, pos_ms: int, dur_ms: int):
-        self._pos = max(0, int(pos_ms))
-        self._dur = max(0, int(dur_ms))
-        self.update()
+        new_pos = max(0, int(pos_ms))
+        new_dur = max(0, int(dur_ms))
+        if new_pos == self._pos and new_dur == self._dur:
+            return
+        self._pos = new_pos
+        self._dur = new_dur
+        if self.isVisible():
+            self.update()
 
     def _emit_from_x(self, x: float):
         if self._dur <= 0 or self.width() <= 0:
@@ -2706,6 +2737,9 @@ def _tidal_track_id(tr: dict) -> str:
 
 
 class MainWindow(QMainWindow):
+    _thumbReady = Signal(str, object)
+    _localCoverReady = Signal(int, str, object, str, str, str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle('Music Library Manager v0.9 — TIDAL Hi-Fi & Poweramp Edition')
@@ -2736,9 +2770,36 @@ class MainWindow(QMainWindow):
         self.nav_pos: int = 0
         self.shutting_down = False
         self.scan_rows: list[tuple[str, str, str, str, str, str, str]] = []
+        self._lib_scan_sig: tuple | None = None
+        self._lib_scan_running: bool = False
+        self._lib_scan_gen: int = 0
+        self._known_local_cache: list[dict] = []
+        self._history_dirty: bool = True
+        self._eq_req_id: int = 0
+        self._stream_req_id: int = 0
+        self._lyrics_req_id: int = 0
+        self._lyrics_loaded_track_key: str = ''
+        self._last_theme_rgb: tuple[int, int, int] | None = None
+        self._last_cover_path: str = ''
+        self._last_ui_sec: int = -1
+        self._last_sidebar_pl_ts: float = 0.0
+        self._last_token_refresh_ts: float = 0.0
+        self._last_is_np: bool | None = None
+        self._pending_lib_cover_args: tuple[Path, str, str, str] | None = None
+        self._pending_lib_cover_timer = QTimer(self)
+        self._pending_lib_cover_timer.setSingleShot(True)
+        self._pending_lib_cover_timer.setInterval(45)
+        self._pending_lib_cover_timer.timeout.connect(self._apply_pending_library_cover)
         self._preview_cache: dict[str, dict] = {}
         self._thumb_cache: dict[str, QPixmap] = {}
         self._thumb_pending: set[str] = set()
+        self._thumb_waiters: dict[str, list] = {}
+        from concurrent.futures import ThreadPoolExecutor
+        self._thumb_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix='mlm_thumb')
+        self._thumbReady.connect(self._on_thumb_ready)
+        self._local_cover_cache: dict[str, QPixmap] = {}
+        self._local_cover_req: int = 0
+        self._localCoverReady.connect(self._on_local_cover_ready)
         self._play_source: str = 'library'
         self._shuffle_mode: bool = False
         self._repeat_mode: bool = True
@@ -2866,7 +2927,6 @@ class MainWindow(QMainWindow):
             ('🌐  Explorar TIDAL', TAB_EXPLORE),
             ('⬇  Baixar && Fila', TAB_DOWNLOADS),
             ('♫  Músicas (Poweramp)', TAB_LIBRARY),
-            ('🎛  Player Agora', TAB_NOW_PLAYING),
             ('🕒  Histórico', TAB_HISTORY),
             ('⚙  Configurações', TAB_SETTINGS),
         ]
@@ -2944,7 +3004,7 @@ class MainWindow(QMainWindow):
         self.bottom_art_thumb.setFixedSize(48, 48)
         self.bottom_art_thumb.setAlignment(Qt.AlignCenter)
         self.bottom_art_thumb.setCursor(Qt.PointingHandCursor)
-        self.bottom_art_thumb.setToolTip('Abrir / Fechar Player em Tela Cheia')
+        self.bottom_art_thumb.setToolTip('Abrir / Fechar Player em Tela Cheia com Letras')
         self.bottom_art_thumb.mousePressEvent = lambda _e: self._toggle_now_playing_fullscreen()
         self.bottom_art_thumb.setStyleSheet('background:#141418; border:1px solid #24242d; border-radius:6px; color:#00e5ff; font-size:20px;')
         bb.addWidget(self.bottom_art_thumb)
@@ -2952,8 +3012,13 @@ class MainWindow(QMainWindow):
         bl = QVBoxLayout()
         bl.setSpacing(2)
         self.bottom_title = QLabel('Pronto para baixar')
+        self.bottom_title.setCursor(Qt.PointingHandCursor)
+        self.bottom_title.setToolTip('Abrir Player em Tela Cheia com Letras')
+        self.bottom_title.mousePressEvent = lambda _e: self._open_now_playing_mode('lyrics')
         self.bottom_title.setStyleSheet('font-weight:700; font-size:13px; color:#ffffff;')
         self.bottom_sub = QLabel(f'Pasta: {self.base}')
+        self.bottom_sub.setCursor(Qt.PointingHandCursor)
+        self.bottom_sub.mousePressEvent = lambda _e: self._open_now_playing_mode('lyrics')
         self.bottom_sub.setObjectName('sub')
         bl.addStretch()
         bl.addWidget(self.bottom_title)
@@ -3148,48 +3213,75 @@ class MainWindow(QMainWindow):
                 continue
             frm.setMinimumWidth(0)
 
+    def _current_track_key(self) -> str:
+        cur = self._current_play_track or {}
+        if not cur:
+            return ''
+        return f"{cur.get('orig_path') or cur.get('path') or cur.get('url') or ''}|{cur.get('title') or ''}"
+
     def _switch(self, idx: int, record: bool = True):
+        t0 = time.perf_counter()
         if idx < 0 or idx >= self.stack.count():
             return
         self.stack.setCurrentIndex(idx)
         for btn, tab_idx in zip(self.nav_buttons, self.nav_indices):
             btn.setChecked(tab_idx == idx)
         is_np = (idx == TAB_NOW_PLAYING)
-        if hasattr(self, '_topbar_frame'):
-            self._topbar_frame.setVisible(not is_np)
-        if hasattr(self, '_sidebar_frame'):
-            self._sidebar_frame.setVisible(not is_np)
-        if hasattr(self, '_outer_layout'):
-            self._outer_layout.setContentsMargins(0 if is_np else 8, 0 if is_np else 8, 0 if is_np else 8, 0)
-        if hasattr(self, '_main_panel_frame') and self._main_panel_frame.layout():
-            self._main_panel_frame.layout().setContentsMargins(0 if is_np else 18, 0 if is_np else 14, 0 if is_np else 18, 0 if is_np else 14)
+        if getattr(self, '_last_is_np', None) != is_np:
+            self._last_is_np = is_np
+            if hasattr(self, '_topbar_frame'):
+                self._topbar_frame.setVisible(not is_np)
+            if hasattr(self, '_sidebar_frame'):
+                self._sidebar_frame.setVisible(not is_np)
+            if hasattr(self, '_outer_layout'):
+                self._outer_layout.setContentsMargins(0 if is_np else 8, 0 if is_np else 8, 0 if is_np else 8, 0)
+            if hasattr(self, '_main_panel_frame') and self._main_panel_frame.layout():
+                self._main_panel_frame.layout().setContentsMargins(0 if is_np else 18, 0 if is_np else 14, 0 if is_np else 18, 0 if is_np else 14)
         if record and (not self.nav_history or self.nav_history[self.nav_pos] != idx):
             self.nav_history = self.nav_history[: self.nav_pos + 1]
             self.nav_history.append(idx)
             self.nav_pos = len(self.nav_history) - 1
         self._update_nav_buttons()
         if idx == TAB_HISTORY:
-            self.refresh_history()
+            if getattr(self, '_history_dirty', True):
+                self.refresh_history()
         elif idx == TAB_LIBRARY:
             self._refresh_library_folder_combo()
-            self.scan_library()
+            self.scan_library(force=False)
+        elif idx == TAB_NOW_PLAYING:
+            cur_key = self._current_track_key()
+            if not self._np_active_mode:
+                self._np_active_mode = 'lyrics'
+                if hasattr(self, 'np_drawer'):
+                    self.np_drawer.setVisible(True)
+                self._sync_np_tab_checks()
+                if cur_key:
+                    self._load_np_content('lyrics')
+            elif hasattr(self, 'np_drawer') and not self.np_drawer.isHidden() and cur_key and cur_key != getattr(self, '_lyrics_loaded_track_key', ''):
+                self._load_np_content(self._np_active_mode)
+        log_perf('UI_SWITCH', tab=idx, ms=int((time.perf_counter() - t0) * 1000))
 
     def _toggle_now_playing_fullscreen(self):
         if self.stack.currentIndex() == TAB_NOW_PLAYING:
             if self.nav_pos > 0:
                 self._nav_back()
             else:
-                self._switch(TAB_EXPLORE)
+                self._switch(TAB_LIBRARY)
         else:
-            self._switch(TAB_NOW_PLAYING)
+            self._open_now_playing_mode(self._np_active_mode or 'lyrics')
 
     def _open_now_playing_mode(self, mode: str):
+        desired = mode or 'lyrics'
         if self.stack.currentIndex() != TAB_NOW_PLAYING:
+            if not self._np_active_mode:
+                self._np_active_mode = desired
             self._switch(TAB_NOW_PLAYING)
-        if mode and self._np_active_mode != mode:
-            self._open_np_drawer(mode)
-        elif mode and not self.np_drawer.isVisible():
-            self._open_np_drawer(mode)
+        if hasattr(self, 'np_drawer'):
+            cur_key = self._current_track_key()
+            if self.np_drawer.isHidden() or self._np_active_mode != desired:
+                self._open_np_drawer(desired)
+            elif cur_key and cur_key != getattr(self, '_lyrics_loaded_track_key', ''):
+                self._load_np_content(desired)
 
     def _update_nav_buttons(self):
         self.nav_back_btn.setEnabled(self.nav_pos > 0)
@@ -3484,11 +3576,11 @@ class MainWindow(QMainWindow):
         top.addWidget(title)
         top.addStretch()
         self.lib_folder_combo = QComboBox()
-        self.lib_folder_combo.currentIndexChanged.connect(self.scan_library)
+        self.lib_folder_combo.currentIndexChanged.connect(lambda _i: self.scan_library(force=True))
         top.addWidget(self.lib_folder_combo, stretch=1)
         scan = QPushButton('↻ Atualizar')
         scan.setObjectName('primary')
-        scan.clicked.connect(self.scan_library)
+        scan.clicked.connect(lambda: self.scan_library(force=True))
         top.addWidget(scan)
         layout.addLayout(top)
 
@@ -3537,7 +3629,7 @@ class MainWindow(QMainWindow):
         self.lib_banner_cover.setFixedSize(82, 82)
         self.lib_banner_cover.setAlignment(Qt.AlignCenter)
         self.lib_banner_cover.setCursor(Qt.PointingHandCursor)
-        self.lib_banner_cover.mousePressEvent = lambda _e: self._switch(TAB_NOW_PLAYING)
+        self.lib_banner_cover.mousePressEvent = lambda _e: self._open_now_playing_mode('lyrics')
         self.lib_banner_cover.setStyleSheet('background:#141419; border:1px solid #262630; border-radius:8px; color:#00e5ff; font-size:28px;')
         bl.addWidget(self.lib_banner_cover)
         bt = QVBoxLayout()
@@ -3555,7 +3647,7 @@ class MainWindow(QMainWindow):
         bl.addLayout(bt, stretch=1)
         b_full = QPushButton('⛶ Tela Cheia')
         b_full.setObjectName('primary')
-        b_full.clicked.connect(lambda: self._switch(TAB_NOW_PLAYING))
+        b_full.clicked.connect(lambda: self._open_now_playing_mode('lyrics'))
         bl.addWidget(b_full)
         layout.addWidget(self.lib_art_banner)
 
@@ -3659,7 +3751,7 @@ class MainWindow(QMainWindow):
         login.clicked.connect(self.tidal_login)
         acc.addWidget(login)
         test = QPushButton('Verificar ferramentas instaladas')
-        test.clicked.connect(self._refresh_deps)
+        test.clicked.connect(lambda: (clear_executable_cache(), self._refresh_deps(force_token_refresh=True)))
         acc.addWidget(test)
         self.deps_label = QLabel('Verificando ferramentas...')
         self.deps_label.setWordWrap(True)
@@ -4023,7 +4115,7 @@ class MainWindow(QMainWindow):
         job = BgWorker(fn, self)
         self.bg_workers.add(job)
         job.done.connect(on_done)
-        job.finished.connect(lambda: (self.bg_workers.discard(job), job.deleteLater()))
+        job.finished.connect(lambda j=job: (self.bg_workers.discard(j), j.deleteLater()))
         job.start()
 
     def save_settings(self):
@@ -4051,14 +4143,9 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, APP, str(exc))
 
-    def _refresh_deps(self):
-        tiddl_bin = executable('tiddl')
-        spotdl_bin = executable('spotdl')
-        ytdlp_bin = executable('yt-dlp')
-        ffmpeg_bin = executable('ffmpeg')
-        info = refresh_tidal_token_if_needed(music_dir=self.base)
+    def _apply_deps_ui(self, info: dict, tiddl_bin: str | None, spotdl_bin: str | None, ytdlp_bin: str | None, ffmpeg_bin: str | None):
         logged = bool(info.get('connected'))
-
+        exp_warn = False
         if logged:
             uid = info.get('user_id') or 'ativo'
             cc = info.get('country_code') or 'BR'
@@ -4085,9 +4172,10 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, 'dl_tidal_label'):
             self.dl_tidal_label.setText(badge_txt)
-            self.dl_tidal_label.setObjectName(pill_obj)
-            self.dl_tidal_label.style().unpolish(self.dl_tidal_label)
-            self.dl_tidal_label.style().polish(self.dl_tidal_label)
+            if self.dl_tidal_label.objectName() != pill_obj:
+                self.dl_tidal_label.setObjectName(pill_obj)
+                self.dl_tidal_label.style().unpolish(self.dl_tidal_label)
+                self.dl_tidal_label.style().polish(self.dl_tidal_label)
         if hasattr(self, 'top_tidal_btn'):
             self.top_tidal_btn.setText(top_txt)
             self.top_tidal_btn.setToolTip(detail_txt)
@@ -4101,7 +4189,13 @@ class MainWindow(QMainWindow):
                 f'FFmpeg: {"OK" if ffmpeg_bin else "ausente"}'
             )
         if logged:
-            self._load_sidebar_tidal_playlists()
+            now = time.monotonic()
+            if (
+                hasattr(self, 'sidebar_playlists_list')
+                and (self.sidebar_playlists_list.count() == 0 or (now - self._last_sidebar_pl_ts) > 60.0)
+            ):
+                self._last_sidebar_pl_ts = now
+                self._load_sidebar_tidal_playlists()
             if (
                 hasattr(self, 'explore_table') and self.explore_table.rowCount() == 0
                 and QApplication.platformName() != 'offscreen'
@@ -4113,6 +4207,44 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(250, self.explore_load_home)
         elif hasattr(self, 'sidebar_playlists_list'):
             self.sidebar_playlists_list.clear()
+        return exp_warn
+
+    def _refresh_deps(self, force_token_refresh: bool = False):
+        t0 = time.perf_counter()
+        tiddl_bin = executable('tiddl')
+        spotdl_bin = executable('spotdl')
+        ytdlp_bin = executable('yt-dlp')
+        ffmpeg_bin = executable('ffmpeg')
+        info = read_tidal_token_info()
+        exp_warn = self._apply_deps_ui(info, tiddl_bin, spotdl_bin, ytdlp_bin, ffmpeg_bin)
+        log_perf('DEPS_REFRESH', stage='local', ms=int((time.perf_counter() - t0) * 1000))
+
+        now = time.monotonic()
+        need_net = force_token_refresh or (
+            QApplication.platformName() != 'offscreen'
+            and '--build-check' not in sys.argv
+            and '--verify-frozen-tidal' not in sys.argv
+            and ((now - self._last_token_refresh_ts) > 120.0 or exp_warn)
+        )
+        if need_net:
+            self._last_token_refresh_ts = now
+
+            def task_net():
+                return refresh_tidal_token_if_needed(music_dir=self.base)
+
+            def done_net(fresh_info, err):
+                if err or not isinstance(fresh_info, dict):
+                    return
+                if fresh_info != info or force_token_refresh:
+                    self._apply_deps_ui(
+                        fresh_info,
+                        executable('tiddl'),
+                        executable('spotdl'),
+                        executable('yt-dlp'),
+                        executable('ffmpeg'),
+                    )
+
+            self._run_bg(task_net, done_net)
 
     def tidal_login(self):
         dlg = TidalTokenDialog(self)
@@ -4618,8 +4750,14 @@ class MainWindow(QMainWindow):
             self._status(row, lbl)
         elif spd:
             self._status(row, spd)
-        if tr:
-            self.bottom_title.setText(f'{self.active_jobs[row]["svc"]}: {tr}')
+        job_svc = self.active_jobs[row]['svc']
+        if spd or cur:
+            st_msg = f'Baixando {job_svc}: {cur}/{tot} ({pct}%)' if (pct is not None and tot) else (f'Baixando {job_svc}: {tr}' if tr else f'Baixando {job_svc}...')
+            if hasattr(self, 'right_track_title'):
+                self.right_track_title.setText(st_msg[:72])
+        has_track = bool(self.player.source().isValid() and self._current_play_track)
+        if tr and not has_track:
+            self.bottom_title.setText(f'{job_svc}: {tr}')
 
     def _on_worker_finished(self, row: int, res: dict):
         was_pre_cancelled = row in self._cancelling_jobs and row not in self.active_jobs
@@ -4671,16 +4809,19 @@ class MainWindow(QMainWindow):
             self._log(f'  ✓ {fmt}: {t_title} ({qual}, Capa: {has_cov})')
             last_summary = f'{fmt} • {qual} • Capa: {has_cov}'
 
+        has_track = bool(self.player.source().isValid() and self._current_play_track)
         if recent:
             self.last_download_dir = target_dir
+            self._lib_scan_sig = None
             self.open_last_btn.setEnabled(True)
             self.open_last_btn.setToolTip(str(target_dir))
             if audits:
                 _, fmt, qual, has_cov = audits[-1]
                 self.right_track_title.setText(f'{len(recent)} faixa(s) em {target_dir.name}')
                 self.right_track_meta.setText(f'{svc} • {fmt} • Capa: {has_cov}\n{qual}\n{target_dir}')
-            self.bottom_title.setText(f'Concluído ({len(recent)} faixas) → {target_dir.name}')
-            self.bottom_sub.setText(str(target_dir))
+            if not has_track:
+                self.bottom_title.setText(f'Concluído ({len(recent)} faixas) → {target_dir.name}')
+                self.bottom_sub.setText(str(target_dir))
 
         display_hist = title if title != url else (audits[0][0] if audits else Path(target_dir).name)
         append_download_history({
@@ -4694,18 +4835,21 @@ class MainWindow(QMainWindow):
             'status': status_txt,
             'failed_urls': [x.get('url') for x in failed_items if x.get('url')],
         })
+        self._history_dirty = True
         if not self.queue and not self.active_jobs:
-            self.refresh_history()
+            if self.stack.currentIndex() == TAB_HISTORY:
+                self.refresh_history()
             self._refresh_deps()
         self._update_queue_summary()
 
         if not self.active_jobs:
             self.progress.setValue(100 if (recent and not cancelled) else 0)
             self.bottom_progress.setValue(100 if (recent and not cancelled) else 0)
-            if cancelled:
-                self.bottom_title.setText('Download cancelado')
-            elif exit_code != 0 and not recent:
-                self.bottom_title.setText(f'Falha no download ({status_txt})')
+            if not has_track:
+                if cancelled:
+                    self.bottom_title.setText('Download cancelado')
+                elif exit_code != 0 and not recent:
+                    self.bottom_title.setText(f'Falha no download ({status_txt})')
         self._start_next()
 
     def cancel(self):
@@ -4775,26 +4919,31 @@ class MainWindow(QMainWindow):
         if not hasattr(self, 'history_table'):
             return
         rows = load_download_history()
-        self.history_table.setRowCount(0)
-        for item in rows:
-            r = self.history_table.rowCount()
-            self.history_table.insertRow(r)
-            folder = str(item.get('folder') or '')
-            title = str(item.get('title') or item.get('url') or '')
-            vals = [
-                str(item.get('timestamp') or ''),
-                str(item.get('source') or ''),
-                title,
-                Path(folder).name if folder else '',
-                str(item.get('tracks') or 0),
-                str(item.get('quality') or ''),
-                str(item.get('status') or ''),
-            ]
-            for c, v in enumerate(vals):
-                cell = QTableWidgetItem(v)
-                cell.setData(Qt.UserRole, item)
-                self.history_table.setItem(r, c, cell)
-        self._apply_history_filter()
+        self.history_table.setUpdatesEnabled(False)
+        try:
+            self.history_table.setRowCount(0)
+            for item in rows:
+                r = self.history_table.rowCount()
+                self.history_table.insertRow(r)
+                folder = str(item.get('folder') or '')
+                title = str(item.get('title') or item.get('url') or '')
+                vals = [
+                    str(item.get('timestamp') or ''),
+                    str(item.get('source') or ''),
+                    title,
+                    Path(folder).name if folder else '',
+                    str(item.get('tracks') or 0),
+                    str(item.get('quality') or ''),
+                    str(item.get('status') or ''),
+                ]
+                for c, v in enumerate(vals):
+                    cell = QTableWidgetItem(v)
+                    cell.setData(Qt.UserRole, item)
+                    self.history_table.setItem(r, c, cell)
+            self._apply_history_filter()
+        finally:
+            self.history_table.setUpdatesEnabled(True)
+        self._history_dirty = False
 
     def _apply_history_filter(self):
         if not hasattr(self, 'history_table'):
@@ -4879,56 +5028,129 @@ class MainWindow(QMainWindow):
                 self.lib_folder_combo.setCurrentIndex(last_idx)
         self.lib_folder_combo.blockSignals(False)
 
-    def scan_library(self):
+    @staticmethod
+    def _folder_quick_sig(target: Path) -> tuple:
+        if not target.exists():
+            return (str(target), 0, 0)
+        cnt = 0
+        max_ns = 0
+        try:
+            max_ns = int(target.stat().st_mtime_ns)
+            with os.scandir(target) as it:
+                for ent in it:
+                    cnt += 1
+                    try:
+                        st = ent.stat()
+                        if st.st_mtime_ns > max_ns:
+                            max_ns = st.st_mtime_ns
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return (str(target), cnt, max_ns)
+
+    def scan_library(self, force: bool = False):
         if not hasattr(self, 'lib_table'):
             return
+        t0 = time.perf_counter()
         folder_str = self.lib_folder_combo.currentData() if hasattr(self, 'lib_folder_combo') else str(self.base)
         target = Path(folder_str or str(self.base))
-        self.scan_rows.clear()
-        self.lib_table.setRowCount(0)
         if not target.exists():
+            self.scan_rows.clear()
+            self.lib_table.setRowCount(0)
+            self._lib_scan_sig = None
             self.lib_summary.setText('Pasta ainda não existe.')
             return
-        files = sorted(
-            (p for p in target.rglob('*') if p.is_file() and p.suffix.lower() in AUDIO_DOWNLOAD_EXTS and not p.name.startswith('.')),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        flac_count = 0
-        cov_count = 0
-        for p in files[:5000]:
-            try:
-                title, fmt, qual, cov = flac_audit(p)
-            except Exception:
-                title, fmt, qual, cov = p.stem, p.suffix[1:].upper(), 'Não lido', 'Não'
-            art, _ = track_artist_album(p)
-            size_mb = f'{p.stat().st_size / (1024 * 1024):.1f} MB'
-            if fmt == 'FLAC':
-                flac_count += 1
-            if cov == 'Sim':
-                cov_count += 1
-            self.scan_rows.append((title, art, fmt, qual, cov, size_mb, str(p)))
-            r = self.lib_table.rowCount()
-            self.lib_table.insertRow(r)
-            cov_icon = None
-            if r < 250 and cov == 'Sim':
+        sig = self._folder_quick_sig(target)
+        if not force and getattr(self, '_lib_scan_sig', None) == sig and self.lib_table.rowCount() > 0:
+            log_perf('LIB_SCAN', folder=f'"{target.name}"', count=len(self.scan_rows), cached=1, ms=int((time.perf_counter() - t0) * 1000))
+            return
+        if not force and self._lib_scan_running:
+            return
+        self._lib_scan_running = True
+        self._lib_scan_gen += 1
+        gen = self._lib_scan_gen
+        self.lib_summary.setText(f'Lendo músicas de {target.name}...')
+
+        def task():
+            t_scan0 = time.perf_counter()
+            files = sorted(
+                (p for p in target.rglob('*') if p.is_file() and p.suffix.lower() in AUDIO_DOWNLOAD_EXTS and not p.name.startswith('.')),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            rows_data: list[tuple[str, str, str, str, str, str, str]] = []
+            thumbs: dict[int, QImage] = {}
+            known: list[dict] = []
+            flac_count = 0
+            cov_count = 0
+            for idx, p in enumerate(files[:5000]):
                 try:
-                    cbytes = extract_embedded_cover_bytes(p)
-                    if cbytes:
-                        cpix = QPixmap()
-                        if cpix.loadFromData(cbytes):
-                            cov_icon = QIcon(cpix.scaled(34, 34, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+                    title, fmt, qual, cov = flac_audit(p)
                 except Exception:
-                    cov_icon = None
-            for c, val in enumerate([title, art or '—', fmt, qual, '—', cov, size_mb]):
-                item = QTableWidgetItem(val)
-                item.setData(Qt.UserRole, str(p))
-                if c == 0 and cov_icon is not None:
-                    item.setIcon(cov_icon)
-                self.lib_table.setItem(r, c, item)
-        self.lib_summary.setText(f'{len(self.scan_rows)} música(s) em {target.name}  •  {flac_count} FLAC  •  {cov_count} com capa (duplo clique toca no Poweramp Skin)')
-        if self.lib_table.rowCount() > 0 and self.lib_table.currentRow() < 0:
-            self.lib_table.selectRow(0)
+                    title, fmt, qual, cov = p.stem, p.suffix[1:].upper(), 'Não lido', 'Não'
+                art, _ = track_artist_album(p)
+                try:
+                    size_mb = f'{p.stat().st_size / (1024 * 1024):.1f} MB'
+                except OSError:
+                    size_mb = '—'
+                if fmt == 'FLAC':
+                    flac_count += 1
+                if cov == 'Sim':
+                    cov_count += 1
+                rows_data.append((title, art, fmt, qual, cov, size_mb, str(p)))
+                known.append({'title': str(title), 'artist': str(art)})
+                if idx < 120 and cov == 'Sim':
+                    try:
+                        cbytes = extract_embedded_cover_bytes(p)
+                        if cbytes:
+                            img = QImage.fromData(cbytes)
+                            if not img.isNull():
+                                thumbs[idx] = img.scaled(34, 34, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                    except Exception:
+                        pass
+            scan_ms = int((time.perf_counter() - t_scan0) * 1000)
+            return sig, rows_data, thumbs, known, flac_count, cov_count, scan_ms
+
+        def done(res, err):
+            if gen != self._lib_scan_gen:
+                return
+            self._lib_scan_running = False
+            if err or not res:
+                return
+            done_sig, rows_data, thumbs, known, flac_count, cov_count, scan_ms = res
+            t_ui0 = time.perf_counter()
+            self.scan_rows = rows_data
+            if known:
+                self._known_local_cache = known
+            self._lib_scan_sig = done_sig
+            self.lib_table.blockSignals(True)
+            self.lib_table.setUpdatesEnabled(False)
+            try:
+                self.lib_table.setRowCount(0)
+                self.lib_table.setRowCount(len(rows_data))
+                for r, (title, art, fmt, qual, cov, size_mb, p_str) in enumerate(rows_data):
+                    thumb_img = thumbs.get(r)
+                    for c, val in enumerate([title, art or '—', fmt, qual, '—', cov, size_mb]):
+                        item = QTableWidgetItem(val)
+                        item.setData(Qt.UserRole, p_str)
+                        if c == 0 and thumb_img is not None:
+                            item.setIcon(QIcon(QPixmap.fromImage(thumb_img)))
+                        self.lib_table.setItem(r, c, item)
+            finally:
+                self.lib_table.setUpdatesEnabled(True)
+                self.lib_table.blockSignals(False)
+            self.lib_summary.setText(f'{len(self.scan_rows)} música(s) em {target.name}  •  {flac_count} FLAC  •  {cov_count} com capa (duplo clique toca no Poweramp Skin)')
+            if self.lib_table.rowCount() > 0 and self.lib_table.currentRow() < 0:
+                self.lib_table.blockSignals(True)
+                self.lib_table.selectRow(0)
+                self.lib_table.blockSignals(False)
+                if not self._current_play_track:
+                    self._on_library_selection_changed()
+            ui_ms = int((time.perf_counter() - t_ui0) * 1000)
+            log_perf('LIB_SCAN', folder=f'"{target.name}"', count=len(rows_data), cached=0, bg_ms=scan_ms, ui_ms=ui_ms)
+
+        self._run_bg(task, done)
 
     def _export_library_m3u8(self):
         if not self.scan_rows:
@@ -5003,9 +5225,14 @@ class MainWindow(QMainWindow):
 
     def _all_known_local_tracks(self) -> list[dict]:
         """Collect track artist/title pairs already downloaded to exclude from recommendations."""
+        if getattr(self, '_known_local_cache', None):
+            return list(self._known_local_cache)
         known: list[dict] = []
-        for row in self.scan_rows:
+        for row in list(self.scan_rows):
             known.append({'title': str(row[0]), 'artist': str(row[1])})
+        if known:
+            self._known_local_cache = list(known)
+            return known
         try:
             root = self.choose_base()
             if root.exists():
@@ -5026,76 +5253,93 @@ class MainWindow(QMainWindow):
                         break
         except Exception:
             pass
+        if known:
+            self._known_local_cache = list(known)
         return known
 
     def _all_known_exclude_tracks(self, extra: list[dict] | None = None) -> list[dict]:
         out = self._all_known_local_tracks()
-        for cached in self._preview_cache.values():
+        for cached in list(self._preview_cache.values()):
             out.extend(cached.get('tracks') or [])
+        if extra:
+            out.extend(extra)
+        return out
+
+    def _maybe_offer_similar_tracks(self, valid_items: list, batch_dir: Path | None, flat_mode: bool, preset: str, q_label: str):
+        """Fetch zero-duplicate curated TIDAL tracks asynchronously so queuing never freezes UI."""
+        tinfo = read_tidal_token_info()
+        if not tinfo.get('connected'):
+            return
+        tok, cc = tinfo.get('token', ''), tinfo.get('country_code', 'BR')
+        preview_snap = dict(self._preview_cache)
+        explore_snap: list[dict] = []
         if hasattr(self, 'explore_table'):
             for r in range(self.explore_table.rowCount()):
                 it = self.explore_table.item(r, 0)
                 if it:
                     tr = it.data(Qt.UserRole)
                     if isinstance(tr, dict):
-                        out.append(tr)
-        if extra:
-            out.extend(extra)
-        return out
+                        explore_snap.append(tr)
 
-    def _maybe_offer_similar_tracks(self, valid_items: list, batch_dir: Path | None, flat_mode: bool, preset: str, q_label: str):
-        """Fetch zero-duplicate curated TIDAL tracks for queued playlists and offer adding them."""
-        tinfo = read_tidal_token_info()
-        if not tinfo.get('connected'):
-            return
-        tok, cc = tinfo.get('token', ''), tinfo.get('country_code', 'BR')
-        all_source_tracks: list[dict] = []
-        for _svc, data, _disp, meta in valid_items:
-            if meta and meta.get('tracks'):
-                all_source_tracks.extend(meta['tracks'])
-            elif data in self._preview_cache and self._preview_cache[data].get('tracks'):
-                all_source_tracks.extend(self._preview_cache[data]['tracks'])
-            elif '/playlist/' in data or '/album/' in data:
-                try:
-                    prev = fetch_playlist_preview(data, tidal_token=tok, country_code=cc)
-                    tr_list = prev.get('tracks') or []
-                    if tr_list:
-                        self._preview_cache[data] = {'title': prev.get('title', ''), 'tracks': list(tr_list)}
-                        all_source_tracks.extend(tr_list)
-                except Exception:
-                    pass
-            if meta and meta.get('urls'):
-                all_source_tracks.extend({'url': u, 'title': u} for u in meta['urls'])
-            elif '/track/' in data:
-                all_source_tracks.append({'url': data, 'title': data})
-        if not all_source_tracks:
-            return
-        # Spread seeds evenly across the whole playlist while excluding ALL tracks on disk & in playlist
-        step = max(1, len(all_source_tracks) // 10)
-        seeds = all_source_tracks[::step][:10]
-        extra_exclude = self._all_known_exclude_tracks(extra=all_source_tracks)
-        try:
-            suggestions = fetch_similar_tracks_for_seeds(
-                seeds, tok, country_code=cc, limit=20, extra_exclude_tracks=extra_exclude
-            )
-        except Exception:
-            suggestions = []
-        if not suggestions:
-            return
-        dlg = SimilarTracksDialog(self, suggestions)
-        if dlg.exec() == QDialog.Accepted and dlg.selected_tracks:
-            sel_urls = [str(t['url']) for t in dlg.selected_tracks if t.get('url')]
-            if sel_urls:
-                root = self.choose_base()
-                target_dir = batch_dir if batch_dir is not None else (root / 'TIDAL')
-                row = self.table.rowCount()
-                disp = f'✨ Curadoria TIDAL ({len(sel_urls)} faixas)'
-                self.table.insertRow(row)
-                for col, value in enumerate(['TIDAL', disp, q_label, 'Na fila']):
-                    self.table.setItem(row, col, QTableWidgetItem(value))
-                self._batch_payloads[row] = {'urls': sel_urls, 'title': 'Curadoria TIDAL'}
-                self.queue.append(('TIDAL', sel_urls[0], row, target_dir, flat_mode, q_label, preset, 0, disp))
-                self._update_queue_summary()
+        def task_sim_offer():
+            all_source_tracks: list[dict] = []
+            new_cached: dict[str, dict] = {}
+            for _svc, data, _disp, meta in valid_items:
+                if meta and meta.get('tracks'):
+                    all_source_tracks.extend(meta['tracks'])
+                elif data in preview_snap and preview_snap[data].get('tracks'):
+                    all_source_tracks.extend(preview_snap[data]['tracks'])
+                elif '/playlist/' in data or '/album/' in data:
+                    try:
+                        prev = fetch_playlist_preview(data, tidal_token=tok, country_code=cc)
+                        tr_list = prev.get('tracks') or []
+                        if tr_list:
+                            new_cached[data] = {'title': prev.get('title', ''), 'tracks': list(tr_list)}
+                            all_source_tracks.extend(tr_list)
+                    except Exception:
+                        pass
+                if meta and meta.get('urls'):
+                    all_source_tracks.extend({'url': u, 'title': u} for u in meta['urls'])
+                elif '/track/' in data:
+                    all_source_tracks.append({'url': data, 'title': data})
+            if not all_source_tracks:
+                return [], new_cached
+            step = max(1, len(all_source_tracks) // 10)
+            seeds = all_source_tracks[::step][:10]
+            extra_exclude = self._all_known_exclude_tracks(extra=all_source_tracks + explore_snap)
+            try:
+                suggestions = fetch_similar_tracks_for_seeds(
+                    seeds, tok, country_code=cc, limit=20, extra_exclude_tracks=extra_exclude
+                )
+            except Exception:
+                suggestions = []
+            return suggestions, new_cached
+
+        def done_sim_offer(res, err):
+            if err or not res or self.shutting_down:
+                return
+            suggestions, new_cached = res
+            if new_cached:
+                self._preview_cache.update(new_cached)
+            if not suggestions:
+                return
+            dlg = SimilarTracksDialog(self, suggestions)
+            if dlg.exec() == QDialog.Accepted and dlg.selected_tracks:
+                sel_urls = [str(t['url']) for t in dlg.selected_tracks if t.get('url')]
+                if sel_urls:
+                    root = self.choose_base()
+                    target_dir = batch_dir if batch_dir is not None else (root / 'TIDAL')
+                    row = self.table.rowCount()
+                    disp = f'✨ Curadoria TIDAL ({len(sel_urls)} faixas)'
+                    self.table.insertRow(row)
+                    for col, value in enumerate(['TIDAL', disp, q_label, 'Na fila']):
+                        self.table.setItem(row, col, QTableWidgetItem(value))
+                    self._batch_payloads[row] = {'urls': sel_urls, 'title': 'Curadoria TIDAL'}
+                    self.queue.append(('TIDAL', sel_urls[0], row, target_dir, flat_mode, q_label, preset, 0, disp))
+                    self._update_queue_summary()
+                    self._start_next()
+
+        self._run_bg(task_sim_offer, done_sim_offer)
 
     def _load_thumb_async(self, url: str, on_pixmap):
         if not url:
@@ -5107,28 +5351,44 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             return
-        if url in self._thumb_pending:
+        waiters = self._thumb_waiters.setdefault(url, [])
+        waiters.append(on_pixmap)
+        if url in self._thumb_pending or self.shutting_down:
             return
         self._thumb_pending.add(url)
 
-        def task():
-            import requests
-            r = requests.get(url, timeout=8)
-            return r.content if r.status_code == 200 else b''
-
-        def done(data, _err):
-            self._thumb_pending.discard(url)
-            if not data:
-                return
-            pix = QPixmap()
-            if pix.loadFromData(data) and not pix.isNull():
-                self._thumb_cache[url] = pix
+        def fetch_thumb(u: str = url):
+            try:
+                r = _get_pooled_session().get(u, timeout=6)
+                if r.status_code != 200 or not r.content:
+                    self._thumbReady.emit(u, None)
+                    return
+                img = QImage.fromData(r.content)
+                self._thumbReady.emit(u, None if img.isNull() else img)
+            except Exception:
                 try:
-                    on_pixmap(pix)
-                except Exception:
+                    self._thumbReady.emit(u, None)
+                except RuntimeError:
                     pass
 
-        self._run_bg(task, done)
+        self._thumb_pool.submit(fetch_thumb)
+
+    def _on_thumb_ready(self, url: str, img):
+        self._thumb_pending.discard(url)
+        waiters = self._thumb_waiters.pop(url, [])
+        if self.shutting_down or img is None:
+            return
+        pix = QPixmap.fromImage(img)
+        if pix.isNull():
+            return
+        if len(self._thumb_cache) >= 240:
+            self._thumb_cache.clear()
+        self._thumb_cache[url] = pix
+        for cb in waiters:
+            try:
+                cb(pix)
+            except Exception:
+                pass
 
     def _load_sidebar_tidal_playlists(self):
         if not hasattr(self, 'sidebar_playlists_list'):
@@ -5400,6 +5660,9 @@ class MainWindow(QMainWindow):
             return
         self._play_source = 'explore'
         self._current_play_track = dict(tr)
+        self._lyrics_loaded_track_key = ''
+        self._stream_req_id += 1
+        req_id = self._stream_req_id
         title_only = str(tr.get('title') or tid)
         artist_only = str(tr.get('artist') or '')
         title_disp = f'{artist_only} - {title_only}'.strip(' -')
@@ -5409,6 +5672,8 @@ class MainWindow(QMainWindow):
             return fetch_tidal_online_stream_url(tid, tok, cc, quality='LOSSLESS')
 
         def done(res, err):
+            if req_id != self._stream_req_id:
+                return
             if err or not res:
                 self.explore_status_lbl.setText('Stream indisponível: ' + str(err))
                 return
@@ -5430,7 +5695,7 @@ class MainWindow(QMainWindow):
                 )
             else:
                 self._apply_pixmap_visuals(QPixmap(), title=title_only, artist=artist_only, meta_line=q_txt)
-            if self._np_active_mode and hasattr(self, 'np_drawer') and self.np_drawer.isVisible():
+            if self._np_active_mode and hasattr(self, 'np_drawer') and not self.np_drawer.isHidden():
                 self._load_np_content(self._np_active_mode)
 
         self._run_bg(task, done)
@@ -5652,14 +5917,17 @@ class MainWindow(QMainWindow):
                     lbl.setPixmap(QPixmap())
                     lbl.setText(txt)
 
-        if hasattr(self, 'lib_art_banner'):
-            self.lib_art_banner.setStyleSheet(
-                f'QFrame#card {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgb({r_bg},{g_bg},{b_bg}), stop:1 #0b0b0f); border:1px solid rgba(255,255,255,0.14); border-radius:12px; }}'
-            )
-        if hasattr(self, 'now_playing_page'):
-            self.now_playing_page.setStyleSheet(
-                f'QFrame#nowplaying {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgb({min(155, int(r_bg * 1.55))},{min(155, int(g_bg * 1.55))},{min(155, int(b_bg * 1.55))}), stop:0.65 rgb({int(r_bg * 0.72)},{int(g_bg * 0.72)},{int(b_bg * 0.72)}), stop:1 #08080a); border-radius:0px; }}'
-            )
+        new_rgb = (r_bg, g_bg, b_bg)
+        if getattr(self, '_last_theme_rgb', None) != new_rgb:
+            self._last_theme_rgb = new_rgb
+            if hasattr(self, 'lib_art_banner'):
+                self.lib_art_banner.setStyleSheet(
+                    f'QFrame#card {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgb({r_bg},{g_bg},{b_bg}), stop:1 #0b0b0f); border:1px solid rgba(255,255,255,0.14); border-radius:12px; }}'
+                )
+            if hasattr(self, 'now_playing_page'):
+                self.now_playing_page.setStyleSheet(
+                    f'QFrame#nowplaying {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgb({min(155, int(r_bg * 1.55))},{min(155, int(g_bg * 1.55))},{min(155, int(b_bg * 1.55))}), stop:0.65 rgb({int(r_bg * 0.72)},{int(g_bg * 0.72)},{int(b_bg * 0.72)}), stop:1 #08080a); border-radius:0px; }}'
+                )
 
         if hasattr(self, 'lib_banner_title') and title:
             self.lib_banner_title.setText(f'{title}' + (f'  •  {artist}' if artist and artist != '—' else ''))
@@ -5677,12 +5945,61 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'np_waveform'):
             self.np_waveform.set_seed(seed_s)
 
-    def _update_cover_visuals(self, filepath: Path, title: str = '', artist: str = '', meta_line: str = ''):
-        cov_bytes = extract_embedded_cover_bytes(filepath)
-        pix = QPixmap()
-        if cov_bytes:
-            pix.loadFromData(cov_bytes)
+    def _on_local_cover_ready(self, req_gen: int, path_str: str, img, title: str, artist: str, meta_line: str):
+        if self.shutting_down or req_gen != self._local_cover_req:
+            return
+        pix = QPixmap.fromImage(img) if img is not None else QPixmap()
+        if not pix.isNull():
+            if len(self._local_cover_cache) >= 32:
+                self._local_cover_cache.pop(next(iter(self._local_cover_cache)))
+            self._local_cover_cache[path_str] = pix
         self._apply_pixmap_visuals(pix, title=title, artist=artist, meta_line=meta_line)
+
+    def _update_cover_visuals(self, filepath: Path, title: str = '', artist: str = '', meta_line: str = ''):
+        p_str = str(filepath)
+        cached = self._local_cover_cache.get(p_str)
+        if cached is not None:
+            self._apply_pixmap_visuals(cached, title=title, artist=artist, meta_line=meta_line)
+            return
+        if hasattr(self, 'lib_banner_title') and title:
+            self.lib_banner_title.setText(f'{title}' + (f'  •  {artist}' if artist and artist != '—' else ''))
+        if hasattr(self, 'lib_banner_sub') and meta_line:
+            self.lib_banner_sub.setText(meta_line)
+        if hasattr(self, 'np_title_lbl') and title:
+            self.np_title_lbl.setText(title)
+        if hasattr(self, 'np_artist_lbl'):
+            self.np_artist_lbl.setText(artist or 'Artista desconhecido')
+        if hasattr(self, 'np_badge_lbl') and meta_line:
+            self.np_badge_lbl.setText(meta_line)
+        self._local_cover_req += 1
+        req_gen = self._local_cover_req
+        if self.shutting_down or not filepath.is_file():
+            self._apply_pixmap_visuals(QPixmap(), title=title, artist=artist, meta_line=meta_line)
+            return
+
+        def extract_img():
+            try:
+                cov_bytes = extract_embedded_cover_bytes(filepath)
+                img = QImage.fromData(cov_bytes) if cov_bytes else QImage()
+                self._localCoverReady.emit(req_gen, p_str, None if img.isNull() else img, title, artist, meta_line)
+            except Exception:
+                try:
+                    self._localCoverReady.emit(req_gen, p_str, None, title, artist, meta_line)
+                except RuntimeError:
+                    pass
+
+        self._thumb_pool.submit(extract_img)
+
+    def _apply_pending_library_cover(self):
+        args = getattr(self, '_pending_lib_cover_args', None)
+        if not args:
+            return
+        self._pending_lib_cover_args = None
+        p, title, artist, meta_line = args
+        if str(p) == getattr(self, '_last_cover_path', ''):
+            return
+        self._last_cover_path = str(p)
+        self._update_cover_visuals(p, title=title, artist=artist, meta_line=meta_line)
 
     def _on_library_selection_changed(self):
         r = self.lib_table.currentRow()
@@ -5700,12 +6017,22 @@ class MainWindow(QMainWindow):
         fmt = self.lib_table.item(r, 2).text() if self.lib_table.item(r, 2) else ''
         qual = self.lib_table.item(r, 3).text() if self.lib_table.item(r, 3) else ''
         size = self.lib_table.item(r, 6).text() if self.lib_table.item(r, 6) else ''
-        self._update_cover_visuals(p, title=title, artist=artist, meta_line=f'{fmt} • {qual} • {size}')
+        if hasattr(self, 'lib_banner_title'):
+            self.lib_banner_title.setText(f'{title}' + (f'  •  {artist}' if artist and artist != '—' else ''))
+        if hasattr(self, 'lib_banner_sub'):
+            self.lib_banner_sub.setText(f'{fmt} • {qual} • {size}')
+        if p_str == getattr(self, '_last_cover_path', ''):
+            return
+        self._pending_lib_cover_args = (p, title, artist, f'{fmt} • {qual} • {size}')
+        self._pending_lib_cover_timer.start()
 
-    def _play_library_row(self, r: int):
+    def _play_library_row(self, r: int, open_fullscreen: bool = False):
         if r < 0 or r >= self.lib_table.rowCount():
             return
+        self._pending_lib_cover_timer.stop()
+        self.lib_table.blockSignals(True)
         self.lib_table.selectRow(r)
+        self.lib_table.blockSignals(False)
         it = self.lib_table.item(r, 0)
         path_str = it.data(Qt.UserRole) if it else ''
         if not path_str or not Path(path_str).is_file():
@@ -5716,23 +6043,42 @@ class MainWindow(QMainWindow):
         qual = self.lib_table.item(r, 3).text() if self.lib_table.item(r, 3) else ''
         self._play_source = 'library'
         self._current_play_track = {'title': it.text(), 'artist': artist, 'path': str(p), 'orig_path': str(p)}
-        play_target = p
-        if getattr(self, '_eq_preset', 'flat') != 'flat':
-            ffmpeg_bin = executable('ffmpeg')
-            if ffmpeg_bin:
-                play_target = render_ffmpeg_eq_temp(p, self._eq_preset, app_data() / 'eq_cache', ffmpeg_bin)
-        self.player.setSource(QUrl.fromLocalFile(str(play_target)))
-        self.player.play()
+        self._lyrics_loaded_track_key = ''
+        self._eq_req_id += 1
+        req_id = self._eq_req_id
+        preset_k = getattr(self, '_eq_preset', 'flat')
+
         disp = f'{artist} - {it.text()}' if artist and artist != '—' else it.text()
         self.player_track_lbl.setText(f'Tocando: {disp}')
         self.bottom_title.setText(it.text())
         self.bottom_sub.setText(artist if artist and artist != '—' else p.parent.name)
-        eq_tag = f' • EQ {EQ_PRESETS[self._eq_preset][0]}' if getattr(self, '_eq_preset', 'flat') != 'flat' else ''
+        eq_tag = f' • EQ {EQ_PRESETS[preset_k][0]}' if preset_k != 'flat' else ''
         if hasattr(self, 'bottom_quality_pill'):
             self.bottom_quality_pill.setText(f'{fmt} {qual}{eq_tag}'.strip())
+        self._last_cover_path = str(p)
         self._update_cover_visuals(p, title=it.text(), artist=artist, meta_line=f'{fmt} • {qual}{eq_tag}')
-        if getattr(self, '_np_active_mode', '') and hasattr(self, 'np_drawer') and self.np_drawer.isVisible():
+
+        if open_fullscreen:
+            self._open_now_playing_mode('lyrics')
+        elif getattr(self, '_np_active_mode', '') and hasattr(self, 'np_drawer') and not self.np_drawer.isHidden():
             self._load_np_content(self._np_active_mode)
+
+        ffmpeg_bin = executable('ffmpeg') if preset_k != 'flat' else None
+        if preset_k == 'flat' or not ffmpeg_bin:
+            self.player.setSource(QUrl.fromLocalFile(str(p)))
+            self.player.play()
+        else:
+            def task_eq():
+                return render_ffmpeg_eq_temp(p, preset_k, app_data() / 'eq_cache', ffmpeg_bin)
+
+            def done_eq(out_p, err):
+                if req_id != self._eq_req_id:
+                    return
+                target_play = out_p if (not err and out_p) else p
+                self.player.setSource(QUrl.fromLocalFile(str(target_play)))
+                self.player.play()
+
+            self._run_bg(task_eq, done_eq)
 
     def _toggle_play_pause_space(self):
         fw = QApplication.focusWidget()
@@ -5751,7 +6097,7 @@ class MainWindow(QMainWindow):
         if self.isFullScreen():
             self.showNormal()
         elif self.stack.currentIndex() == TAB_NOW_PLAYING:
-            self._nav_back()
+            self._toggle_now_playing_fullscreen()
 
     def _cycle_eq_preset(self):
         keys = list(EQ_PRESETS.keys())
@@ -5760,12 +6106,15 @@ class MainWindow(QMainWindow):
         self._set_eq_preset(nxt)
 
     def _set_eq_preset(self, key: str):
+        t0 = time.perf_counter()
         k = (key or 'flat').lower()
         if k not in EQ_PRESETS:
             k = 'flat'
         if k == getattr(self, '_eq_preset', 'flat'):
             return
         self._eq_preset = k
+        self._eq_req_id += 1
+        req_id = self._eq_req_id
         lbl_short = EQ_PRESETS[k][0].split('(')[0].strip()
         if hasattr(self, 'np_eq_btn'):
             self.np_eq_btn.setText(f'🎛 EQ: {lbl_short}')
@@ -5782,25 +6131,33 @@ class MainWindow(QMainWindow):
             if hasattr(self, 'lib_summary'):
                 self.lib_summary.setText(f'Preset EQ Poweramp: {EQ_PRESETS[k][0]} (aplicado a faixas locais).')
             return
-        ffmpeg_bin = executable('ffmpeg')
         resume_pos = max(0, self.player.position())
         was_playing = (self.player.playbackState() == QMediaPlayer.PlayingState)
+        ffmpeg_bin = executable('ffmpeg') if k != 'flat' else None
+        if k == 'flat' or not ffmpeg_bin:
+            self.player.setSource(QUrl.fromLocalFile(str(orig_p)))
+            self.player.setPosition(resume_pos)
+            if was_playing:
+                self.player.play()
+            log_perf('EQ_APPLY', preset=k, ms=int((time.perf_counter() - t0) * 1000))
+            return
 
         def task():
-            return orig_p if k == 'flat' else render_ffmpeg_eq_temp(orig_p, k, app_data() / 'eq_cache', ffmpeg_bin)
+            return render_ffmpeg_eq_temp(orig_p, k, app_data() / 'eq_cache', ffmpeg_bin)
 
         def done(out_p, err):
-            if err or not out_p:
+            if req_id != self._eq_req_id or err or not out_p:
                 return
             self.player.setSource(QUrl.fromLocalFile(str(out_p)))
             self.player.setPosition(resume_pos)
             if was_playing:
                 self.player.play()
+            log_perf('EQ_APPLY', preset=k, ms=int((time.perf_counter() - t0) * 1000))
 
         self._run_bg(task, done)
 
     def _play_selected_track(self):
-        self._play_library_row(self.lib_table.currentRow())
+        self._play_library_row(self.lib_table.currentRow(), open_fullscreen=True)
 
     def _set_shuffle_mode(self, checked: bool):
         self._shuffle_mode = bool(checked)
@@ -5857,13 +6214,17 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'bottom_seek_slider') and not self.bottom_seek_slider.isSliderDown():
             self.bottom_seek_slider.setValue(pos_ms)
         dur = max(0, self.player.duration())
-        cur_s = f'{pos_ms // 60000:02d}:{(pos_ms // 1000) % 60:02d}'
-        tot_s = f'{dur // 60000:02d}:{(dur // 1000) % 60:02d}'
-        self.player_time_lbl.setText(f'{cur_s} / {tot_s}')
-        if hasattr(self, 'bottom_time_cur'):
-            self.bottom_time_cur.setText(f'{pos_ms // 60000}:{(pos_ms // 1000) % 60:02d}')
-        if hasattr(self, 'bottom_time_tot'):
-            self.bottom_time_tot.setText(f'{dur // 60000}:{(dur // 1000) % 60:02d}')
+        cur_sec = pos_ms // 1000
+        if cur_sec != getattr(self, '_last_ui_sec', -1) or dur != getattr(self, '_last_ui_dur', -1):
+            self._last_ui_sec = cur_sec
+            self._last_ui_dur = dur
+            cur_s = f'{pos_ms // 60000:02d}:{(pos_ms // 1000) % 60:02d}'
+            tot_s = f'{dur // 60000:02d}:{(dur // 1000) % 60:02d}'
+            self.player_time_lbl.setText(f'{cur_s} / {tot_s}')
+            if hasattr(self, 'bottom_time_cur'):
+                self.bottom_time_cur.setText(f'{pos_ms // 60000}:{(pos_ms // 1000) % 60:02d}')
+            if hasattr(self, 'bottom_time_tot'):
+                self.bottom_time_tot.setText(f'{dur // 60000}:{(dur // 1000) % 60:02d}')
         if hasattr(self, 'lib_waveform'):
             self.lib_waveform.set_progress(pos_ms, dur)
         if hasattr(self, 'np_waveform'):
@@ -5890,7 +6251,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(120, self._play_next_track)
 
     def _sync_np_tab_checks(self):
-        active = self._np_active_mode if (hasattr(self, 'np_drawer') and self.np_drawer.isVisible()) else ''
+        active = self._np_active_mode if (hasattr(self, 'np_drawer') and not self.np_drawer.isHidden()) else ''
         if hasattr(self, 'np_tab_lyrics'):
             self.np_tab_lyrics.setChecked(active == 'lyrics')
         if hasattr(self, 'np_tab_credits'):
@@ -5901,7 +6262,7 @@ class MainWindow(QMainWindow):
     def _open_np_drawer(self, mode: str):
         if not hasattr(self, 'np_drawer'):
             return
-        if self.np_drawer.isVisible() and self._np_active_mode == mode:
+        if not self.np_drawer.isHidden() and self._np_active_mode == mode:
             self.np_drawer.setVisible(False)
             self._np_active_mode = ''
             self._sync_np_tab_checks()
@@ -5978,7 +6339,11 @@ class MainWindow(QMainWindow):
     def _load_np_content(self, mode: str):
         if not hasattr(self, 'np_drawer'):
             return
+        t0 = time.perf_counter()
         cur = dict(self._current_play_track or {})
+        self._lyrics_req_id += 1
+        req_id = self._lyrics_req_id
+        self._lyrics_loaded_track_key = self._current_track_key()
         self.np_drawer.setStyleSheet('QFrame#npdrawer { background: transparent; border: none; }')
         if hasattr(self, 'np_drawer_hdr'):
             self.np_drawer_hdr.setVisible(mode != 'lyrics')
@@ -6021,6 +6386,7 @@ class MainWindow(QMainWindow):
             if orig_p.is_file():
                 local_meta = extract_local_track_credits(orig_p)
                 self.np_credits_lbl.setText(format_credits(local_meta))
+                log_perf('LYRICS_LOAD', mode='credits', source='local', ms=int((time.perf_counter() - t0) * 1000))
                 return
             info = read_tidal_token_info()
             tok, cc = info.get('token', ''), info.get('country_code', 'BR')
@@ -6028,7 +6394,10 @@ class MainWindow(QMainWindow):
             if tid and tok:
                 self._run_bg(
                     lambda: fetch_tidal_track_credits(tid, tok, cc),
-                    lambda res, _e: self.np_credits_lbl.setText(format_credits(res or {})) if self._np_active_mode == 'credits' else None,
+                    lambda res, _e: (
+                        self.np_credits_lbl.setText(format_credits(res or {}))
+                        if req_id == self._lyrics_req_id and self._np_active_mode == 'credits' else None
+                    ),
                 )
             else:
                 self.np_credits_lbl.setText('Toque uma música local ou conecte o Token TIDAL para consultar créditos.')
@@ -6043,6 +6412,7 @@ class MainWindow(QMainWindow):
                 if lrc.is_file():
                     self.np_lyrics_view.set_lyrics(lrc.read_text(encoding='utf-8', errors='replace'))
                     self.np_lyrics_view.update_position(self.player.position())
+                    log_perf('LYRICS_LOAD', mode='lyrics', source='lrc', ms=int((time.perf_counter() - t0) * 1000))
                     return
                 try:
                     from mutagen import File as _MFile
@@ -6054,6 +6424,7 @@ class MainWindow(QMainWindow):
                             if txt and str(txt).strip():
                                 self.np_lyrics_view.set_lyrics(str(txt).strip())
                                 self.np_lyrics_view.update_position(self.player.position())
+                                log_perf('LYRICS_LOAD', mode='lyrics', source='tags', ms=int((time.perf_counter() - t0) * 1000))
                                 return
                 except Exception:
                     pass
@@ -6062,9 +6433,11 @@ class MainWindow(QMainWindow):
             tid = _tidal_track_id(cur)
 
             def apply_lyr(txt):
-                if getattr(self, '_np_active_mode', '') == 'lyrics':
-                    self.np_lyrics_view.set_lyrics(txt or 'Letra não disponível para esta faixa.')
-                    self.np_lyrics_view.update_position(self.player.position())
+                if req_id != self._lyrics_req_id or getattr(self, '_np_active_mode', '') != 'lyrics':
+                    return
+                self.np_lyrics_view.set_lyrics(txt or 'Letra não disponível para esta faixa.')
+                self.np_lyrics_view.update_position(self.player.position())
+                log_perf('LYRICS_LOAD', mode='lyrics', source='tidal', has=int(bool(txt)), ms=int((time.perf_counter() - t0) * 1000))
 
             if not tid and cur.get('title') and tok:
                 def task_lookup():
@@ -6072,14 +6445,14 @@ class MainWindow(QMainWindow):
                     cand_id = str((items[0] or {}).get('id') or '') if items else ''
                     if not cand_id:
                         return ''
-                    r = requests.get(f'https://api.tidal.com/v1/tracks/{cand_id}/lyrics?countryCode={cc}', headers={'Authorization': f'Bearer {tok}'}, timeout=8)
+                    r = _get_pooled_session().get(f'https://api.tidal.com/v1/tracks/{cand_id}/lyrics?countryCode={cc}', headers={'Authorization': f'Bearer {tok}'}, timeout=8)
                     return str(r.json().get('subtitles') or r.json().get('lyrics') or '') if r.status_code == 200 else ''
 
                 self._run_bg(task_lookup, lambda txt, _e: apply_lyr(txt))
                 return
             if tid and tok:
                 def task_tid():
-                    r = requests.get(f'https://api.tidal.com/v1/tracks/{tid}/lyrics?countryCode={cc}', headers={'Authorization': f'Bearer {tok}'}, timeout=8)
+                    r = _get_pooled_session().get(f'https://api.tidal.com/v1/tracks/{tid}/lyrics?countryCode={cc}', headers={'Authorization': f'Bearer {tok}'}, timeout=8)
                     return str(r.json().get('subtitles') or r.json().get('lyrics') or '') if r.status_code == 200 else ''
 
                 self._run_bg(task_tid, lambda txt, _e: apply_lyr(txt))
@@ -6096,17 +6469,20 @@ class MainWindow(QMainWindow):
             if not tok or not cur.get('title'):
                 self.np_similar_list.addItem('Toque uma música e conecte o Token TIDAL.')
                 return
-            exclude_all = self._all_known_exclude_tracks(extra=[cur])
 
             def task_sim():
+                exclude_all = self._all_known_exclude_tracks(extra=[cur])
                 return fetch_similar_tracks_for_seeds([cur], tok, country_code=cc, limit=18, extra_exclude_tracks=exclude_all)
 
             def done_sim(items, err):
+                if req_id != self._lyrics_req_id or getattr(self, '_np_active_mode', '') != 'similar':
+                    return
                 self.np_similar_list.clear()
                 if err or not items:
                     self.np_similar_list.addItem('Nenhuma música nova encontrada.')
                     return
                 self._populate_np_similar_items(items)
+                log_perf('LYRICS_LOAD', mode='similar', count=len(items), ms=int((time.perf_counter() - t0) * 1000))
 
             self._run_bg(task_sim, done_sim)
 
@@ -6120,22 +6496,30 @@ class MainWindow(QMainWindow):
         if not tok or not tid.isdigit():
             return
         self._current_play_track = dict(tr)
+        self._lyrics_loaded_track_key = ''
+        self._stream_req_id += 1
+        req_id = self._stream_req_id
+
+        def done_sim_play(res, _e):
+            if req_id != self._stream_req_id or not res:
+                return
+            self.player.setSource(QUrl(res[0]))
+            self.player.play()
+            self.bottom_title.setText(str(tr.get('title') or ''))
+            self.bottom_sub.setText(str(tr.get('artist', '') or ''))
+            self.bottom_quality_pill.setText('16-bit 44.1 kHz FLAC' if res[1] in ('LOSSLESS', 'HI_RES_LOSSLESS') else res[1])
+            self._apply_pixmap_visuals(
+                self._thumb_cache.get(str(tr.get('cover_url') or ''), QPixmap()),
+                title=str(tr.get('title') or ''),
+                artist=str(tr.get('artist') or ''),
+                meta_line='16-bit 44.1 kHz FLAC' if res[1] in ('LOSSLESS', 'HI_RES_LOSSLESS') else f'TIDAL {res[1]}',
+            )
+            if self._np_active_mode and not self.np_drawer.isHidden():
+                self._load_np_content(self._np_active_mode)
+
         self._run_bg(
             lambda: fetch_tidal_online_stream_url(tid, tok, cc, quality='LOSSLESS'),
-            lambda res, _e: (
-                self.player.setSource(QUrl(res[0])),
-                self.player.play(),
-                self.bottom_title.setText(str(tr.get('title') or '')),
-                self.bottom_sub.setText(str(tr.get('artist', '') or '')),
-                self.bottom_quality_pill.setText('16-bit 44.1 kHz FLAC' if res[1] in ('LOSSLESS', 'HI_RES_LOSSLESS') else res[1]),
-                self._apply_pixmap_visuals(
-                    self._thumb_cache.get(str(tr.get('cover_url') or ''), QPixmap()),
-                    title=str(tr.get('title') or ''),
-                    artist=str(tr.get('artist') or ''),
-                    meta_line='16-bit 44.1 kHz FLAC' if res[1] in ('LOSSLESS', 'HI_RES_LOSSLESS') else f'TIDAL {res[1]}',
-                ),
-                self._load_np_content(self._np_active_mode) if (self._np_active_mode in ('lyrics', 'credits') and self.np_drawer.isVisible()) else None,
-            ) if res else None,
+            done_sim_play,
         )
 
     def _download_np_similar_tracks(self):
@@ -6170,6 +6554,9 @@ class MainWindow(QMainWindow):
         log_perf('APP_CLOSING', active=len(self.active_jobs), queued=len(self.queue))
         self.pause_event.clear()
         self.player.stop()
+        self.player.setSource(QUrl())
+        if hasattr(self, '_thumb_pool'):
+            self._thumb_pool.shutdown(wait=True, cancel_futures=True)
         for job in list(self.active_jobs.values()) + list(self._cancelling_jobs.values()):
             if job.get('cancel'):
                 job['cancel'].set()

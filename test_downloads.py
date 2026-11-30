@@ -1205,6 +1205,112 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                 finally:
                     win.close()
 
+    def test_unified_sidebar_bottom_lyrics_auto_reload_and_nonblocking_eq_scan(self):
+        import threading
+        import time
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtGui import QColor, QImage
+        from PySide6.QtWidgets import QApplication
+        import numpy as np
+        import soundfile as sf
+        from mutagen.flac import FLAC, Picture
+        import audio_engine
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            music_dir = root / 'music'
+            music_dir.mkdir(parents=True)
+            sr = 44100
+            pcm = np.zeros((sr, 2), dtype=np.float32)
+            img = QImage(64, 64, QImage.Format_RGB32)
+            img.fill(QColor('#00e5ff'))
+            buf = QBuffer()
+            buf.open(QIODevice.WriteOnly)
+            img.save(buf, 'PNG')
+            png_bytes = bytes(buf.data())
+
+            tracks_meta = [('Track One', 'Alpha', 'Lyrics for first track'), ('Track Two', 'Beta', 'Lyrics for second track')]
+            paths = []
+            for idx, (ttl, art, lyr) in enumerate(tracks_meta):
+                fp = music_dir / f'{idx+1:02d} - {art} - {ttl}.flac'
+                sf.write(str(fp), pcm, sr, format='FLAC')
+                fl = FLAC(fp)
+                fl['title'] = [ttl]
+                fl['artist'] = [art]
+                pic = Picture()
+                pic.type = 3
+                pic.mime = 'image/png'
+                pic.data = png_bytes
+                fl.add_picture(pic)
+                fl.save()
+                fp.with_suffix('.lrc').write_text(f'[00:01.00] {lyr}\n', encoding='utf-8')
+                # Ensure distinct mtime order so sort is deterministic
+                os.utime(fp, (1700000000 + idx * 10, 1700000000 + idx * 10))
+                paths.append(fp)
+
+            eq_out = audio_engine.render_ffmpeg_eq_temp(paths[0], 'bass', root / 'eq_cache', mlm_app.executable('ffmpeg'))
+            self.assertEqual(eq_out.suffix.lower(), '.wav')
+            self.assertTrue(eq_out.is_file() and eq_out.stat().st_size > 1000)
+
+            mlm_app.clear_executable_cache()
+            self.assertIsNotNone(mlm_app.executable('ffmpeg'))
+
+            with patch.object(mlm_app.MainWindow, '_refresh_deps', lambda self: None), \
+                 patch.object(mlm_app.MainWindow, 'refresh_history', lambda self: None):
+                win = mlm_app.MainWindow()
+                try:
+                    # Sidebar unified: Músicas present, redundant Player Agora removed
+                    self.assertIn(mlm_app.TAB_LIBRARY, win.nav_indices)
+                    self.assertNotIn(mlm_app.TAB_NOW_PLAYING, win.nav_indices)
+
+                    win.path_box.setText(str(music_dir))
+                    win.base = music_dir
+                    win._switch(mlm_app.TAB_LIBRARY)
+                    deadline = time.monotonic() + 5.0
+                    while win._lib_scan_running and time.monotonic() < deadline:
+                        app.processEvents()
+                        time.sleep(0.01)
+                    self.assertEqual(win.lib_table.rowCount(), 2)
+
+                    # Cached visit skips re-scan immediately
+                    prev_sig = win._lib_scan_sig
+                    win.scan_library(force=False)
+                    self.assertEqual(win._lib_scan_sig, prev_sig)
+                    self.assertFalse(win._lib_scan_running)
+
+                    # Double-click track 0 opens Fullscreen Player already showing Lyrics
+                    win.lib_table.selectRow(0)
+                    win._play_selected_track()
+                    app.processEvents()
+                    self.assertEqual(win.stack.currentIndex(), mlm_app.TAB_NOW_PLAYING)
+                    self.assertEqual(win._np_active_mode, 'lyrics')
+                    self.assertFalse(win.np_drawer.isHidden())
+                    first_lbls = ' '.join(lb.text() for lb in win.np_lyrics_view._labels)
+                    self.assertIn('second track', first_lbls)  # sorted newest first (Track Two)
+
+                    # Simultaneous download progress must NOT overwrite playing track bottom_title
+                    win.active_jobs[0] = {'svc': 'TIDAL', 'url': 'u', 'target_dir': root, 'cancel': threading.Event(), 'worker': None}
+                    win._progress_queue.put((0, {'pct': 45, 'cur': 10, 'total': 50, 'track': 'Other File Downloading', 'speed': '5 MB/s'}))
+                    win._drain_log_queue()
+                    self.assertEqual(win.bottom_title.text(), 'Track Two')
+
+                    # Switching to next track auto-reloads lyrics without clicking Letra again
+                    win._play_next_track()
+                    app.processEvents()
+                    self.assertEqual(win.bottom_title.text(), 'Track One')
+                    second_lbls = ' '.join(lb.text() for lb in win.np_lyrics_view._labels)
+                    self.assertIn('first track', second_lbls)
+
+                    # Clicking Back (⌄) returns cleanly to Músicas
+                    win._toggle_now_playing_fullscreen()
+                    app.processEvents()
+                    self.assertEqual(win.stack.currentIndex(), mlm_app.TAB_LIBRARY)
+                finally:
+                    win.active_jobs.clear()
+                    win.close()
+                    app.processEvents()
+
 
 if __name__ == '__main__':
     unittest.main()
