@@ -32,7 +32,7 @@ _PERF_LOCK = threading.Lock()
 
 
 def get_perf_log_path() -> Path:
-    base = Path(os.environ.get('APPDATA') or Path.home()) / 'MusicLibraryManager'
+    base = Path(os.environ.get('APPDATA') or Path.home()) / 'ZeroMusic'
     return base / 'performance.log'
 
 

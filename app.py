@@ -12,6 +12,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -21,11 +22,18 @@ from urllib.request import Request, urlopen
 
 import requests
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QPointF, QProcess, QProcessEnvironment, QSettings, QSize, Qt, QTimer, QUrl, QThread, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut
+from PySide6.QtCore import (
+    Property, QAbstractNativeEventFilter, QEasingCurve, QEvent, QObject, QPointF, QProcess,
+    QProcessEnvironment, QPropertyAnimation, QRect, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal,
+)
+from PySide6.QtGui import (
+    QColor, QDesktopServices, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath,
+    QPen, QPixmap, QPolygonF, QRadialGradient, QShortcut,
+)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
+    QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
     QSlider, QStackedWidget, QTableWidget, QTableWidgetItem,
@@ -67,8 +75,8 @@ from tidal_engine import (
     preload_engine_modules,
 )
 
-APP = 'Music Library Manager'
-APP_ID = 'MusicLibraryManager'
+APP = 'Zero Music'
+APP_ID = 'ZeroMusic'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 AUDIO_DOWNLOAD_EXTS = frozenset({'.flac', '.m4a', '.opus', '.mp3', '.ogg', '.wav'})
@@ -624,6 +632,17 @@ def app_data() -> Path:
     base = Path(os.environ.get('APPDATA', str(Path.home() / '.config')))
     path = base / APP_ID
     path.mkdir(parents=True, exist_ok=True)
+    legacy = base / 'MusicLibraryManager'
+    if legacy.is_dir() and legacy != path:
+        for rel in ('tiddl/tiddl.json', 'tiddl/auth.json', 'tiddl/config.toml', 'download_history.json', 'download_cache.json'):
+            src_f = legacy / rel
+            dst_f = path / rel
+            if src_f.is_file() and not dst_f.exists():
+                try:
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                except OSError:
+                    pass
     return path
 
 
@@ -1433,7 +1452,7 @@ class SyncedLyricsView(QScrollArea):
 
 
 class PowerampWaveformBar(QWidget):
-    """Poweramp-inspired interactive waveform seekbar widget with click/drag scrubbing."""
+    """Poweramp-inspired interactive waveform seekbar widget with subtle live playback shimmer."""
     seekRequested = Signal(int)
 
     def __init__(self, seed_text: str = '', parent=None):
@@ -1443,7 +1462,39 @@ class PowerampWaveformBar(QWidget):
         self.setCursor(Qt.PointingHandCursor)
         self._pos = 0
         self._dur = 0
+        self._playing = False
+        self._pulse_phase = 0.0
         self._bars = self._make_bars(seed_text)
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.setInterval(45)
+        self._pulse_timer.timeout.connect(self._tick_pulse)
+
+    def _tick_pulse(self):
+        if not self._playing or not self.isVisible():
+            self._pulse_timer.stop()
+            return
+        self._pulse_phase = (self._pulse_phase + 0.24) % 6.28318
+        self.update()
+
+    def set_playing(self, playing: bool):
+        is_pl = bool(playing)
+        if is_pl == self._playing:
+            return
+        self._playing = is_pl
+        if is_pl and self.isVisible():
+            self._pulse_timer.start()
+        else:
+            self._pulse_timer.stop()
+            self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._playing and not self._pulse_timer.isActive():
+            self._pulse_timer.start()
+
+    def hideEvent(self, event):
+        self._pulse_timer.stop()
+        super().hideEvent(event)
 
     def _make_bars(self, text: str) -> list[float]:
         h = hashlib.sha256((text or 'poweramp').encode('utf-8', 'replace')).digest()
@@ -1485,6 +1536,7 @@ class PowerampWaveformBar(QWidget):
         super().mouseMoveEvent(event)
 
     def paintEvent(self, event):
+        import math
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w = max(1, self.width())
@@ -1493,14 +1545,415 @@ class PowerampWaveformBar(QWidget):
         slot = w / float(n)
         bar_w = max(2.0, slot * 0.58)
         frac = (self._pos / float(self._dur)) if self._dur > 0 else 0.0
+        head_idx = int(frac * n) if self._dur > 0 else -1
         played_col = QColor('#00e5ff')
         idle_col = QColor('#2c2c36')
         for idx, val in enumerate(self._bars):
-            bh = max(4.0, (h - 6) * val)
+            dist_head = abs(idx - head_idx)
+            anim_boost = 0.0
+            if self._playing and dist_head <= 4:
+                anim_boost = 0.14 * max(0.0, (5 - dist_head) / 5.0) * (0.5 + 0.5 * math.sin(self._pulse_phase + idx * 0.7))
+            bh = max(4.0, (h - 6) * min(1.0, val + anim_boost))
             x = idx * slot + (slot - bar_w) * 0.5
             y = (h - bh) * 0.5
-            p.fillRect(int(x), int(y), int(bar_w), int(bh), played_col if (idx / n) <= frac else idle_col)
+            if idx == head_idx and self._playing:
+                col = QColor('#ffffff')
+            elif (idx / n) <= frac:
+                col = played_col
+            else:
+                col = idle_col
+            p.fillRect(int(x), int(y), int(bar_w), int(bh), col)
         p.end()
+
+
+class AnimatedNavButton(QPushButton):
+    """Sidebar navigation item with smooth 160ms wash fade and glowing left accent indicator."""
+
+    def __init__(self, text: str, parent=None):
+        super().__init__(text, parent)
+        self._hover_t = 0.0
+        self._active_t = 1.0 if self.isChecked() else 0.0
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumHeight(40)
+        self._hover_anim = QPropertyAnimation(self, b'hoverProgress', self)
+        self._hover_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._active_anim = QPropertyAnimation(self, b'activeProgress', self)
+        self._active_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.toggled.connect(self._on_toggled)
+
+    def _get_hover(self) -> float:
+        return self._hover_t
+
+    def _set_hover(self, v: float):
+        self._hover_t = float(v)
+        self.update()
+
+    hoverProgress = Property(float, _get_hover, _set_hover)
+
+    def _get_active(self) -> float:
+        return self._active_t
+
+    def _set_active(self, v: float):
+        self._active_t = float(v)
+        self.update()
+
+    activeProgress = Property(float, _get_active, _set_active)
+
+    def _on_toggled(self, checked: bool):
+        self._active_anim.stop()
+        self._active_anim.setDuration(160 if checked else 130)
+        self._active_anim.setStartValue(self._active_t)
+        self._active_anim.setEndValue(1.0 if checked else 0.0)
+        self._active_anim.start()
+
+    def enterEvent(self, event):
+        self._hover_anim.stop()
+        self._hover_anim.setDuration(150)
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(1.0)
+        self._hover_anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover_anim.stop()
+        self._hover_anim.setDuration(130)
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(0.0)
+        self._hover_anim.start()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        if self._active_t > 0.01 or self._hover_t > 0.01:
+            bg_alpha = int(min(44, 16 * self._hover_t + 30 * self._active_t))
+            fill_col = QColor(0, 229, 255, bg_alpha) if self._active_t > 0.1 else QColor(255, 255, 255, int(18 * self._hover_t))
+            p.setPen(Qt.NoPen)
+            p.setBrush(fill_col)
+            p.drawRoundedRect(r, 8.0, 8.0)
+        if self._active_t > 0.02:
+            bar_h = max(6.0, (r.height() - 12.0) * self._active_t)
+            bar_y = r.center().y() - bar_h * 0.5
+            bar_col = QColor(0, 229, 255, int(255 * min(1.0, self._active_t)))
+            p.setPen(Qt.NoPen)
+            p.setBrush(bar_col)
+            p.drawRoundedRect(QRectF(2.5, bar_y, 3.2, bar_h), 1.6, 1.6)
+        txt_col = QColor('#00e5ff') if self._active_t > 0.5 else (
+            QColor('#ffffff') if self._hover_t > 0.35 else QColor('#9ea0ab')
+        )
+        font = self.font()
+        font.setBold(self._active_t > 0.5)
+        p.setFont(font)
+        p.setPen(txt_col)
+        p.drawText(r.adjusted(14, 0, -8, 0), Qt.AlignVCenter | Qt.AlignLeft, self.text().replace('&&', '&'))
+        p.end()
+
+
+class PulsingStatusDot(QWidget):
+    """Animated glowing indicator inspired by AMDNR live activity status dot."""
+
+    def __init__(self, color_hex: str = '#00e5ff', size: int = 12, parent=None):
+        super().__init__(parent)
+        self._color = QColor(color_hex)
+        self._phase = 1.0
+        self._pulsing = False
+        self.setFixedSize(size, size)
+        self._anim = QPropertyAnimation(self, b'pulsePhase', self)
+        self._anim.setDuration(700)
+        self._anim.setStartValue(1.0)
+        self._anim.setKeyValueAt(0.5, 0.25)
+        self._anim.setEndValue(1.0)
+        self._anim.setEasingCurve(QEasingCurve.InOutSine)
+        self._anim.setLoopCount(-1)
+
+    def _get_phase(self) -> float:
+        return self._phase
+
+    def _set_phase(self, val: float):
+        self._phase = float(val)
+        if self.isVisible():
+            self.update()
+
+    pulsePhase = Property(float, _get_phase, _set_phase)
+
+    def set_state(self, color_hex: str, pulsing: bool = False):
+        self._color = QColor(color_hex)
+        p = bool(pulsing)
+        if p != self._pulsing:
+            self._pulsing = p
+            if p and self.isVisible():
+                self._anim.start()
+            else:
+                self._anim.stop()
+                self._phase = 1.0
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._pulsing and self._anim.state() != QPropertyAnimation.Running:
+            self._anim.start()
+
+    def hideEvent(self, event):
+        self._anim.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        cx, cy = self.width() * 0.5, self.height() * 0.5
+        if self._pulsing:
+            halo = QColor(self._color)
+            halo.setAlphaF(0.28 * self._phase)
+            p.setPen(Qt.NoPen)
+            p.setBrush(halo)
+            p.drawEllipse(QPointF(cx, cy), cx - 0.5, cy - 0.5)
+        dot = QColor(self._color)
+        dot.setAlphaF(0.35 + 0.65 * self._phase if self._pulsing else 0.92)
+        p.setPen(Qt.NoPen)
+        p.setBrush(dot)
+        p.drawEllipse(QPointF(cx, cy), 3.3, 3.3)
+        p.end()
+
+
+class AnimatedCoverLabel(QLabel):
+    """QLabel with 220ms OutCubic crossfade transition when switching album artwork."""
+
+    def __init__(self, text: str = '', parent=None):
+        super().__init__(text, parent)
+        self._prev_pix: QPixmap | None = None
+        self._blend = 1.0
+        self._fade_anim = QPropertyAnimation(self, b'blendProgress', self)
+        self._fade_anim.setDuration(220)
+        self._fade_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._fade_anim.finished.connect(self._clear_prev)
+
+    def _get_blend(self) -> float:
+        return self._blend
+
+    def _set_blend(self, val: float):
+        self._blend = float(val)
+        self.update()
+
+    blendProgress = Property(float, _get_blend, _set_blend)
+
+    def _clear_prev(self):
+        self._prev_pix = None
+
+    def setPixmap(self, pixmap: QPixmap):
+        cur = self.pixmap()
+        if (
+            cur is not None and not cur.isNull()
+            and pixmap is not None and not pixmap.isNull()
+            and cur.cacheKey() != pixmap.cacheKey()
+            and self.isVisible()
+        ):
+            self._prev_pix = QPixmap(cur)
+            self._blend = 0.0
+            super().setPixmap(pixmap)
+            self._fade_anim.stop()
+            self._fade_anim.setStartValue(0.0)
+            self._fade_anim.setEndValue(1.0)
+            self._fade_anim.start()
+        else:
+            self._prev_pix = None
+            self._blend = 1.0
+            super().setPixmap(pixmap)
+
+    def paintEvent(self, event):
+        if self._prev_pix is not None and not self._prev_pix.isNull() and self._blend < 0.999:
+            cur = self.pixmap()
+            if cur is not None and not cur.isNull():
+                p = QPainter(self)
+                p.setRenderHint(QPainter.SmoothPixmapTransform)
+                rect = self.rect()
+                x_p = (rect.width() - self._prev_pix.width()) // 2
+                y_p = (rect.height() - self._prev_pix.height()) // 2
+                p.setOpacity(max(0.0, 1.0 - self._blend))
+                p.drawPixmap(x_p, y_p, self._prev_pix)
+                x_c = (rect.width() - cur.width()) // 2
+                y_c = (rect.height() - cur.height()) // 2
+                p.setOpacity(min(1.0, self._blend))
+                p.drawPixmap(x_c, y_c, cur)
+                p.end()
+                return
+        super().paintEvent(event)
+
+
+class AnimatedMixCard(QFrame):
+    """Interactive TIDAL card inspired by AMDNR Launcher hover border glow + slide-up action bar."""
+    cardClicked = Signal(dict)
+    playRequested = Signal(dict)
+    downloadRequested = Signal(dict)
+
+    def __init__(self, item_data: dict, parent=None):
+        super().__init__(parent)
+        self.item_data = dict(item_data or {})
+        self._hover_t = 0.0
+        self.setFixedSize(162, 174)
+        self.setCursor(Qt.PointingHandCursor)
+        self._anim = QPropertyAnimation(self, b'hoverProgress', self)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        vl = QVBoxLayout(self)
+        vl.setContentsMargins(10, 9, 10, 8)
+        vl.setSpacing(6)
+
+        self.cover_lbl = QLabel('♫')
+        self.cover_lbl.setFixedSize(142, 92)
+        self.cover_lbl.setAlignment(Qt.AlignCenter)
+        self.cover_lbl.setStyleSheet('background:#13151d; border-radius:8px; color:#00e5ff; font-size:26px;')
+        vl.addWidget(self.cover_lbl)
+
+        self.title_lbl = QLabel(str(self.item_data.get('title') or 'Mix TIDAL')[:22])
+        self.title_lbl.setStyleSheet('font-size:12px; font-weight:800; color:#f4f4f5; background:transparent;')
+        vl.addWidget(self.title_lbl)
+
+        cnt = self.item_data.get('tracks_count') or ''
+        sub_txt = f'{cnt} faixas' if cnt else 'TIDAL Mix Hi-Fi'
+        self.sub_lbl = QLabel(sub_txt)
+        self.sub_lbl.setStyleSheet('font-size:10px; color:#8f929e; background:transparent;')
+        vl.addWidget(self.sub_lbl)
+
+        self.act_row = QWidget(self)
+        self.act_row.setStyleSheet('background: transparent;')
+        ar = QHBoxLayout(self.act_row)
+        ar.setContentsMargins(0, 0, 0, 0)
+        ar.setSpacing(4)
+        self.b_play = QPushButton('▶ Tocar')
+        self.b_play.setFixedHeight(24)
+        self.b_play.setStyleSheet(
+            'QPushButton { background:#00e5ff; color:#000000; border:none; border-radius:6px; '
+            'font-size:11px; font-weight:800; padding:2px 8px; }'
+            'QPushButton:hover { background:#5ef2ff; }'
+        )
+        self.b_play.clicked.connect(lambda: self.playRequested.emit(self.item_data))
+        self.b_dl = QPushButton('⬇')
+        self.b_dl.setFixedSize(28, 24)
+        self.b_dl.setToolTip('Baixar playlist / mix em FLAC')
+        self.b_dl.setStyleSheet(
+            'QPushButton { background:rgba(255,255,255,0.14); color:#ffffff; border:1px solid rgba(255,255,255,0.22); '
+            'border-radius:6px; font-size:11px; font-weight:800; padding:0; }'
+            'QPushButton:hover { background:#ffffff; color:#000000; }'
+        )
+        self.b_dl.clicked.connect(lambda: self.downloadRequested.emit(self.item_data))
+        ar.addWidget(self.b_play, stretch=1)
+        ar.addWidget(self.b_dl)
+        self.act_effect = QGraphicsOpacityEffect(self.act_row)
+        self.act_effect.setOpacity(0.0)
+        self.act_row.setGraphicsEffect(self.act_effect)
+        self.act_row.setGeometry(10, 144, 142, 24)
+        self.act_row.setVisible(False)
+
+    def _get_hover(self) -> float:
+        return self._hover_t
+
+    def _set_hover(self, v: float):
+        self._hover_t = float(v)
+        self.act_row.setVisible(v > 0.05)
+        self.act_effect.setOpacity(min(1.0, v))
+        self.act_row.move(10, int(152 - 12 * v))
+        self.sub_lbl.setVisible(v < 0.45)
+        self.update()
+
+    hoverProgress = Property(float, _get_hover, _set_hover)
+
+    def set_cover_pixmap(self, pix: QPixmap):
+        if pix is not None and not pix.isNull():
+            self.cover_lbl.setPixmap(pix.scaled(142, 92, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+
+    def enterEvent(self, event):
+        self._anim.stop()
+        self._anim.setDuration(160)
+        self._anim.setStartValue(self._hover_t)
+        self._anim.setEndValue(1.0)
+        self._anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._anim.stop()
+        self._anim.setDuration(130)
+        self._anim.setStartValue(self._hover_t)
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.cardClicked.emit(self.item_data)
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        grad = QLinearGradient(r.topLeft(), r.bottomLeft())
+        grad.setColorAt(0.0, QColor(24 + int(12 * self._hover_t), 26 + int(16 * self._hover_t), 34 + int(22 * self._hover_t)))
+        grad.setColorAt(1.0, QColor(12, 13, 18))
+        p.setBrush(grad)
+        border_col = QColor(
+            int(34 + (0 - 34) * self._hover_t),
+            int(36 + (229 - 36) * self._hover_t),
+            int(46 + (255 - 46) * self._hover_t),
+            int(165 + 90 * self._hover_t),
+        )
+        p.setPen(QPen(border_col, 1.0 + 0.6 * self._hover_t))
+        p.drawRoundedRect(r, 10.0, 10.0)
+        p.end()
+
+
+class _HoverGlowFilter(QObject):
+    """Attach smooth DropShadow glow intensification on CTA buttons (like AMDNR primary triggers)."""
+
+    def __init__(self, btn: QPushButton, color_hex: str = '#00e5ff'):
+        super().__init__(btn)
+        self._btn = btn
+        self._base_color = QColor(color_hex)
+        self._t = 0.0
+        self._eff = QGraphicsDropShadowEffect(btn)
+        self._eff.setOffset(0, 0)
+        self._eff.setBlurRadius(8)
+        c0 = QColor(self._base_color)
+        c0.setAlpha(0)
+        self._eff.setColor(c0)
+        btn.setGraphicsEffect(self._eff)
+        self._anim = QPropertyAnimation(self, b'glowStrength', self)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        btn.installEventFilter(self)
+
+    def _get_s(self) -> float:
+        return self._t
+
+    def _set_s(self, v: float):
+        self._t = float(v)
+        c = QColor(self._base_color)
+        c.setAlpha(int(145 * min(1.0, max(0.0, self._t))))
+        self._eff.setColor(c)
+        self._eff.setBlurRadius(8.0 + 12.0 * self._t)
+
+    glowStrength = Property(float, _get_s, _set_s)
+
+    def eventFilter(self, obj, event):
+        et = event.type()
+        if et == QEvent.Enter and self._btn.isEnabled():
+            self._anim.stop()
+            self._anim.setDuration(150)
+            self._anim.setStartValue(self._t)
+            self._anim.setEndValue(1.0)
+            self._anim.start()
+        elif et in (QEvent.Leave, QEvent.EnabledChange) and (not self._btn.isEnabled() or et == QEvent.Leave):
+            self._anim.stop()
+            self._anim.setDuration(140)
+            self._anim.setStartValue(self._t)
+            self._anim.setEndValue(0.0)
+            self._anim.start()
+        return False
+
+
+def _attach_hover_glow(btn: QPushButton, color_hex: str = '#00e5ff') -> None:
+    if QApplication.platformName() == 'offscreen':
+        return
+    btn._glow_filter = _HoverGlowFilter(btn, color_hex=color_hex)
 
 
 class BgWorker(QThread):
@@ -2603,7 +3056,7 @@ class NativeDownloadWorker(QThread):
                         else:
                             emit_log(f'ℹ Pré-leitura Web indisponível ({conv_exc}); usando spotDL HQ...')
 
-                if use_subprocess and not cancel_ev.is_set() and c.get('program'):
+                if use_subprocess and not cancel_ev.is_set() and c.get('program') and Path(str(c['program'])).is_file():
                     # spotdl / streamrip hidden subprocess (CREATE_NO_WINDOW)
                     cmd = [c['program'], *c['args']]
                     self.proc = subprocess.Popen(
@@ -2742,7 +3195,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('Music Library Manager v0.9 — TIDAL Hi-Fi & Poweramp Edition')
+        self.setWindowTitle('Zero Music v1.0 — TIDAL Hi-Fi & Poweramp Edition')
         self.resize(1320, 860)
         self.setMinimumSize(980, 680)
         self.settings = QSettings('LocalDesktop', APP_ID)
@@ -2878,12 +3331,17 @@ class MainWindow(QMainWindow):
         omni_dl = QPushButton('⬇ Ir / Baixar')
         omni_dl.setObjectName('primary')
         omni_dl.clicked.connect(self.download_from_omnibar)
+        _attach_hover_glow(omni_dl, '#00e5ff')
         tb.addWidget(omni_dl)
 
         quick_folder_btn = QPushButton('📁 Pasta')
         quick_folder_btn.setToolTip('Escolher pasta onde os downloads serão salvos')
         quick_folder_btn.clicked.connect(self.pick_download_folder)
         tb.addWidget(quick_folder_btn)
+
+        self.top_status_dot = PulsingStatusDot('#10b981', 12)
+        self.top_status_dot.setToolTip('Indicador ao vivo (TIDAL / Downloads / Reprodução)')
+        tb.addWidget(self.top_status_dot)
 
         self.top_tidal_btn = QPushButton('🔑 Conectar TIDAL')
         self.top_tidal_btn.setObjectName('chip')
@@ -2931,7 +3389,7 @@ class MainWindow(QMainWindow):
             ('⚙  Configurações', TAB_SETTINGS),
         ]
         for label, tab_idx in nav_items:
-            b = QPushButton(label)
+            b = AnimatedNavButton(label)
             b.setObjectName('side')
             b.setCheckable(True)
             b.clicked.connect(lambda _=False, idx=tab_idx: self._switch(idx))
@@ -3115,6 +3573,7 @@ class MainWindow(QMainWindow):
         bq_l = QHBoxLayout(self.bottom_queue_box)
         bq_l.setContentsMargins(0, 0, 0, 0)
         bq_l.setSpacing(6)
+        self.bottom_status_dot = PulsingStatusDot('#00e5ff', 10)
         self.bottom_speed_pill = QLabel(f'{DEFAULT_THREADS} conexões')
         self.bottom_speed_pill.setObjectName('sub')
         self.bottom_progress = QProgressBar()
@@ -3129,6 +3588,7 @@ class MainWindow(QMainWindow):
         b_cancel.setObjectName('chip')
         b_cancel.setToolTip('Cancelar fila atual')
         b_cancel.clicked.connect(self.cancel)
+        bq_l.addWidget(self.bottom_status_dot)
         bq_l.addWidget(self.bottom_speed_pill)
         bq_l.addWidget(self.bottom_progress)
         bq_l.addWidget(self.bottom_pause_btn)
@@ -3219,10 +3679,52 @@ class MainWindow(QMainWindow):
             return ''
         return f"{cur.get('orig_path') or cur.get('path') or cur.get('url') or ''}|{cur.get('title') or ''}"
 
+    def _animate_widget_reveal(self, widget: QWidget | None, duration: int = 155, force: bool = False):
+        if widget is None or self.shutting_down:
+            return
+        if not force and QApplication.platformName() == 'offscreen':
+            return
+        prev = getattr(self, '_active_reveal_anim', None)
+        if prev is not None:
+            try:
+                prev.stop()
+            except RuntimeError:
+                pass
+        prev_target = getattr(self, '_active_reveal_target', None)
+        if prev_target is not None and prev_target is not widget:
+            try:
+                prev_target.setGraphicsEffect(None)
+            except RuntimeError:
+                pass
+        eff = QGraphicsOpacityEffect(widget)
+        eff.setOpacity(0.72)
+        widget.setGraphicsEffect(eff)
+        anim = QPropertyAnimation(eff, b'opacity', widget)
+        anim.setDuration(max(60, duration))
+        anim.setStartValue(0.72)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        def cleanup(w=widget, a=anim):
+            if getattr(self, '_active_reveal_anim', None) is a:
+                self._active_reveal_anim = None
+                self._active_reveal_target = None
+            try:
+                if w.graphicsEffect() is eff:
+                    w.setGraphicsEffect(None)
+            except RuntimeError:
+                pass
+
+        anim.finished.connect(cleanup)
+        self._active_reveal_anim = anim
+        self._active_reveal_target = widget
+        anim.start()
+
     def _switch(self, idx: int, record: bool = True):
         t0 = time.perf_counter()
         if idx < 0 or idx >= self.stack.count():
             return
+        changed = (self.stack.currentIndex() != idx)
         self.stack.setCurrentIndex(idx)
         for btn, tab_idx in zip(self.nav_buttons, self.nav_indices):
             btn.setChecked(tab_idx == idx)
@@ -3259,6 +3761,8 @@ class MainWindow(QMainWindow):
                     self._load_np_content('lyrics')
             elif hasattr(self, 'np_drawer') and not self.np_drawer.isHidden() and cur_key and cur_key != getattr(self, '_lyrics_loaded_track_key', ''):
                 self._load_np_content(self._np_active_mode)
+        if changed:
+            self._animate_widget_reveal(self.stack.currentWidget(), duration=150)
         log_perf('UI_SWITCH', tab=idx, ms=int((time.perf_counter() - t0) * 1000))
 
     def _toggle_now_playing_fullscreen(self):
@@ -3624,7 +4128,7 @@ class MainWindow(QMainWindow):
         bl = QHBoxLayout(self.lib_art_banner)
         bl.setContentsMargins(12, 10, 14, 10)
         bl.setSpacing(14)
-        self.lib_banner_cover = QLabel('♫')
+        self.lib_banner_cover = AnimatedCoverLabel('♫')
         self.lib_banner_cover.setObjectName('coverthumb')
         self.lib_banner_cover.setFixedSize(82, 82)
         self.lib_banner_cover.setAlignment(Qt.AlignCenter)
@@ -3647,6 +4151,7 @@ class MainWindow(QMainWindow):
         bl.addLayout(bt, stretch=1)
         b_full = QPushButton('⛶ Tela Cheia')
         b_full.setObjectName('primary')
+        _attach_hover_glow(b_full, '#00e5ff')
         b_full.clicked.connect(lambda: self._open_now_playing_mode('lyrics'))
         bl.addWidget(b_full)
         layout.addWidget(self.lib_art_banner)
@@ -3812,9 +4317,9 @@ class MainWindow(QMainWindow):
         self.explore_mixes_list.setFlow(QListWidget.LeftToRight)
         self.explore_mixes_list.setWrapping(False)
         self.explore_mixes_list.setResizeMode(QListWidget.Adjust)
-        self.explore_mixes_list.setIconSize(QSize(72, 72))
-        self.explore_mixes_list.setGridSize(QSize(140, 108))
-        self.explore_mixes_list.setMaximumHeight(114)
+        self.explore_mixes_list.setMovement(QListWidget.Static)
+        self.explore_mixes_list.setGridSize(QSize(172, 180))
+        self.explore_mixes_list.setMaximumHeight(192)
         self.explore_mixes_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.explore_mixes_list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.explore_mixes_list.setVisible(False)
@@ -3828,7 +4333,7 @@ class MainWindow(QMainWindow):
         hl = QHBoxLayout(self.explore_hero)
         hl.setContentsMargins(16, 12, 16, 12)
         hl.setSpacing(16)
-        self.explore_hero_cover = QLabel('♦')
+        self.explore_hero_cover = AnimatedCoverLabel('♦')
         self.explore_hero_cover.setObjectName('coverthumb')
         self.explore_hero_cover.setFixedSize(106, 106)
         self.explore_hero_cover.setAlignment(Qt.AlignCenter)
@@ -3850,6 +4355,7 @@ class MainWindow(QMainWindow):
         h_btns.setSpacing(8)
         b_play_all = QPushButton('▶ Reproduzir Tudo')
         b_play_all.setObjectName('primary')
+        _attach_hover_glow(b_play_all, '#00e5ff')
         b_play_all.clicked.connect(self.explore_play_all)
         b_shuf = QPushButton('🔀 Aleatório')
         b_shuf.setObjectName('chip')
@@ -3947,7 +4453,7 @@ class MainWindow(QMainWindow):
         center_col = QVBoxLayout()
         center_col.setAlignment(Qt.AlignCenter)
         center_col.setSpacing(10)
-        self.np_cover_lbl = QLabel('♦')
+        self.np_cover_lbl = AnimatedCoverLabel('♦')
         self.np_cover_lbl.setObjectName('coverthumb')
         self.np_cover_lbl.setFixedSize(460, 460)
         self.np_cover_lbl.setAlignment(Qt.AlignCenter)
@@ -4143,8 +4649,23 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, APP, str(exc))
 
+    def _refresh_live_dots(self):
+        active_dl = bool(getattr(self, 'active_jobs', None)) and not self.pause_event.is_set()
+        playing = (hasattr(self, 'player') and self.player.playbackState() == QMediaPlayer.PlayingState)
+        logged = bool(getattr(self, '_tidal_logged', False))
+        if hasattr(self, 'top_status_dot'):
+            if active_dl or playing:
+                self.top_status_dot.set_state('#00e5ff', pulsing=True)
+            elif logged:
+                self.top_status_dot.set_state('#10b981', pulsing=False)
+            else:
+                self.top_status_dot.set_state('#f59e0b', pulsing=False)
+        if hasattr(self, 'bottom_status_dot'):
+            self.bottom_status_dot.set_state('#00e5ff' if active_dl else '#f59e0b', pulsing=active_dl)
+
     def _apply_deps_ui(self, info: dict, tiddl_bin: str | None, spotdl_bin: str | None, ytdlp_bin: str | None, ffmpeg_bin: str | None):
         logged = bool(info.get('connected'))
+        self._tidal_logged = logged
         exp_warn = False
         if logged:
             uid = info.get('user_id') or 'ativo'
@@ -4207,6 +4728,7 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(250, self.explore_load_home)
         elif hasattr(self, 'sidebar_playlists_list'):
             self.sidebar_playlists_list.clear()
+        self._refresh_live_dots()
         return exp_warn
 
     def _refresh_deps(self, force_token_refresh: bool = False):
@@ -4591,6 +5113,7 @@ class MainWindow(QMainWindow):
             self.sidebar_queue_lbl.setText(summary)
         if hasattr(self, 'bottom_queue_box'):
             self.bottom_queue_box.setVisible(bool(running or self.queue))
+        self._refresh_live_dots()
 
     def _start_next(self):
         self._update_queue_summary()
@@ -4631,7 +5154,7 @@ class MainWindow(QMainWindow):
                 pass  # Uses native in-process yt-dlp engine
             else:
                 bin_name = 'tiddl' if svc == 'TIDAL' else ('rip' if svc in ('Qobuz', 'Deezer') else 'spotdl')
-                program = executable(bin_name) or ''
+                program = executable(bin_name) or (bin_name if svc in ('Spotify', 'TIDAL') else '')
                 if not program:
                     self._status(row, f'Faltando {bin_name}')
                     self._log(f'ERRO: {bin_name} não encontrado.')
@@ -5421,12 +5944,11 @@ class MainWindow(QMainWindow):
 
         self._run_bg(task, done)
 
-    def _on_sidebar_playlist_clicked(self, item: QListWidgetItem):
-        pl = item.data(Qt.UserRole) or {}
-        if not pl.get('url'):
+    def _open_playlist_payload(self, pl: dict, auto_play: bool = False):
+        if not pl or not pl.get('url'):
             return
         self._switch(TAB_EXPLORE)
-        if hasattr(self, 'explore_mixes_list'):
+        if hasattr(self, 'explore_mixes_list') and not auto_play:
             self.explore_mixes_list.setVisible(False)
         self.explore_hero_badge.setText('PLAYLIST TIDAL')
         self.explore_hero_title.setText(str(pl.get('title') or 'Playlist TIDAL'))
@@ -5452,8 +5974,24 @@ class MainWindow(QMainWindow):
             cov = str(data.get('cover_url') or pl.get('cover_url') or '')
             self._populate_explore_table(tracks, hero_title=pl['title'], hero_badge='PLAYLIST TIDAL', cover_url=cov)
             self.explore_status_lbl.setText(f'{len(tracks)} faixa(s) online em "{pl["title"]}" • Duplo clique reproduz ou clique em Baixar')
+            if auto_play and tracks:
+                self.explore_play_all()
 
         self._run_bg(task, done)
+
+    def _on_sidebar_playlist_clicked(self, item: QListWidgetItem):
+        pl = item.data(Qt.UserRole) or {}
+        self._open_playlist_payload(pl, auto_play=False)
+
+    def _queue_mix_card(self, pl: dict):
+        u = str((pl or {}).get('url') or '').strip()
+        if not u:
+            return
+        self._queued_display_names = {u: str(pl.get('title') or u)}
+        existing = self.links.toPlainText().strip()
+        self.links.setPlainText(f'{existing}\n{u}'.strip() if existing else u)
+        self._switch(TAB_DOWNLOADS)
+        self.add_jobs()
 
     def _populate_explore_table(self, tracks: list[dict], hero_title: str = '', hero_badge: str = '', cover_url: str = ''):
         if not hasattr(self, 'explore_table'):
@@ -5504,25 +6042,26 @@ class MainWindow(QMainWindow):
             self.explore_mixes_list.setVisible(False)
             return
         for item in mixes_and_pls[:18]:
-            lbl = str(item.get('title') or 'Mix TIDAL')
-            it = QListWidgetItem(lbl[:22])
+            it = QListWidgetItem()
+            it.setSizeHint(QSize(166, 178))
             it.setData(Qt.UserRole, item)
             self.explore_mixes_list.addItem(it)
+            card = AnimatedMixCard(item, self.explore_mixes_list)
+            card.cardClicked.connect(lambda d: self._open_playlist_payload(d, auto_play=False))
+            card.playRequested.connect(lambda d: self._open_playlist_payload(d, auto_play=True))
+            card.downloadRequested.connect(lambda d: self._queue_mix_card(d))
+            self.explore_mixes_list.setItemWidget(it, card)
             cov = str(item.get('cover_url') or '')
             if cov:
                 self._load_thumb_async(
                     cov,
-                    lambda pix, item_ref=it: item_ref.setIcon(
-                        QIcon(pix.scaled(72, 72, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
-                    ),
+                    lambda pix, c_ref=card: c_ref.set_cover_pixmap(pix),
                 )
         self.explore_mixes_list.setVisible(True)
 
     def _on_explore_mix_clicked(self, item: QListWidgetItem):
         pl = item.data(Qt.UserRole) or {}
-        if not pl.get('url'):
-            return
-        self._on_sidebar_playlist_clicked(item)
+        self._open_playlist_payload(pl, auto_play=False)
 
     def explore_load_home(self):
         info = read_tidal_token_info()
@@ -5561,9 +6100,9 @@ class MainWindow(QMainWindow):
         self.explore_hero_badge.setText('CURADORIA INTELIGENTE • ZERO DUPLICADAS')
         self.explore_hero_title.setText(title_disp)
         self.explore_status_lbl.setText(f'Montando "{title_disp}" filtrando músicas que você já tem...')
-        exclude_all = self._all_known_exclude_tracks()
 
         def task():
+            exclude_all = self._all_known_exclude_tracks()
             return fetch_curated_discovery_playlist(category, tok, country_code=cc, exclude_tracks=exclude_all, limit=35)
 
         def done(res, err):
@@ -5819,6 +6358,8 @@ class MainWindow(QMainWindow):
         dlg = DeviceSendDialog(self, src, src_files)
         if dlg.exec() != QDialog.Accepted:
             return
+        if dlg.chosen_mode != 'mtp' and dlg.chosen_fs_dir:
+            self.settings.setValue('lastDeviceDir', dlg.chosen_fs_dir)
         fmt = dlg.chosen_format
         ffmpeg_bin = executable('ffmpeg')
         if fmt in ('mp3_watch', 'opus') and not ffmpeg_bin:
@@ -5852,7 +6393,6 @@ class MainWindow(QMainWindow):
                     dest_label = ' / '.join(dlg.chosen_chain + ([dlg.chosen_subfolder] if dlg.chosen_subfolder else []))
                 else:
                     dest_p = Path(dlg.chosen_fs_dir)
-                    self.settings.setValue('lastDeviceDir', dlg.chosen_fs_dir)
                     dest_p.mkdir(parents=True, exist_ok=True)
                     copied, skipped = 0, 0
                     for p in send_files:
@@ -6245,6 +6785,11 @@ class MainWindow(QMainWindow):
             self.bottom_play_btn.setIcon(_make_player_icon('pause' if is_playing else 'play', '#ffffff', 22))
         if hasattr(self, 'np_play_btn'):
             self.np_play_btn.setIcon(_make_player_icon('pause' if is_playing else 'play', '#ffffff', 22))
+        if hasattr(self, 'lib_waveform'):
+            self.lib_waveform.set_playing(is_playing)
+        if hasattr(self, 'np_waveform'):
+            self.np_waveform.set_playing(is_playing)
+        self._refresh_live_dots()
 
     def _on_player_media_status(self, status):
         if status == QMediaPlayer.EndOfMedia and self._repeat_mode and not self.shutting_down:
@@ -6267,10 +6812,13 @@ class MainWindow(QMainWindow):
             self._np_active_mode = ''
             self._sync_np_tab_checks()
             return
+        was_hidden = self.np_drawer.isHidden()
         self._np_active_mode = mode
         self.np_drawer.setVisible(True)
         self._sync_np_tab_checks()
         self._load_np_content(mode)
+        if was_hidden:
+            self._animate_widget_reveal(self.np_drawer, duration=165)
 
     def _queue_single_track_quick(self, tr: dict, btn: QPushButton | None = None):
         u = str(tr.get('url') or '').strip()

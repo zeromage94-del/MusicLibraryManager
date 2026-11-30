@@ -794,7 +794,7 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                         cb = kwargs.get('on_progress')
                         if cb:
                             cb({'pct': 50, 'status': 'Baixando 1/2', 'done': 1, 'total': 2})
-                        return 0, str(out_flac), [{'title': 'Song', 'artist': 'Art', 'file': str(out_flac)}]
+                        return {'title': 'Song', 'total': 2, 'files': [out_flac], 'failed': [], 'cancelled': False}
 
                     worker = mlm_app.NativeDownloadWorker(row, cfg)
                     prog_emits = []
@@ -1310,6 +1310,80 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                     win.active_jobs.clear()
                     win.close()
                     app.processEvents()
+
+    def test_amdnr_inspired_animations_and_zero_overhead_cleanup(self):
+        import threading
+        import time
+        from PySide6.QtGui import QColor, QPixmap
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        with patch.object(mlm_app.MainWindow, '_refresh_deps', lambda self: None), \
+             patch.object(mlm_app.MainWindow, 'refresh_history', lambda self: None):
+            win = mlm_app.MainWindow()
+            try:
+                win.show()
+                app.processEvents()
+
+                # 1. AnimatedNavButton sidebar items
+                self.assertTrue(all(isinstance(b, mlm_app.AnimatedNavButton) for b in win.nav_buttons))
+                win._switch(mlm_app.TAB_EXPLORE)
+                deadline = time.monotonic() + 0.6
+                while time.monotonic() < deadline and win.nav_buttons[0].activeProgress < 0.99:
+                    app.processEvents()
+                    time.sleep(0.01)
+                self.assertGreaterEqual(win.nav_buttons[0].activeProgress, 0.9)
+
+                # 2. PulsingStatusDot sync with active jobs
+                self.assertTrue(hasattr(win, 'top_status_dot'))
+                win.active_jobs[0] = {'svc': 'TIDAL', 'url': 'u', 'cancel': threading.Event(), 'worker': None}
+                win._update_queue_summary()
+                self.assertTrue(win.top_status_dot._pulsing)
+                self.assertTrue(win.bottom_status_dot._pulsing)
+                win.active_jobs.clear()
+                win._update_queue_summary()
+                self.assertFalse(win.bottom_status_dot._pulsing)
+
+                # 3. AnimatedMixCard hover reveal in Explorar TIDAL
+                win._populate_explore_mixes([
+                    {'title': 'My Mix 01', 'url': 'https://tidal.com/mix/1', 'tracks_count': 50}
+                ])
+                self.assertFalse(win.explore_mixes_list.isHidden())
+                card = win.explore_mixes_list.itemWidget(win.explore_mixes_list.item(0))
+                self.assertIsInstance(card, mlm_app.AnimatedMixCard)
+                card.hoverProgress = 1.0
+                self.assertFalse(card.act_row.isHidden())
+                card.hoverProgress = 0.0
+                self.assertTrue(card.act_row.isHidden())
+
+                # 4. AnimatedCoverLabel crossfade + clean page reveal teardown (zero FBO leak)
+                self.assertIsInstance(win.np_cover_lbl, mlm_app.AnimatedCoverLabel)
+                win._switch(mlm_app.TAB_NOW_PLAYING, record=False)
+                p1 = QPixmap(64, 64)
+                p1.fill(QColor('#112233'))
+                p2 = QPixmap(64, 64)
+                p2.fill(QColor('#00e5ff'))
+                win.np_cover_lbl.setPixmap(p1)
+                win.np_cover_lbl.setPixmap(p2)
+                app.processEvents()
+
+                win._animate_widget_reveal(win.np_drawer, duration=70, force=True)
+                self.assertIsNotNone(win.np_drawer.graphicsEffect())
+                dl = time.monotonic() + 0.5
+                while time.monotonic() < dl and win.np_drawer.graphicsEffect() is not None:
+                    app.processEvents()
+                    time.sleep(0.01)
+                self.assertIsNone(win.np_drawer.graphicsEffect())
+
+                # 5. PowerampWaveformBar animation timer stops when idle
+                win.lib_waveform.set_playing(True)
+                self.assertTrue(win.lib_waveform._playing)
+                win.lib_waveform.set_playing(False)
+                self.assertFalse(win.lib_waveform._pulse_timer.isActive())
+            finally:
+                win.active_jobs.clear()
+                win.close()
+                app.processEvents()
 
 
 if __name__ == '__main__':

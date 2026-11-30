@@ -5,7 +5,7 @@ import shutil
 
 
 def main():
-    target = Path('dist/MusicLibraryManager/LICENCAS')
+    target = Path('dist/ZeroMusic/LICENCAS')
     target.mkdir(parents=True, exist_ok=True)
     recorded = []
     for dist in metadata.distributions():
