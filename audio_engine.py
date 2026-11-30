@@ -903,7 +903,7 @@ def rank_tidal_candidates(candidates: list, title: str, artist: str = '', durati
                 add(c)
 
     if t_exact or t_base or t_core:
-        for mode in ('exact', 'base', 'core'):
+        for mode in ('exact', 'base', 'core', 'relaxed'):
             for c in pool:
                 ct_raw = str(_candidate_field(c, 'title') or '')
                 c_ver = str(_candidate_field(c, 'version') or '').strip()
@@ -915,19 +915,22 @@ def rank_tidal_candidates(candidates: list, title: str, artist: str = '', durati
                 ct = norm(ct_raw)
                 ct_full_n = norm(ct_full)
                 ct_base = norm(_strip_chained_suffixes(ct_raw))
+                ct_core = norm(re.split(r'\s+-\s+', _strip_chained_suffixes(ct_raw), maxsplit=1)[0])
                 if mode == 'exact':
                     title_ok = ct == t_exact or ct_full_n == t_exact
                 elif mode == 'base':
                     title_ok = bool(t_base) and (ct == t_base or ct_base == t_base)
+                elif mode == 'core':
+                    title_ok = bool(t_core) and (ct == t_core or ct_base == t_core or ct_core == t_core)
                 else:
-                    title_ok = bool(t_core) and (ct == t_core or ct_base == t_core)
+                    title_ok = bool(t_core) and len(t_core) >= 4 and (ct_core == t_core or t_core in ct_base or ct_base in t_core)
                 if not title_ok:
                     continue
                 cand_names = _candidate_artist_names(c)
                 if cand_names and not any(_artist_matches(artist, cn) for cn in cand_names):
                     continue
                 c_dur = int(_candidate_field(c, 'duration') or 0)
-                max_delta = 18 if mode == 'exact' else (8 if mode == 'base' else 4)
+                max_delta = 30 if mode == 'exact' else (22 if mode == 'base' else (15 if mode == 'core' else 25))
                 if duration_s == 0 or c_dur == 0 or abs(duration_s - c_dur) <= max_delta:
                     add(c)
     matches.sort(key=lambda c: (

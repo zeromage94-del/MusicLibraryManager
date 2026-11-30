@@ -108,6 +108,10 @@ def _fetch_best_tidal_stream(api, tr, tidal_q: str, on_log=None, secondary_api=N
             tok = getattr(api, '_auth_token', '')
             if tok and isinstance(getattr(api, 'session', None), _NoCacheSession):
                 raw_items = search_tidal_v2_tracks(q_str, tok, country_code=getattr(api, 'country_code', 'BR'), limit=25, timeout=8)
+                if cur_aq not in _FLAC_QUALITIES and len(raw_items) < 5 and '-' in tr_title:
+                    q_base = f"{art_name} {tr_title.split('-', 1)[0].strip()}".strip()
+                    if q_base and q_base != q_str:
+                        raw_items = list(raw_items) + search_tidal_v2_tracks(q_base, tok, country_code=getattr(api, 'country_code', 'BR'), limit=20, timeout=8)
                 items = [_dict_to_track_ns(it) for it in raw_items if it.get('id')]
             else:
                 search_res = api.getSearch(q_str)

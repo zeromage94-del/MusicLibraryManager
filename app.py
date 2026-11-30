@@ -1011,6 +1011,7 @@ def build_streamrip_download_args(url: str, music_dir: Path) -> list[str]:
 
 
 _EXE_CACHE: dict[str, tuple[str | None, float]] = {}
+_FILE_AUDIT_CACHE: dict[str, tuple[int, int, tuple, object]] = {}
 
 
 def clear_executable_cache() -> None:
@@ -5619,30 +5620,44 @@ class MainWindow(QMainWindow):
             flac_count = 0
             cov_count = 0
             for idx, p in enumerate(files[:5000]):
+                p_key = str(p)
                 try:
-                    title, fmt, qual, cov = flac_audit(p)
-                except Exception:
-                    title, fmt, qual, cov = p.stem, p.suffix[1:].upper(), 'Não lido', 'Não'
-                art, _ = track_artist_album(p)
-                try:
-                    size_mb = f'{p.stat().st_size / (1024 * 1024):.1f} MB'
+                    st = p.stat()
+                    f_size, f_mtime = int(st.st_size), int(st.st_mtime_ns)
                 except OSError:
-                    size_mb = '—'
+                    f_size, f_mtime = 0, 0
+                cached_entry = _FILE_AUDIT_CACHE.get(p_key)
+                if cached_entry is not None and cached_entry[0] == f_size and cached_entry[1] == f_mtime:
+                    row_tuple, thumb_cached = cached_entry[2], cached_entry[3]
+                    title, art, fmt, qual, cov, size_mb, _ = row_tuple
+                else:
+                    try:
+                        title, fmt, qual, cov = flac_audit(p)
+                    except Exception:
+                        title, fmt, qual, cov = p.stem, p.suffix[1:].upper(), 'Não lido', 'Não'
+                    art, _ = track_artist_album(p)
+                    size_mb = f'{f_size / (1024 * 1024):.1f} MB' if f_size else '—'
+                    row_tuple = (title, art, fmt, qual, cov, size_mb, p_key)
+                    thumb_cached = None
+                    if idx < 120 and cov == 'Sim':
+                        try:
+                            cbytes = extract_embedded_cover_bytes(p)
+                            if cbytes:
+                                img = QImage.fromData(cbytes)
+                                if not img.isNull():
+                                    thumb_cached = img.scaled(34, 34, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                        except Exception:
+                            pass
+                    if f_size > 0 and len(_FILE_AUDIT_CACHE) < 6000:
+                        _FILE_AUDIT_CACHE[p_key] = (f_size, f_mtime, row_tuple, thumb_cached)
                 if fmt == 'FLAC':
                     flac_count += 1
                 if cov == 'Sim':
                     cov_count += 1
-                rows_data.append((title, art, fmt, qual, cov, size_mb, str(p)))
+                rows_data.append(row_tuple)
                 known.append({'title': str(title), 'artist': str(art)})
-                if idx < 120 and cov == 'Sim':
-                    try:
-                        cbytes = extract_embedded_cover_bytes(p)
-                        if cbytes:
-                            img = QImage.fromData(cbytes)
-                            if not img.isNull():
-                                thumbs[idx] = img.scaled(34, 34, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                    except Exception:
-                        pass
+                if idx < 120 and thumb_cached is not None:
+                    thumbs[idx] = thumb_cached
             scan_ms = int((time.perf_counter() - t_scan0) * 1000)
             return sig, rows_data, thumbs, known, flac_count, cov_count, scan_ms
 
@@ -6630,10 +6645,12 @@ class MainWindow(QMainWindow):
         elif getattr(self, '_np_active_mode', '') and hasattr(self, 'np_drawer') and not self.np_drawer.isHidden():
             self._load_np_content(self._np_active_mode)
 
-        ffmpeg_bin = executable('ffmpeg') if preset_k != 'flat' else None
+        ffmpeg_bin = executable('ffmpeg')
         if preset_k == 'flat' or not ffmpeg_bin:
             self.player.setSource(QUrl.fromLocalFile(str(p)))
             self.player.play()
+            if ffmpeg_bin and not self.shutting_down:
+                self._thumb_pool.submit(render_ffmpeg_eq_temp, p, 'bass', app_data() / 'eq_cache', ffmpeg_bin)
         else:
             def task_eq():
                 return render_ffmpeg_eq_temp(p, preset_k, app_data() / 'eq_cache', ffmpeg_bin)
