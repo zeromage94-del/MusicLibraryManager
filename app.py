@@ -34,22 +34,26 @@ from PySide6.QtWidgets import (
 
 from audio_engine import (
     DownloadCache,
+    EQ_PRESETS,
     apply_replaygain,
     copy_files_to_mtp,
     copy_folder_to_device,
     export_compact_copy,
     extract_embedded_cover_bytes,
+    extract_local_track_credits,
     extract_lyrics_to_lrc,
     fetch_curated_discovery_playlist,
     fetch_playlist_preview,
     fetch_similar_tracks_for_seeds,
     fetch_tidal_page_feed,
+    fetch_tidal_track_credits,
     fetch_tidal_user_playlists,
     list_mtp_subfolders,
     list_mtp_targets,
     log_perf,
     match_tracks_to_tidal_flac,
     parse_progress_line,
+    render_ffmpeg_eq_temp,
     search_tidal_v2_tracks,
     spectral_lossless_check,
     write_poweramp_m3u8,
@@ -2430,6 +2434,7 @@ class NativeDownloadWorker(QThread):
                     extra_urls=c.get('batch_urls'),
                     custom_title=c.get('batch_title', ''),
                     job_row=self.row,
+                    track_hints=c.get('track_hints'),
                 )
                 result_title = res.get('title') or result_title
                 failed_items = res.get('failed') or []
@@ -2727,6 +2732,8 @@ class MainWindow(QMainWindow):
         self._shuffle_mode: bool = False
         self._repeat_mode: bool = True
         self._current_play_track: dict = {}
+        self._eq_preset: str = 'flat'
+        self._track_hints_map: dict[str, dict] = {}
 
         # Integrated audio player
         self.audio_output = QAudioOutput(self)
@@ -3104,7 +3111,9 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_MediaTogglePlayPause), self, activated=self._toggle_play_pause)
         QShortcut(QKeySequence(Qt.Key_MediaNext), self, activated=self._play_next_track)
         QShortcut(QKeySequence(Qt.Key_MediaPrevious), self, activated=self._play_prev_track)
-        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=lambda: self._nav_back() if self.stack.currentIndex() == TAB_NOW_PLAYING else None)
+        QShortcut(QKeySequence(Qt.Key_F11), self, activated=self._toggle_os_fullscreen)
+        QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._toggle_play_pause_space)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._on_escape_pressed)
 
     def _apply_responsive_wraps(self):
         for lbl in self.stack.findChildren(QLabel):
@@ -3494,8 +3503,14 @@ class MainWindow(QMainWindow):
         b_open = QPushButton('📂 Pasta')
         b_open.setObjectName('chip')
         b_open.clicked.connect(self._open_library_selected_folder)
+        self.lib_eq_combo = QComboBox()
+        self.lib_eq_combo.setToolTip('Preset Equalizador Poweramp (FFmpeg lossless)')
+        for eq_k, (eq_lbl, _af) in EQ_PRESETS.items():
+            self.lib_eq_combo.addItem(f'🎛 EQ: {eq_lbl}', eq_k)
+        self.lib_eq_combo.currentIndexChanged.connect(lambda _i: self._set_eq_preset(str(self.lib_eq_combo.currentData() or 'flat')))
         for btn in (b_spec, b_comp, b_watch, b_send, b_m3u8, b_open):
             act_bar.addWidget(btn)
+        act_bar.addWidget(self.lib_eq_combo)
         act_bar.addStretch()
         layout.addLayout(act_bar)
 
@@ -3796,10 +3811,18 @@ class MainWindow(QMainWindow):
         self.np_tab_similar.setObjectName('np_tab')
         self.np_tab_similar.setCheckable(True)
         self.np_tab_similar.clicked.connect(lambda: self._open_np_drawer('similar'))
+        self.np_tab_credits = QPushButton('Créditos')
+        self.np_tab_credits.setObjectName('np_tab')
+        self.np_tab_credits.setCheckable(True)
+        self.np_tab_credits.clicked.connect(lambda: self._open_np_drawer('credits'))
         self.np_tab_lyrics = QPushButton('Letras')
         self.np_tab_lyrics.setObjectName('np_tab')
         self.np_tab_lyrics.setCheckable(True)
         self.np_tab_lyrics.clicked.connect(lambda: self._open_np_drawer('lyrics'))
+        self.np_eq_btn = QPushButton('🎛 EQ: Flat')
+        self.np_eq_btn.setObjectName('np_tab')
+        self.np_eq_btn.setToolTip('Alternar preset Equalizador Poweramp (Flat, Bass, Eletrônica, Rock, Vocal)')
+        self.np_eq_btn.clicked.connect(self._cycle_eq_preset)
         b_np_m3u = QPushButton('.m3u8 Poweramp')
         b_np_m3u.setObjectName('np_tab')
         b_np_m3u.clicked.connect(self._export_library_m3u8)
@@ -3808,7 +3831,9 @@ class MainWindow(QMainWindow):
         top_bar.addWidget(self.np_badge_lbl)
         top_bar.addStretch()
         top_bar.addWidget(self.np_tab_similar)
+        top_bar.addWidget(self.np_tab_credits)
         top_bar.addWidget(self.np_tab_lyrics)
+        top_bar.addWidget(self.np_eq_btn)
         top_bar.addWidget(b_np_m3u)
         outer_np.addLayout(top_bar)
 
@@ -3851,7 +3876,7 @@ class MainWindow(QMainWindow):
 
         self.np_drawer = QFrame()
         self.np_drawer.setObjectName('npdrawer')
-        self.np_drawer.setStyleSheet('background: transparent; border: none;')
+        self.np_drawer.setStyleSheet('QFrame#npdrawer { background: transparent; border: none; }')
         self.np_drawer.setVisible(False)
         dl = QVBoxLayout(self.np_drawer)
         dl.setContentsMargins(10, 4, 10, 4)
@@ -3880,11 +3905,52 @@ class MainWindow(QMainWindow):
         self.np_lyrics_box = QPlainTextEdit()
         self.np_lyrics_box.setVisible(False)
 
+        # Credits View (scrollable transparent card)
+        self.np_credits_scroll = QScrollArea()
+        self.np_credits_scroll.setWidgetResizable(True)
+        self.np_credits_scroll.setFrameShape(QFrame.NoFrame)
+        self.np_credits_scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
+        self.np_credits_scroll.setVisible(False)
+        self.np_credits_lbl = QLabel('Carregando créditos...')
+        self.np_credits_lbl.setWordWrap(True)
+        self.np_credits_lbl.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.np_credits_lbl.setStyleSheet(
+            'background: rgba(0,0,0,0.34); border: 1px solid rgba(255,255,255,0.10); border-radius: 12px; '
+            'padding: 18px; color: #f4f4f5; font-size: 14px; line-height: 1.45;'
+        )
+        self.np_credits_scroll.setWidget(self.np_credits_lbl)
+        dl.addWidget(self.np_credits_scroll, stretch=1)
+
+        # "Música e Rádio" Header Card above similar tracks
+        self.np_radio_card = QFrame()
+        self.np_radio_card.setStyleSheet('QFrame { background: rgba(0,0,0,0.34); border-radius: 10px; border: 1px solid rgba(255,255,255,0.10); }')
+        self.np_radio_card.setVisible(False)
+        rc_l = QHBoxLayout(self.np_radio_card)
+        rc_l.setContentsMargins(12, 10, 12, 10)
+        rc_l.setSpacing(10)
+        self.np_radio_thumb = QLabel('♫')
+        self.np_radio_thumb.setObjectName('coverthumb')
+        self.np_radio_thumb.setFixedSize(44, 44)
+        self.np_radio_thumb.setAlignment(Qt.AlignCenter)
+        self.np_radio_thumb.setStyleSheet('background: rgba(255,255,255,0.08); border-radius: 6px; color: #00e5ff; font-size: 18px;')
+        rc_l.addWidget(self.np_radio_thumb)
+        rc_tx = QVBoxLayout()
+        rc_tx.setSpacing(2)
+        self.np_radio_title = QLabel('Música e Rádio')
+        self.np_radio_title.setStyleSheet('font-weight: 800; font-size: 14px; color: #ffffff; background: transparent;')
+        self.np_radio_sub = QLabel('Estação semelhante sem faixas repetidas')
+        self.np_radio_sub.setStyleSheet('font-size: 12px; color: rgba(255,255,255,0.68); background: transparent;')
+        rc_tx.addWidget(self.np_radio_title)
+        rc_tx.addWidget(self.np_radio_sub)
+        rc_l.addLayout(rc_tx, stretch=1)
+        dl.addWidget(self.np_radio_card)
+
         self.np_similar_list = QListWidget()
         self.np_similar_list.setIconSize(QSize(40, 40))
+        self.np_similar_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.np_similar_list.setStyleSheet(
             'QListWidget { background: rgba(0,0,0,0.34); border-radius: 12px; padding: 6px; border: 1px solid rgba(255,255,255,0.10); }'
-            'QListWidget::item { padding: 8px; border-radius: 8px; color: #ffffff; }'
+            'QListWidget::item { padding: 4px; border-radius: 8px; color: #ffffff; }'
             'QListWidget::item:hover { background: rgba(255,255,255,0.12); }'
         )
         self.np_similar_list.itemDoubleClicked.connect(self._on_np_similar_double_clicked)
@@ -4094,6 +4160,9 @@ class MainWindow(QMainWindow):
                 all_tracks = getattr(dlg, 'tracks', []) or []
                 if all_tracks:
                     self._preview_cache[dlg.url] = {'title': btitle, 'tracks': list(all_tracks)}
+                    for tr in all_tracks:
+                        if tr.get('id'):
+                            self._track_hints_map[str(tr['id'])] = tr
                 orig_svc, orig_url = can_submit_url(dlg.url, lossless_only=False)
                 tidal_urls = [u for u, _ in entries if 'tidal.com/track/' in u]
                 other_entries = [(u, d) for u, d in entries if 'tidal.com/track/' not in u]
@@ -4113,7 +4182,9 @@ class MainWindow(QMainWindow):
                 disp_map: dict[str, str] = {}
 
                 if len(tidal_urls) > 1 and read_tidal_token_info().get('connected'):
-                    self._pending_tidal_batch = {'key': tidal_urls[0], 'title': btitle, 'urls': tidal_urls}
+                    tidal_url_set = set(tidal_urls)
+                    sel_tidal_tracks = [dict(tr) for tr in all_tracks if str(tr.get('url') or '').strip() in tidal_url_set]
+                    self._pending_tidal_batch = {'key': tidal_urls[0], 'title': btitle, 'urls': tidal_urls, 'tracks': sel_tidal_tracks}
                     disp_map[tidal_urls[0]] = f'{btitle} ({len(tidal_urls)} faixas)'
                     queued_lines.append(tidal_urls[0])
                 elif tidal_urls:
@@ -4196,6 +4267,9 @@ class MainWindow(QMainWindow):
             for raw in dict.fromkeys(raw_links):
                 if pending_batch and raw == pending_batch.get('key'):
                     b_urls = list(pending_batch['urls'])
+                    for tr in (pending_batch.get('tracks') or []):
+                        if tr.get('id'):
+                            self._track_hints_map[str(tr['id'])] = tr
                     if skip_dupes:
                         filtered = []
                         for bu in b_urls:
@@ -4207,7 +4281,11 @@ class MainWindow(QMainWindow):
                     if not b_urls:
                         continue
                     disp = f"{pending_batch['title']} ({len(b_urls)} faixas)"
-                    valid_items.append(('TIDAL', b_urls[0], disp, {'urls': b_urls, 'title': pending_batch['title']}))
+                    valid_items.append(('TIDAL', b_urls[0], disp, {
+                        'urls': b_urls,
+                        'title': pending_batch['title'],
+                        'tracks': pending_batch.get('tracks'),
+                    }))
                     continue
                 if pending_web_batch and raw == pending_web_batch.get('key'):
                     w_tracks = list(pending_web_batch.get('tracks') or [])
@@ -4432,12 +4510,22 @@ class MainWindow(QMainWindow):
 
                 cancel_ev = threading.Event()
                 batch_meta = getattr(self, '_batch_payloads', {}).pop(row, None)
+                hints_for_job: dict[str, dict] = dict(getattr(self, '_track_hints_map', {}))
+                if batch_meta and batch_meta.get('tracks'):
+                    for ht in batch_meta['tracks']:
+                        if ht.get('id'):
+                            hints_for_job[str(ht['id'])] = ht
+                elif url in self._preview_cache:
+                    for ht in (self._preview_cache[url].get('tracks') or []):
+                        if ht.get('id'):
+                            hints_for_job[str(ht['id'])] = ht
                 cfg = {
                     'svc': svc,
                     'url': url,
                     'batch_urls': batch_meta.get('urls') if batch_meta else None,
                     'batch_tracks': batch_meta.get('tracks') if batch_meta else None,
                     'batch_title': batch_meta.get('title', '') if batch_meta else '',
+                    'track_hints': hints_for_job,
                     'display_name': disp,
                     'target_dir': target_dir,
                     'staging_dir': staging_dir,
@@ -5540,8 +5628,10 @@ class MainWindow(QMainWindow):
                 self.bottom_art_thumb.setPixmap(pix.scaled(48, 48, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
             if hasattr(self, 'np_cover_lbl'):
                 self.np_cover_lbl.setPixmap(pix.scaled(460, 460, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            if hasattr(self, 'np_radio_thumb'):
+                self.np_radio_thumb.setPixmap(pix.scaled(44, 44, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
         else:
-            for lbl_name, txt in (('lib_banner_cover', '♫'), ('art_cover_lbl', '♦'), ('bottom_art_thumb', '♦'), ('np_cover_lbl', '♦')):
+            for lbl_name, txt in (('lib_banner_cover', '♫'), ('art_cover_lbl', '♦'), ('bottom_art_thumb', '♦'), ('np_cover_lbl', '♦'), ('np_radio_thumb', '♫')):
                 lbl = getattr(self, lbl_name, None)
                 if lbl is not None:
                     lbl.setPixmap(QPixmap())
@@ -5610,18 +5700,89 @@ class MainWindow(QMainWindow):
         fmt = self.lib_table.item(r, 2).text() if self.lib_table.item(r, 2) else ''
         qual = self.lib_table.item(r, 3).text() if self.lib_table.item(r, 3) else ''
         self._play_source = 'library'
-        self._current_play_track = {'title': it.text(), 'artist': artist, 'path': str(p)}
-        self.player.setSource(QUrl.fromLocalFile(path_str))
+        self._current_play_track = {'title': it.text(), 'artist': artist, 'path': str(p), 'orig_path': str(p)}
+        play_target = p
+        if getattr(self, '_eq_preset', 'flat') != 'flat':
+            ffmpeg_bin = executable('ffmpeg')
+            if ffmpeg_bin:
+                play_target = render_ffmpeg_eq_temp(p, self._eq_preset, app_data() / 'eq_cache', ffmpeg_bin)
+        self.player.setSource(QUrl.fromLocalFile(str(play_target)))
         self.player.play()
         disp = f'{artist} - {it.text()}' if artist and artist != '—' else it.text()
         self.player_track_lbl.setText(f'Tocando: {disp}')
         self.bottom_title.setText(it.text())
         self.bottom_sub.setText(artist if artist and artist != '—' else p.parent.name)
+        eq_tag = f' • EQ {EQ_PRESETS[self._eq_preset][0]}' if getattr(self, '_eq_preset', 'flat') != 'flat' else ''
         if hasattr(self, 'bottom_quality_pill'):
-            self.bottom_quality_pill.setText(f'{fmt} {qual}'.strip())
-        self._update_cover_visuals(p, title=it.text(), artist=artist, meta_line=f'{fmt} • {qual}')
+            self.bottom_quality_pill.setText(f'{fmt} {qual}{eq_tag}'.strip())
+        self._update_cover_visuals(p, title=it.text(), artist=artist, meta_line=f'{fmt} • {qual}{eq_tag}')
         if getattr(self, '_np_active_mode', '') and hasattr(self, 'np_drawer') and self.np_drawer.isVisible():
             self._load_np_content(self._np_active_mode)
+
+    def _toggle_play_pause_space(self):
+        fw = QApplication.focusWidget()
+        from PySide6.QtWidgets import QTextEdit
+        if isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit)):
+            return
+        self._toggle_play_pause()
+
+    def _toggle_os_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def _on_escape_pressed(self):
+        if self.isFullScreen():
+            self.showNormal()
+        elif self.stack.currentIndex() == TAB_NOW_PLAYING:
+            self._nav_back()
+
+    def _cycle_eq_preset(self):
+        keys = list(EQ_PRESETS.keys())
+        cur = getattr(self, '_eq_preset', 'flat')
+        nxt = keys[(keys.index(cur) + 1) % len(keys)] if cur in keys else keys[0]
+        self._set_eq_preset(nxt)
+
+    def _set_eq_preset(self, key: str):
+        k = (key or 'flat').lower()
+        if k not in EQ_PRESETS:
+            k = 'flat'
+        if k == getattr(self, '_eq_preset', 'flat'):
+            return
+        self._eq_preset = k
+        lbl_short = EQ_PRESETS[k][0].split('(')[0].strip()
+        if hasattr(self, 'np_eq_btn'):
+            self.np_eq_btn.setText(f'🎛 EQ: {lbl_short}')
+            self.np_eq_btn.setChecked(k != 'flat')
+        if hasattr(self, 'lib_eq_combo'):
+            idx = self.lib_eq_combo.findData(k)
+            if idx >= 0 and self.lib_eq_combo.currentIndex() != idx:
+                self.lib_eq_combo.blockSignals(True)
+                self.lib_eq_combo.setCurrentIndex(idx)
+                self.lib_eq_combo.blockSignals(False)
+        cur = dict(self._current_play_track or {})
+        orig_p = Path(cur.get('orig_path') or cur.get('path') or '')
+        if not orig_p.is_file():
+            if hasattr(self, 'lib_summary'):
+                self.lib_summary.setText(f'Preset EQ Poweramp: {EQ_PRESETS[k][0]} (aplicado a faixas locais).')
+            return
+        ffmpeg_bin = executable('ffmpeg')
+        resume_pos = max(0, self.player.position())
+        was_playing = (self.player.playbackState() == QMediaPlayer.PlayingState)
+
+        def task():
+            return orig_p if k == 'flat' else render_ffmpeg_eq_temp(orig_p, k, app_data() / 'eq_cache', ffmpeg_bin)
+
+        def done(out_p, err):
+            if err or not out_p:
+                return
+            self.player.setSource(QUrl.fromLocalFile(str(out_p)))
+            self.player.setPosition(resume_pos)
+            if was_playing:
+                self.player.play()
+
+        self._run_bg(task, done)
 
     def _play_selected_track(self):
         self._play_library_row(self.lib_table.currentRow())
@@ -5717,6 +5878,8 @@ class MainWindow(QMainWindow):
         active = self._np_active_mode if (hasattr(self, 'np_drawer') and self.np_drawer.isVisible()) else ''
         if hasattr(self, 'np_tab_lyrics'):
             self.np_tab_lyrics.setChecked(active == 'lyrics')
+        if hasattr(self, 'np_tab_credits'):
+            self.np_tab_credits.setChecked(active == 'credits')
         if hasattr(self, 'np_tab_similar'):
             self.np_tab_similar.setChecked(active == 'similar')
 
@@ -5733,19 +5896,131 @@ class MainWindow(QMainWindow):
         self._sync_np_tab_checks()
         self._load_np_content(mode)
 
+    def _queue_single_track_quick(self, tr: dict, btn: QPushButton | None = None):
+        u = str(tr.get('url') or '').strip()
+        if not u:
+            return
+        if tr.get('id'):
+            self._track_hints_map[str(tr['id'])] = tr
+        disp = f"{tr.get('artist', '')} - {tr.get('title', '')}".strip(' -') or u
+        self._queued_display_names = {u: disp}
+        existing = self.links.toPlainText().strip()
+        self.links.setPlainText(f'{existing}\n{u}'.strip() if existing else u)
+        self.add_jobs()
+        if btn is not None:
+            btn.setText('✓')
+            btn.setEnabled(False)
+
+    def _populate_np_similar_items(self, items: list[dict]):
+        self.np_similar_list.clear()
+        for t in items:
+            it = QListWidgetItem()
+            it.setSizeHint(QSize(0, 56))
+            it.setData(Qt.UserRole, t)
+            self.np_similar_list.addItem(it)
+
+            row_w = QWidget()
+            row_w.setStyleSheet('background: transparent;')
+            rl = QHBoxLayout(row_w)
+            rl.setContentsMargins(6, 4, 8, 4)
+            rl.setSpacing(10)
+
+            cov_lbl = QLabel('♫')
+            cov_lbl.setFixedSize(40, 40)
+            cov_lbl.setAlignment(Qt.AlignCenter)
+            cov_lbl.setStyleSheet('background: rgba(255,255,255,0.08); border-radius: 6px; color: #00e5ff;')
+            rl.addWidget(cov_lbl)
+
+            tx_l = QVBoxLayout()
+            tx_l.setSpacing(1)
+            t_lbl = QLabel(str(t.get('title') or ''))
+            t_lbl.setStyleSheet('font-weight: 700; font-size: 13px; color: #ffffff; background: transparent;')
+            a_lbl = QLabel(str(t.get('artist') or ''))
+            a_lbl.setStyleSheet('font-size: 11px; color: rgba(255,255,255,0.68); background: transparent;')
+            tx_l.addWidget(t_lbl)
+            tx_l.addWidget(a_lbl)
+            rl.addLayout(tx_l, stretch=1)
+
+            add_btn = QPushButton('+')
+            add_btn.setFixedSize(30, 30)
+            add_btn.setStyleSheet(
+                'QPushButton { background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.28); '
+                'border-radius: 15px; color: #ffffff; font-weight: 800; font-size: 16px; padding: 0px; }'
+                'QPushButton:hover { background: #00e5ff; color: #000000; border-color: #00e5ff; }'
+            )
+            add_btn.setToolTip('Baixar esta música em FLAC agora')
+            add_btn.clicked.connect(lambda _=False, tr_ref=dict(t), b_ref=add_btn: self._queue_single_track_quick(tr_ref, b_ref))
+            rl.addWidget(add_btn)
+
+            self.np_similar_list.setItemWidget(it, row_w)
+            if t.get('cover_url'):
+                self._load_thumb_async(
+                    str(t['cover_url']),
+                    lambda pix, cl=cov_lbl: cl.setPixmap(pix.scaled(40, 40, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)),
+                )
+
     def _load_np_content(self, mode: str):
         if not hasattr(self, 'np_drawer'):
             return
         cur = dict(self._current_play_track or {})
+        self.np_drawer.setStyleSheet('QFrame#npdrawer { background: transparent; border: none; }')
+        if hasattr(self, 'np_drawer_hdr'):
+            self.np_drawer_hdr.setVisible(mode != 'lyrics')
+        if hasattr(self, 'np_credits_scroll'):
+            self.np_credits_scroll.setVisible(mode == 'credits')
+        if hasattr(self, 'np_radio_card'):
+            self.np_radio_card.setVisible(mode == 'similar')
+        self.np_lyrics_view.setVisible(mode == 'lyrics')
+        self.np_similar_list.setVisible(mode == 'similar')
+        self.np_drawer_dl_btn.setVisible(mode == 'similar')
+
+        if mode == 'credits':
+            self.np_drawer_title.setText('Créditos da Faixa')
+            self.np_credits_lbl.setText('Carregando créditos...')
+
+            def format_credits(meta: dict) -> str:
+                if not meta:
+                    return 'Nenhum crédito encontrado para esta faixa.'
+                rows = [
+                    f'<div style="font-size:18px;font-weight:800;margin-bottom:8px;">{meta.get("title") or cur.get("title") or ""}</div>',
+                    f'<div style="color:#d4d4d8;margin-bottom:14px;">{meta.get("artist") or cur.get("artist") or ""}</div>',
+                ]
+                for lbl_k, val_k in (
+                    ('Álbum', meta.get('album')),
+                    ('Lançamento', meta.get('release_date')),
+                    ('Qualidade', meta.get('audio_quality')),
+                    ('ISRC', meta.get('isrc')),
+                    ('Direitos', meta.get('copyright')),
+                ):
+                    if val_k:
+                        rows.append(f'<div style="margin:6px 0;"><b style="color:#00e5ff;">{lbl_k}:</b> {val_k}</div>')
+                if meta.get('credits'):
+                    rows.append('<hr style="border:0;border-top:1px solid rgba(255,255,255,0.12);margin:12px 0;">')
+                    rows.append('<div style="font-weight:800;margin-bottom:6px;color:#ffffff;">CONTRIBUINTES & FICHA TÉCNICA</div>')
+                    for role, names in meta['credits']:
+                        rows.append(f'<div style="margin:5px 0;"><b>{role}:</b> {", ".join(names)}</div>')
+                return ''.join(rows)
+
+            orig_p = Path(cur.get('orig_path') or cur.get('path') or '')
+            if orig_p.is_file():
+                local_meta = extract_local_track_credits(orig_p)
+                self.np_credits_lbl.setText(format_credits(local_meta))
+                return
+            info = read_tidal_token_info()
+            tok, cc = info.get('token', ''), info.get('country_code', 'BR')
+            tid = str(cur.get('id') or '').strip()
+            if tid and tok:
+                self._run_bg(
+                    lambda: fetch_tidal_track_credits(tid, tok, cc),
+                    lambda res, _e: self.np_credits_lbl.setText(format_credits(res or {})) if self._np_active_mode == 'credits' else None,
+                )
+            else:
+                self.np_credits_lbl.setText('Toque uma música local ou conecte o Token TIDAL para consultar créditos.')
+            return
+
         if mode == 'lyrics':
-            self.np_drawer.setStyleSheet('background: transparent; border: none;')
-            if hasattr(self, 'np_drawer_hdr'):
-                self.np_drawer_hdr.setVisible(False)
-            self.np_similar_list.setVisible(False)
-            self.np_drawer_dl_btn.setVisible(False)
-            self.np_lyrics_view.setVisible(True)
             self.np_lyrics_view.set_lyrics('Carregando letra...')
-            path_s = cur.get('path', '')
+            path_s = cur.get('orig_path') or cur.get('path') or ''
             if path_s and Path(path_s).is_file():
                 p = Path(path_s)
                 lrc = p.with_suffix('.lrc')
@@ -5795,13 +6070,10 @@ class MainWindow(QMainWindow):
                 return
             self.np_lyrics_view.set_lyrics('Letra não disponível. Conecte o Token TIDAL para buscar online.')
         else:
-            self.np_drawer.setStyleSheet('background: transparent; border: none;')
-            if hasattr(self, 'np_drawer_hdr'):
-                self.np_drawer_hdr.setVisible(True)
-            self.np_drawer_title.setText('Músicas semelhantes')
-            self.np_lyrics_view.setVisible(False)
-            self.np_similar_list.setVisible(True)
-            self.np_drawer_dl_btn.setVisible(True)
+            self.np_drawer_title.setText('Músicas sugeridas')
+            if hasattr(self, 'np_radio_title'):
+                self.np_radio_title.setText(f"Música e Rádio • {cur.get('title') or 'Estação'}")
+                self.np_radio_sub.setText(f"Rádio de {cur.get('artist') or 'Artistas'} • zero faixas repetidas")
             self.np_similar_list.clear()
             info = read_tidal_token_info()
             tok, cc = info.get('token', ''), info.get('country_code', 'BR')
@@ -5818,12 +6090,7 @@ class MainWindow(QMainWindow):
                 if err or not items:
                     self.np_similar_list.addItem('Nenhuma música nova encontrada.')
                     return
-                for t in items:
-                    it = QListWidgetItem(f"{t.get('title')} — {t.get('artist')}")
-                    it.setData(Qt.UserRole, t)
-                    self.np_similar_list.addItem(it)
-                    if t.get('cover_url'):
-                        self._load_thumb_async(str(t['cover_url']), lambda pix, ir=it: ir.setIcon(QIcon(pix.scaled(40, 40, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))))
+                self._populate_np_similar_items(items)
 
             self._run_bg(task_sim, done_sim)
 
@@ -5851,6 +6118,7 @@ class MainWindow(QMainWindow):
                     artist=str(tr.get('artist') or ''),
                     meta_line='16-bit 44.1 kHz FLAC' if res[1] in ('LOSSLESS', 'HI_RES_LOSSLESS') else f'TIDAL {res[1]}',
                 ),
+                self._load_np_content(self._np_active_mode) if (self._np_active_mode in ('lyrics', 'credits') and self.np_drawer.isVisible()) else None,
             ) if res else None,
         )
 
@@ -5998,7 +6266,7 @@ def _run_frozen_tidal_verification(qa: QApplication, win: MainWindow) -> int:
         win.download_policy.setCurrentIndex(max(0, win.download_policy.findData('auto')))
         win.quality.setCurrentIndex(max(0, win.quality.findData('max')))
         win.concurrent_combo.setCurrentIndex(max(0, win.concurrent_combo.findData(4)))
-        win._pending_tidal_batch = {'key': track_urls[0], 'title': p_title, 'urls': track_urls}
+        win._pending_tidal_batch = {'key': track_urls[0], 'title': p_title, 'urls': track_urls, 'tracks': tracks[:16]}
         win._queued_display_names = {track_urls[0]: f'{p_title} ({len(track_urls)} faixas)'}
         win.links.setPlainText(track_urls[0])
         win.add_jobs()

@@ -1059,6 +1059,152 @@ class DownloadConfigAndCliTests(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_404_track_hint_recovery_and_parallel_dash_assembly(self):
+        from types import SimpleNamespace
+        import audio_engine
+        import tidal_engine
+
+        class FakeTrackObj:
+            def __init__(self, tid, title, artist):
+                self.id = tid
+                self.title = title
+                self.artist = SimpleNamespace(name=artist)
+                self.artists = [self.artist]
+                self.album = SimpleNamespace(title='Test Album', cover='')
+                self.trackNumber = 1
+                self.duration = 200
+                self.isrc = ''
+                self.audioQuality = 'HI_RES_LOSSLESS'
+                self.mediaMetadata = SimpleNamespace(tags=['HIRES_LOSSLESS'])
+
+        class FakeApi:
+            country_code = 'BR'
+            _auth_token = 'tok'
+
+            def __init__(self):
+                self.session = SimpleNamespace(close=lambda: None)
+
+            def getTrack(self, tid):
+                if int(tid) == 22372119:
+                    raise RuntimeError('Track [22372119] not found (404 - 2001)')
+                return FakeTrackObj(tid, 'Last Nite', 'The Strokes')
+
+            def getTrackStream(self, tid, quality='HI_RES_LOSSLESS'):
+                return SimpleNamespace(audioQuality='LOSSLESS')
+
+            def getLyrics(self, tid):
+                return SimpleNamespace(subtitles='')
+
+        class FakeCdnResp:
+            def __init__(self, data):
+                self.status_code = 200
+                self._data = data
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def raise_for_status(self):
+                pass
+            def iter_content(self, chunk_size=65536):
+                yield self._data
+
+        class FakeCdnSess:
+            def get(self, url, timeout=25, stream=True):
+                idx = int(url.rsplit('/', 1)[-1])
+                return FakeCdnResp(f'SEG{idx}-'.encode('ascii'))
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            fake_api = FakeApi()
+            with patch.object(tidal_engine, '_make_tidal_api', return_value=fake_api), \
+                 patch.object(tidal_engine, 'search_tidal_v2_tracks', return_value=[{
+                     'id': 99999, 'title': 'Last Nite', 'artist': {'name': 'The Strokes'},
+                     'artists': [{'name': 'The Strokes'}], 'album': {'title': 'Is This It'},
+                     'duration': 200, 'audioQuality': 'LOSSLESS',
+                 }]), \
+                 patch.object(tidal_engine, 'make_pooled_session', return_value=FakeCdnSess()), \
+                 patch('tiddl.download.parseTrackStream', return_value=(
+                     ['https://cdn/0', 'https://cdn/1', 'https://cdn/2', 'https://cdn/3'], '.flac'
+                 )), \
+                 patch.object(tidal_engine, 'unwrap_flac_no_window', lambda p, f: None), \
+                 patch('tiddl.metadata.addMetadata', lambda *a, **kw: None):
+                res = tidal_engine.download_tidal_resource_native(
+                    url='https://tidal.com/track/22372119',
+                    token='tok',
+                    user_id='1',
+                    country_code='BR',
+                    out_dir=out_dir,
+                    extra_urls=['https://tidal.com/track/22372119'],
+                    track_hints={'22372119': {'id': '22372119', 'title': 'Last Nite', 'artist': 'The Strokes', 'duration_s': 200}},
+                    job_row=3,
+                )
+            self.assertEqual(res['failed'], [])
+            self.assertEqual(len(res['files']), 1)
+            self.assertEqual(res['files'][0].read_bytes(), b'SEG0-SEG1-SEG2-SEG3-')
+
+    def test_credits_eq_presets_radio_and_space_hotkey(self):
+        from PySide6.QtWidgets import QApplication
+        import audio_engine
+        app = QApplication.instance() or QApplication([])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'Song.flac'
+            sf.write(str(p), np.zeros((11025, 2)), 44100, subtype='PCM_16', format='FLAC')
+            fl = FLAC(p)
+            fl['title'] = ['Test Song']
+            fl['artist'] = ['Test Artist']
+            fl['composer'] = ['Someone Cool']
+            fl.save()
+
+            cred = audio_engine.extract_local_track_credits(p)
+            self.assertEqual(cred['title'], 'Test Song')
+            self.assertEqual(cred['artist'], 'Test Artist')
+            self.assertIn(('Compositor', ['Someone Cool']), cred['credits'])
+
+            flat_out = audio_engine.render_ffmpeg_eq_temp(p, 'flat', Path(tmp) / 'eq', mlm_app.executable('ffmpeg'))
+            self.assertEqual(flat_out, p)
+
+            # Mocked TIDAL online credits API
+            class FakeResp:
+                def __init__(self, st, pld):
+                    self.status_code = st
+                    self._p = pld
+                def json(self):
+                    return self._p
+
+            class FakeSess:
+                def get(self, url, headers=None, timeout=8):
+                    if '/credits' in url:
+                        return FakeResp(200, [{'type': 'Producer', 'contributors': [{'name': 'Nigel Godrich'}]}])
+                    return FakeResp(200, {'title': 'Take Me To Church', 'artists': [{'name': 'Hozier'}], 'album': {'title': 'Hozier', 'releaseDate': '2014-09-19'}, 'isrc': 'IEACJ1300031', 'audioQuality': 'LOSSLESS'})
+
+            with patch.object(audio_engine, '_get_pooled_session', return_value=FakeSess()):
+                tcred = audio_engine.fetch_tidal_track_credits('1234', 'tok', 'BR')
+            self.assertEqual(tcred['isrc'], 'IEACJ1300031')
+            self.assertIn(('Producer', ['Nigel Godrich']), tcred['credits'])
+
+            with patch.object(mlm_app.MainWindow, '_refresh_deps', lambda self: None), \
+                 patch.object(mlm_app.MainWindow, 'refresh_history', lambda self: None):
+                win = mlm_app.MainWindow()
+                try:
+                    self.assertTrue(hasattr(win, 'np_tab_credits'))
+                    self.assertTrue(hasattr(win, 'np_eq_btn'))
+                    self.assertTrue(hasattr(win, 'lib_eq_combo'))
+                    self.assertTrue(hasattr(win, 'np_radio_card'))
+                    win._populate_np_similar_items([
+                        {'id': '777', 'title': 'Suggested Track', 'artist': 'Indie Band', 'url': 'https://tidal.com/track/777'}
+                    ])
+                    self.assertEqual(win.np_similar_list.count(), 1)
+                    win._switch(mlm_app.TAB_NOW_PLAYING, record=False)
+                    win._current_play_track = {'title': 'Test Song', 'artist': 'Test Artist', 'orig_path': str(p)}
+                    win._open_np_drawer('credits')
+                    self.assertFalse(win.np_credits_scroll.isHidden())
+                    self.assertIn('Someone Cool', win.np_credits_lbl.text())
+                finally:
+                    win.close()
+
 
 if __name__ == '__main__':
     unittest.main()

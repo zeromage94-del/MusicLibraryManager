@@ -314,6 +314,7 @@ def download_tidal_resource_native(
     extra_urls: list[str] | None = None,
     custom_title: str = '',
     job_row: int = -1,
+    track_hints: dict[str, dict] | None = None,
 ) -> dict:
     """Download TIDAL track/album/playlist/mix/batch directly in-process using shared-TLS HTTP + ThreadPoolExecutor."""
     from tiddl.download import parseTrackStream
@@ -345,6 +346,15 @@ def download_tidal_resource_native(
     resource_title = custom_title or ''
     album_artist = ''
     playlist_title = ''
+    hints_map: dict[str, dict] = {}
+    for hk, hv in (track_hints or {}).items():
+        if isinstance(hv, dict):
+            hints_map[str(hk)] = hv
+            if hv.get('id'):
+                hints_map[str(hv['id'])] = hv
+            u_h = str(hv.get('url') or '').rstrip('/').split('/')[-1].split('?')[0]
+            if u_h.isdigit():
+                hints_map[u_h] = hv
 
     if extra_urls:
         for u in extra_urls:
@@ -402,6 +412,18 @@ def download_tidal_resource_native(
         else:
             raise ValueError(f'Tipo TIDAL não suportado: {kind}')
 
+    # Pre-index available metadata so 404 stream fallback always knows artist/title
+    for tr_obj in tracks:
+        tid_s = str(getattr(tr_obj, 'id', '') or '')
+        if tid_s and tid_s not in hints_map:
+            hints_map[tid_s] = {
+                'id': tid_s,
+                'title': getattr(tr_obj, 'title', '') or '',
+                'artist': getattr(getattr(tr_obj, 'artist', None), 'name', '') or '',
+                'duration_s': int(getattr(tr_obj, 'duration', 0) or 0),
+                'isrc': str(getattr(tr_obj, 'isrc', '') or ''),
+            }
+
     total = len(track_ids_todo) if track_ids_todo else len(tracks)
     if on_progress:
         on_progress({'title': resource_title, 'cur': 0, 'total': total, 'pct': 0, 'track': '', 'speed': ''})
@@ -449,16 +471,58 @@ def download_tidal_resource_native(
         try:
             tr = api.getTrack(int(item)) if isinstance(item, int) else item
         except Exception as exc:
-            log_perf('TRACK_ERR', row=job_row, tid=item, stage='getTrack', err=f'"{str(exc)[:180]}"')
-            with lock:
-                done_cnt += 1
-                failed_items.append({'url': f'https://tidal.com/track/{item}', 'title': str(item), 'error': str(exc)})
-                pct = int(done_cnt * 100 / max(1, total))
-                if on_log:
-                    on_log(f'  ✖ [{done_cnt}/{total}] Track {item}: {exc}')
-                if on_progress:
-                    on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': str(item), 'speed': 'Erro'})
-            return
+            err_s = str(exc)
+            hint = hints_map.get(str(item)) if isinstance(item, int) else None
+            resolved_tr = None
+            if hint and (hint.get('title') or hint.get('artist')) and ('404' in err_s or '2001' in err_s or 'not found' in err_s.lower()):
+                q_h = f'{hint.get("artist", "")} {hint.get("title", "")}'.strip()
+                try:
+                    cands = search_tidal_v2_tracks(q_h, token, country_code=cc_up, limit=15, timeout=8)
+                    ranked = rank_tidal_candidates(
+                        cands,
+                        str(hint.get('title') or ''),
+                        str(hint.get('artist') or ''),
+                        duration_s=int(hint.get('duration_s') or 0),
+                        isrc=str(hint.get('isrc') or ''),
+                        exclude_id=item,
+                    )
+                    for c_it in ranked[:4]:
+                        try:
+                            resolved_tr = api.getTrack(int(c_it['id']))
+                            if on_log:
+                                on_log(f'  ↻ 404 substituído via catálogo TIDAL: {q_h}')
+                            break
+                        except Exception:
+                            continue
+                except Exception:
+                    resolved_tr = None
+                if resolved_tr is None and fallback_404 and q_h:
+                    stem_h = Path(_safe_name(f'{hint.get("artist", "")} - {hint.get("title", "")}'.strip(' -') or f'Track {item}'))
+                    alt_h = _ytdlp_fallback_search(q_h, out_dir, stem_h, ffmpeg_bin, quality_key=spot_quality)
+                    if alt_h is not None:
+                        with lock:
+                            done_cnt += 1
+                            ok_files.append(alt_h)
+                            pct = int(done_cnt * 100 / max(1, total))
+                            if on_log:
+                                on_log(f'  ✓ [{done_cnt}/{total}] {stem_h.name} (alt HQ pós-404)')
+                            if on_progress:
+                                on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': stem_h.name, 'speed': 'Alt HQ'})
+                        return
+            if resolved_tr is not None:
+                tr = resolved_tr
+            else:
+                log_perf('TRACK_ERR', row=job_row, tid=item, stage='getTrack', err=f'"{err_s[:180]}"')
+                with lock:
+                    done_cnt += 1
+                    lbl_fail = f'{hint.get("artist", "")} - {hint.get("title", "")}'.strip(' -') if hint else str(item)
+                    failed_items.append({'url': f'https://tidal.com/track/{item}', 'title': lbl_fail or str(item), 'error': err_s})
+                    pct = int(done_cnt * 100 / max(1, total))
+                    if on_log:
+                        on_log(f'  ✖ [{done_cnt}/{total}] {lbl_fail or f"Track {item}"}: {err_s}')
+                    if on_progress:
+                        on_progress({'title': resource_title, 'cur': done_cnt, 'total': total, 'pct': pct, 'track': lbl_fail or str(item), 'speed': 'Erro'})
+                return
         art_name = getattr(getattr(tr, 'artist', None), 'name', '') or ''
         tr_title = getattr(tr, 'title', '') or f'Track {idx}'
         display = f'{art_name} - {tr_title}' if art_name else tr_title
@@ -473,21 +537,54 @@ def download_tidal_resource_native(
                 return
             api_ms = int((time.perf_counter() - t_track0) * 1000)
             urls, ext = parseTrackStream(stream)
-            raw_bytes = bytearray()
             t0 = time.perf_counter()
-            for u in urls:
-                if not _wait_if_paused(pause_ev, cancel_ev):
-                    return
-                with get_cdn_session().get(u, timeout=25, stream=True) as r:
-                    r.raise_for_status()
-                    for chunk in r.iter_content(chunk_size=65536):
+            if len(urls) <= 1:
+                raw_bytes = bytearray()
+                for u in urls:
+                    if not _wait_if_paused(pause_ev, cancel_ev):
+                        return
+                    with get_cdn_session().get(u, timeout=25, stream=True) as r:
+                        r.raise_for_status()
+                        for chunk in r.iter_content(chunk_size=65536):
+                            if cancel_ev.is_set():
+                                return
+                            if chunk:
+                                raw_bytes.extend(chunk)
+                raw_payload = bytes(raw_bytes)
+            else:
+                # Parallel DASH segment download (3-4x faster on 24-bit HI_RES_LOSSLESS tracks)
+                seg_parts: list[bytes] = [b''] * len(urls)
+
+                def dl_seg(seg_idx: int, seg_url: str):
+                    if not _wait_if_paused(pause_ev, cancel_ev):
+                        return
+                    buf = bytearray()
+                    with get_cdn_session().get(seg_url, timeout=25, stream=True) as r:
+                        r.raise_for_status()
+                        for chunk in r.iter_content(chunk_size=65536):
+                            if cancel_ev.is_set():
+                                return
+                            if chunk:
+                                buf.extend(chunk)
+                    seg_parts[seg_idx] = bytes(buf)
+
+                seg_pool = ThreadPoolExecutor(max_workers=min(4, len(urls)))
+                try:
+                    seg_futs = {seg_pool.submit(dl_seg, si, su) for si, su in enumerate(urls)}
+                    while seg_futs:
                         if cancel_ev.is_set():
+                            for pf in seg_futs:
+                                pf.cancel()
                             return
-                        if chunk:
-                            raw_bytes.extend(chunk)
+                        done_s, seg_futs = futures_wait(seg_futs, timeout=0.2, return_when=FIRST_COMPLETED)
+                        for fut in done_s:
+                            fut.result()
+                finally:
+                    seg_pool.shutdown(wait=not cancel_ev.is_set(), cancel_futures=True)
+                raw_payload = b''.join(seg_parts)
             elapsed = max(0.01, time.perf_counter() - t0)
             dl_ms = int(elapsed * 1000)
-            mbps = (len(raw_bytes) * 8) / (elapsed * 1_000_000)
+            mbps = (len(raw_payload) * 8) / (elapsed * 1_000_000)
 
             target_ext = '.flac' if getattr(stream, 'audioQuality', '') in ('LOSSLESS', 'HI_RES_LOSSLESS') else ext
             dest = (out_dir / rel_stem).with_suffix(target_ext)
@@ -496,7 +593,7 @@ def download_tidal_resource_native(
                 dest = dest.with_name(f'{dest.stem} ({active_tr.id}){dest.suffix}')
             if cancel_ev.is_set():
                 return
-            dest.write_bytes(bytes(raw_bytes))
+            dest.write_bytes(raw_payload)
 
             t_tag0 = time.perf_counter()
             if target_ext == '.flac' and not cancel_ev.is_set():
@@ -521,7 +618,7 @@ def download_tidal_resource_native(
             log_perf(
                 'TRACK_SLOW' if tot_ms > 5000 else 'TRACK_OK',
                 row=job_row, track=f'"{display}"', qual=getattr(stream, 'audioQuality', ''), ext=target_ext,
-                mb=f'{len(raw_bytes)/1048576:.2f}', mbps=f'{mbps:.1f}',
+                mb=f'{len(raw_payload)/1048576:.2f}', mbps=f'{mbps:.1f}',
                 api_ms=api_ms, dl_ms=dl_ms, tag_ms=tag_ms, total_ms=tot_ms,
             )
 

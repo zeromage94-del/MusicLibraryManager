@@ -1673,3 +1673,109 @@ def write_poweramp_m3u8(files: list[Path], playlist_name: str, dest_dir: Path) -
         lines.append(rel)
     out.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     return out
+
+
+EQ_PRESETS: dict[str, tuple[str, str]] = {
+    'flat': ('Flat (Bit-Perfect)', ''),
+    'bass': ('Bass & Sub (+6 dB)', 'equalizer=f=60:t=q:w=1.2:g=6,equalizer=f=120:t=q:w=1.2:g=4,equalizer=f=12000:t=q:w=1.2:g=2'),
+    'eletronica': ('Eletrônica / Club', 'equalizer=f=55:t=q:w=1.2:g=5,equalizer=f=250:t=q:w=1.2:g=-2,equalizer=f=4000:t=q:w=1.2:g=3,equalizer=f=14000:t=q:w=1.2:g=5'),
+    'rock': ('Rock / Indie', 'equalizer=f=80:t=q:w=1.2:g=4,equalizer=f=1000:t=q:w=1.2:g=-1.5,equalizer=f=3500:t=q:w=1.2:g=3.5,equalizer=f=10000:t=q:w=1.2:g=4'),
+    'vocal': ('Vocal / Clareza', 'equalizer=f=120:t=q:w=1.2:g=-2,equalizer=f=1800:t=q:w=1.2:g=4,equalizer=f=5000:t=q:w=1.2:g=3'),
+}
+
+
+def render_ffmpeg_eq_temp(src: Path, preset_key: str, cache_dir: Path, ffmpeg_bin: str | None) -> Path:
+    """Apply Poweramp-inspired acoustic EQ preset to local file into cache_dir; returns src on flat/error."""
+    key = (preset_key or 'flat').lower()
+    if key == 'flat' or key not in EQ_PRESETS or not ffmpeg_bin or not src.is_file():
+        return src
+    af_str = EQ_PRESETS[key][1]
+    if not af_str:
+        return src
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    import hashlib
+    stat = src.stat()
+    tag = hashlib.sha256(f'{src}|{stat.st_size}|{int(stat.st_mtime)}|{key}'.encode('utf-8', 'replace')).hexdigest()[:16]
+    out = cache_dir / f'eq_{key}_{tag}.flac'
+    if out.is_file() and out.stat().st_size > 0:
+        return out
+    cmd = [ffmpeg_bin, '-y', '-v', 'error', '-i', str(src), '-vn', '-af', af_str, '-c:a', 'flac', str(out)]
+    res = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
+    if res.returncode == 0 and out.is_file() and out.stat().st_size > 0:
+        return out
+    return src
+
+
+def fetch_tidal_track_credits(track_id: str | int, tidal_token: str, country_code: str = 'BR', timeout: int = 8) -> dict:
+    """Fetch track contributors/credits and release details from TIDAL API."""
+    cc = (country_code or 'BR').strip().upper()
+    tid = str(track_id).strip()
+    if not tid or not tidal_token:
+        return {}
+    sess = _get_pooled_session()
+    headers = {'Authorization': f'Bearer {tidal_token}', 'Accept': 'application/json'}
+    info: dict = {'id': tid, 'credits': []}
+    try:
+        r_tr = sess.get(f'https://api.tidal.com/v1/tracks/{tid}?countryCode={cc}', headers=headers, timeout=timeout)
+        if r_tr.status_code == 200:
+            jd = r_tr.json() or {}
+            alb = jd.get('album') or {}
+            art = jd.get('artist') or ((jd.get('artists') or [{}])[0] if jd.get('artists') else {})
+            info.update({
+                'title': str(jd.get('title') or ''),
+                'artist': ', '.join(str(a.get('name') or '') for a in (jd.get('artists') or []) if a.get('name')) or str(art.get('name') or ''),
+                'album': str(alb.get('title') or ''),
+                'release_date': str(alb.get('releaseDate') or jd.get('streamStartDate') or '')[:10],
+                'isrc': str(jd.get('isrc') or ''),
+                'copyright': str(jd.get('copyright') or ''),
+                'duration_s': int(jd.get('duration') or 0),
+                'audio_quality': str(jd.get('audioQuality') or ''),
+            })
+    except Exception:
+        pass
+    try:
+        r_cr = sess.get(f'https://api.tidal.com/v1/tracks/{tid}/credits?countryCode={cc}', headers=headers, timeout=timeout)
+        if r_cr.status_code == 200:
+            items = r_cr.json()
+            if isinstance(items, dict):
+                items = items.get('items') or []
+            parsed_credits: list[tuple[str, list[str]]] = []
+            for row in items or []:
+                role = str(row.get('type') or '').strip()
+                names = [str(c.get('name') or '').strip() for c in (row.get('contributors') or []) if c.get('name')]
+                if role and names:
+                    parsed_credits.append((role, names))
+            info['credits'] = parsed_credits
+    except Exception:
+        pass
+    return info
+
+
+def extract_local_track_credits(filepath: Path) -> dict:
+    """Extract embedded metadata and audio stream properties from a local track file."""
+    info: dict = {'title': filepath.stem, 'artist': '', 'album': '', 'release_date': '', 'isrc': '', 'copyright': '', 'credits': []}
+    try:
+        from mutagen import File as _MFile
+        easy = _MFile(filepath, easy=True)
+        if easy:
+            for dst, key in (('title', 'title'), ('artist', 'artist'), ('album', 'album'), ('release_date', 'date'), ('isrc', 'isrc'), ('copyright', 'copyright')):
+                v = easy.get(key)
+                if v:
+                    info[dst] = str(v[0])
+            creds: list[tuple[str, list[str]]] = []
+            for role, key in (('Artista', 'artist'), ('Artista do Álbum', 'albumartist'), ('Compositor', 'composer'), ('Gênero', 'genre'), ('Gravadora', 'organization')):
+                v = easy.get(key)
+                if v:
+                    creds.append((role, [str(x) for x in v if x]))
+            info['credits'] = creds
+        raw = _MFile(filepath)
+        if raw and getattr(raw, 'info', None):
+            sr = getattr(raw.info, 'sample_rate', 0)
+            bps = getattr(raw.info, 'bits_per_sample', 0)
+            if sr and bps:
+                info['audio_quality'] = f'{bps}-bit / {sr / 1000:.1f} kHz'
+            elif sr:
+                info['audio_quality'] = f'{sr / 1000:.1f} kHz'
+    except Exception:
+        pass
+    return info
