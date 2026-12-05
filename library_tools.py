@@ -372,3 +372,58 @@ def redact_secrets(text: str) -> str:
     for pat in _SECRET_PATTERNS:
         s = pat.sub(lambda m: f'{m.group(1)}{m.group(2)}***' if m.group(1) else '***', s)
     return s
+
+
+def _similarity(a: str, b: str) -> float:
+    """Similaridade simples 0..1 (igual / contém / Levenshtein normalizado) — como no LrcLib do YumaPlayer."""
+    s1, s2 = _fold(a).strip(), _fold(b).strip()
+    if s1 == s2:
+        return 1.0
+    if not s1 or not s2:
+        return 0.0
+    if s1 in s2 or s2 in s1:
+        return 0.8
+    prev = list(range(len(s2) + 1))
+    for i, c1 in enumerate(s1, 1):
+        cur = [i]
+        for j, c2 in enumerate(s2, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (c1 != c2)))
+        prev = cur
+    return 1.0 - prev[-1] / max(len(s1), len(s2))
+
+
+def pick_best_lrclib_lyrics(rows: list, title: str, artist: str, duration_s: int = 0,
+                            max_delta_s: int = 2) -> str:
+    """Escolhe a letra certa entre resultados do LRCLIB (lógica portada do LrcLib.kt do YumaPlayer).
+
+    - com duração conhecida: só aceita resultados a até ±2 s e pega o mais próximo;
+    - sem duração: ordena por letra sincronizada + semelhança de título/artista;
+    - sempre prefere letra sincronizada (LRC) à letra simples.
+    """
+    usable = [r for r in rows if isinstance(r, dict)
+              and (str(r.get('syncedLyrics') or '').strip() or str(r.get('plainLyrics') or '').strip())]
+    if not usable:
+        return ''
+    if duration_s and duration_s > 0:
+        def delta(r):
+            try:
+                return abs(float(r.get('duration') or 0) - duration_s)
+            except (TypeError, ValueError):
+                return 1e9
+        usable = sorted((r for r in usable if delta(r) <= max_delta_s), key=delta)
+    else:
+        def score(r):
+            sc = 1.0 if str(r.get('syncedLyrics') or '').strip() else 0.0
+            sc += 0.25 if str(r.get('plainLyrics') or '').strip() else 0.0
+            return sc + (_similarity(title, str(r.get('trackName') or r.get('name') or ''))
+                         + _similarity(artist, str(r.get('artistName') or ''))) / 2.0
+        usable = sorted(usable, key=score, reverse=True)
+    for r in usable:
+        synced = str(r.get('syncedLyrics') or '').strip()
+        if synced:
+            return synced
+    for r in usable:
+        plain = str(r.get('plainLyrics') or '').strip()
+        if plain:
+            return plain
+    return ''

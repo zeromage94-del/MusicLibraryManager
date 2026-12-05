@@ -166,5 +166,25 @@ class DownloadCacheThreadSafetyTests(unittest.TestCase):
             self.assertIsNone(cache.has_valid('k0'))
 
 
+class LrclibPickTests(unittest.TestCase):
+    ROWS = [
+        {'trackName': 'Kids', 'artistName': 'MGMT', 'duration': 180, 'syncedLyrics': '[00:01.00] errada', 'plainLyrics': 'x'},
+        {'trackName': 'Kids', 'artistName': 'MGMT', 'duration': 302, 'syncedLyrics': '', 'plainLyrics': 'plain certa'},
+        {'trackName': 'Kids', 'artistName': 'MGMT', 'duration': 303, 'syncedLyrics': '[00:01.00] sincronizada certa'},
+    ]
+
+    def test_duration_filter_and_prefers_synced(self):
+        from library_tools import pick_best_lrclib_lyrics
+        self.assertEqual(pick_best_lrclib_lyrics(self.ROWS, 'Kids', 'MGMT', 302), '[00:01.00] sincronizada certa')
+        self.assertEqual(pick_best_lrclib_lyrics(self.ROWS, 'Kids', 'MGMT', 500), '')
+
+    def test_without_duration_uses_similarity(self):
+        from library_tools import pick_best_lrclib_lyrics
+        rows = [{'trackName': 'Outra', 'artistName': 'X', 'syncedLyrics': '[00:01.00] outra'},
+                {'trackName': 'Kids', 'artistName': 'MGMT', 'syncedLyrics': '[00:01.00] certa'}]
+        self.assertEqual(pick_best_lrclib_lyrics(rows, 'Kids', 'MGMT'), '[00:01.00] certa')
+        self.assertEqual(pick_best_lrclib_lyrics([], 'Kids', 'MGMT'), '')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1983,7 +1983,8 @@ def _fast_v1_track_search(query: str, tidal_token: str, country_code: str = "BR"
     return []
 
 
-def fetch_lyrics_online(title: str, artist: str, track_id: str = "", tidal_token: str = "", country_code: str = "BR") -> str:
+def fetch_lyrics_online(title: str, artist: str, track_id: str = "", tidal_token: str = "", country_code: str = "BR",
+                        duration_s: int = 0) -> str:
     """Fetch synced or plain lyrics from TIDAL v1 first (zero cooldown sleep), falling back to LRCLIB."""
     cc = (country_code or "BR").strip().upper()
     tid = str(track_id or "").strip()
@@ -2025,12 +2026,10 @@ def fetch_lyrics_online(title: str, artist: str, track_id: str = "", tidal_token
                     continue
                 data = rl.json()
                 rows = [data] if isinstance(data, dict) else (data if isinstance(data, list) else [])
-                for row in rows[:5]:
-                    if not isinstance(row, dict):
-                        continue
-                    txt = str(row.get("syncedLyrics") or row.get("plainLyrics") or "").strip()
-                    if txt:
-                        return txt
+                from library_tools import pick_best_lrclib_lyrics
+                txt = pick_best_lrclib_lyrics(rows[:10], clean_title, clean_artist, int(duration_s or 0))
+                if txt:
+                    return txt
             except Exception:
                 continue
     return ""

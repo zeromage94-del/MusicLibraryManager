@@ -7212,8 +7212,14 @@ class MainWindow(QMainWindow):
                 log_perf('LYRICS_LOAD', mode='lyrics', source='tidal', has=int(bool(txt)), ms=int((time.perf_counter() - t0) * 1000))
 
             if cur.get('title') or tid:
+                try:
+                    dur_s = int((self.player.duration() or 0) / 1000)
+                except Exception:
+                    dur_s = 0
+
                 def task_online_lyr():
-                    txt = fetch_lyrics_online(str(cur.get('title') or ''), str(cur.get('artist') or ''), track_id=tid, tidal_token=tok, country_code=cc)
+                    txt = fetch_lyrics_online(str(cur.get('title') or ''), str(cur.get('artist') or ''), track_id=tid,
+                                              tidal_token=tok, country_code=cc, duration_s=dur_s)
                     if txt and path_s and Path(path_s).is_file():
                         try:
                             Path(path_s).with_suffix('.lrc').write_text(txt + '\n', encoding='utf-8')

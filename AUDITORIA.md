@@ -89,3 +89,16 @@ Alternativa já suportada pelo projeto: exportar `.m3u8` + cópia MTP para usar 
 ## 9. Dependências
 
 Nenhuma adicionada ou removida. `library_tools.py` usa apenas a biblioteca padrão, e mutagen como opcional.
+
+## 10. Segunda rodada — Zero Player (Android) ⇄ Zero Music (Windows)
+
+**Android = Zero Player** (`zeromage94-del/ZERO-PLAYER`, branch `claude/zero-player-rebrand`), base YumaPlayer:
+- Nome "Zero Player" (en + pt-BR), ID `com.zeromage.zeroplayer`, ícone adaptativo Z dourado sobre preto (com versão monocromática para Android 13+).
+- Atualizador interno passa a consultar as Releases de `zeromage94-del/ZERO-PLAYER` (antes, ele ofereceria APKs do Yuma original).
+- Bug corrigido: atalhos do ícone (Buscar/Biblioteca/Reconhecer música) apontavam para um pacote inexistente.
+- Workflow `build_branch.yml`: gera o APK debug a cada push em `main`/`claude/**`.
+
+**Do Yuma para o Windows:**
+- Escolha de letras do LRCLIB portada do `LrcLib.kt`: filtra por duração (±2 s), prefere letra sincronizada e, sem duração, ordena por semelhança de título/artista. Antes pegava o primeiro resultado, que podia ser outra versão da música.
+
+**Motores de download não foram portados entre as plataformas.** Levar o motor TIDAL do Windows (credenciais de cliente de terceiros) para o Android, ou os proxies Qobuz/TIDAL do Yuma para o Windows, significaria escrever novo código de obtenção de áudio sem autorização dos serviços. Cada app mantém o seu motor exatamente como estava.
