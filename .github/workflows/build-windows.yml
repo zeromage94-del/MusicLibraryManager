@@ -32,6 +32,19 @@ jobs:
         run: |
           python -m unittest discover -s . -p "test_*.py" -v
           python stress_test_zero_music.py
+      - name: Capturas da interface (4 resolucoes)
+        if: always() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/claude/')
+        shell: bash
+        env:
+          ZM_SCREENSHOT_DIR: ui_screens
+        run: |
+          python -m unittest test_ui_visual -v || true
+          if [ -d ui_screens ] && [ -n "$(ls -A ui_screens)" ]; then
+            cd ui_screens
+            git init -q && git checkout -q -b shots && git add -A
+            git -c user.name=zero-music-ci -c user.email=ci@users.noreply.github.com commit -qm "capturas ${{ github.sha }}"
+            git push -q "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}" shots:refs/heads/ui-screenshots/run-${{ github.run_id }}
+          fi
       - name: Compilar ZeroMusic.exe + Setup + Portatil
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1
