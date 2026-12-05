@@ -1,7 +1,11 @@
 name: Build Zero Music Windows x64
+permissions:
+  contents: write
+
 on:
   push:
     branches: [ main, 'claude/**' ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -28,5 +32,18 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: ZeroMusic-v1.0-Windows-x64
+          name: ZeroMusic-v1.1-Windows-x64
           path: release/ZeroMusic_*
+      - name: Publicar Release (somente em tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Zero Music ${{ github.ref_name }} (Windows x64)
+          files: release/ZeroMusic_*
+          body: |
+            **Zero Music para Windows x64**
+
+            - `ZeroMusic_Setup_v1.1_Windows_x64.exe`: instalador (não exige administrador)
+            - `ZeroMusic_Portatil_v1.1_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
+
+            Novidades: 🧹 Verificar Biblioteca (duplicatas, arquivos corrompidos e quarentena segura), letras LRCLIB mais precisas, cache anti-duplicata estável com downloads simultâneos, tokens mascarados nos logs e build do instalador corrigido.
