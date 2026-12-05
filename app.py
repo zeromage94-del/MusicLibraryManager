@@ -68,6 +68,7 @@ from audio_engine import (
     spectral_lossless_check,
     write_poweramp_m3u8,
 )
+from library_tools import analyze_library, quarantine_files, redact_secrets
 from playlist_api import can_submit_url
 from tidal_engine import (
     download_tidal_resource_native,
@@ -4199,12 +4200,17 @@ class MainWindow(QMainWindow):
         b_open = QPushButton('📂 Pasta')
         b_open.setObjectName('chip')
         b_open.clicked.connect(self._open_library_selected_folder)
+        b_health = QPushButton('🧹 Verificar Biblioteca')
+        b_health.setObjectName('chip')
+        b_health.setToolTip('Procura duplicatas (respeitando remix/live/acoustic), arquivos incompletos ou corrompidos '
+                            'e registros órfãos. Nada é apagado: os arquivos só são movidos para revisão se você confirmar.')
+        b_health.clicked.connect(self.run_library_health_check)
         self.lib_eq_combo = QComboBox()
         self.lib_eq_combo.setToolTip('Preset Equalizador Poweramp (FFmpeg lossless)')
         for eq_k, (eq_lbl, _af) in EQ_PRESETS.items():
             self.lib_eq_combo.addItem(f'🎛 EQ: {eq_lbl}', eq_k)
         self.lib_eq_combo.currentIndexChanged.connect(lambda _i: self._set_eq_preset(str(self.lib_eq_combo.currentData() or 'flat')))
-        for btn in (b_spec, b_comp, b_watch, b_send, b_m3u8, b_open):
+        for btn in (b_spec, b_comp, b_watch, b_send, b_m3u8, b_open, b_health):
             act_bar.addWidget(btn)
         act_bar.addWidget(self.lib_eq_combo)
         act_bar.addStretch()
@@ -5116,10 +5122,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP, str(exc))
 
     def _log(self, msg: str):
+        msg = redact_secrets(str(msg))
         if threading.current_thread() is not threading.main_thread():
-            self._log_queue.put(str(msg))
+            self._log_queue.put(msg)
             return
-        self.log.appendPlainText(str(msg))
+        self.log.appendPlainText(msg)
 
     def open_logs_folder(self):
         d = app_data()
@@ -5127,7 +5134,7 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
 
     def _enqueue_log(self, msg: str):
-        self._log_queue.put(str(msg))
+        self._log_queue.put(redact_secrets(str(msg)))
 
     def _drain_log_queue(self):
         if hasattr(self, 'log'):
@@ -5791,6 +5798,88 @@ class MainWindow(QMainWindow):
             log_perf('LIB_SCAN', folder=f'"{target.name}"', count=len(rows_data), cached=0, bg_ms=scan_ms, ui_ms=ui_ms)
 
         self._run_bg(task, done)
+
+    def run_library_health_check(self):
+        """Analisa a pasta da biblioteca em segundo plano e oferece quarentena segura (sem apagar)."""
+        folder_str = self.lib_folder_combo.currentData() if hasattr(self, 'lib_folder_combo') else str(self.base)
+        target = Path(folder_str or str(self.base))
+        if not target.is_dir():
+            QMessageBox.information(self, APP, 'A pasta da biblioteca ainda não existe.')
+            return
+        if getattr(self, '_lib_health_running', False):
+            return
+        self._lib_health_running = True
+        self.lib_summary.setText(f'Verificando a biblioteca em {target.name}...')
+        cache = getattr(self, 'download_cache', None)
+        cache_snapshot = dict(cache.data) if cache is not None else {}
+
+        def task():
+            t0 = time.perf_counter()
+            rep = analyze_library(target, cache_snapshot)
+            log_perf('LIB_HEALTH', folder=f'"{target.name}"', scanned=rep.scanned, dup_groups=len(rep.duplicates),
+                     problems=len(rep.problems), orphans=len(rep.orphan_cache_keys),
+                     ms=int((time.perf_counter() - t0) * 1000))
+            return rep
+
+        def done(rep, err):
+            self._lib_health_running = False
+            if err or rep is None:
+                self.lib_summary.setText(f'Falha ao verificar a biblioteca: {err}')
+                return
+            self._show_library_health_report(rep)
+
+        self._run_bg(task, done)
+
+    def _show_library_health_report(self, rep):
+        self.lib_summary.setText(rep.summary())
+        pruned = 0
+        cache = getattr(self, 'download_cache', None)
+        if rep.orphan_cache_keys and cache is not None:
+            try:
+                pruned = cache.prune_missing()
+            except Exception:
+                pruned = 0
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Saúde da Biblioteca')
+        dlg.resize(860, 560)
+        lay = QVBoxLayout(dlg)
+        head = QLabel(rep.summary() + (f'\n{pruned} registro(s) órfão(s) removido(s) do cache anti-duplicata.' if pruned else ''))
+        head.setWordWrap(True)
+        lay.addWidget(head)
+        txt = QPlainTextEdit()
+        txt.setReadOnly(True)
+        txt.setPlainText(rep.to_text())
+        lay.addWidget(txt, stretch=1)
+        movable = [x.path for g in rep.duplicates for x in g.extras] + [p for p, _ in rep.problems]
+        row = QHBoxLayout()
+        row.addStretch()
+        if movable:
+            mv = QPushButton(f'Mover {len(movable)} arquivo(s) para revisão')
+            mv.setObjectName('primary')
+
+            def do_move():
+                ans = QMessageBox.question(
+                    dlg, APP,
+                    f'Mover {len(movable)} arquivo(s) para a pasta "_Revisar (Zero Music)" dentro da biblioteca?\n\n'
+                    'Nada será apagado. Você pode conferir e excluir manualmente depois.')
+                if ans != QMessageBox.Yes:
+                    return
+                moved, failed = quarantine_files(movable, rep.root)
+                msg = f'{len(moved)} arquivo(s) movido(s) para revisão.'
+                if failed:
+                    msg += f'\n{len(failed)} não puderam ser movidos (em uso ou sem permissão).'
+                self._log('🧹 ' + msg.replace('\n', ' '))
+                QMessageBox.information(dlg, APP, msg)
+                mv.setEnabled(False)
+                self.scan_library(force=True)
+
+            mv.clicked.connect(do_move)
+            row.addWidget(mv)
+        close = QPushButton('Fechar')
+        close.clicked.connect(dlg.accept)
+        row.addWidget(close)
+        lay.addLayout(row)
+        dlg.exec()
 
     def _export_library_m3u8(self):
         if not self.scan_rows:
