@@ -22,7 +22,7 @@ RunPython -m unittest discover -s . -p "test_*.py" -q
 
 Write-Host '2/5 - Compilando ZeroMusic.exe (motor TIDAL + Web 100% embutido)'
 $tiddlExtra = @('--collect-all', 'click', '--collect-all', 'rich')
-& python -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec("typer") else 1)'
+& python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('typer') else 1)"
 if ($LASTEXITCODE -eq 0) { $tiddlExtra += @('--collect-all', 'typer') }
 
 RunPython -m PyInstaller --noconfirm --clean --onedir --windowed --name ZeroMusic `
@@ -48,8 +48,12 @@ if (Test-Path 'TERCEIROS.md') { Copy-Item 'TERCEIROS.md' (Join-Path $bin 'TERCEI
 RunPython collect_licenses.py
 
 Write-Host '4/5 - Verificacao do executavel congelado'
-& (Join-Path $bin 'ZeroMusic.exe') --build-check
-if ($LASTEXITCODE -ne 0) { throw 'ZeroMusic.exe --build-check falhou' }
+# ZeroMusic.exe e --windowed: o operador & nao espera o processo terminar (e $LASTEXITCODE fica velho).
+# Sem esperar, o ZIP portatil era montado com o EXE ainda aberto -> arquivos travados e build quebrado.
+$chk = Start-Process -FilePath (Join-Path $bin 'ZeroMusic.exe') -ArgumentList '--build-check' -Wait -PassThru -WindowStyle Hidden
+if ($chk.ExitCode -ne 0) { throw "ZeroMusic.exe --build-check falhou (exit=$($chk.ExitCode))" }
+Get-Process -Name ZeroMusic -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+Write-Host 'Build-check OK'
 
 Write-Host '5/5 - Gerando ZIP Portatil + Instalador Setup v1.0'
 Get-ChildItem release/MusicLibraryManager_* -ErrorAction SilentlyContinue | Remove-Item -Force
