@@ -44,6 +44,11 @@ def log_perf(event: str, **fields) -> None:
         lp.parent.mkdir(parents=True, exist_ok=True)
         extras = ' '.join(f'{k}={v}' for k, v in fields.items() if v != '' and v is not None)
         line = f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}] {event}' + (f' | {extras}' if extras else '') + '\n'
+        try:
+            from library_tools import redact_secrets
+            line = redact_secrets(line)
+        except Exception:
+            pass
         with _PERF_LOCK:
             if lp.is_file() and lp.stat().st_size > 524288:
                 try:
@@ -1134,30 +1139,46 @@ def parse_progress_line(line: str) -> dict:
 
 
 class DownloadCache:
-    """Lightweight anti-duplicate track/URL cache backed by JSON."""
+    """Lightweight anti-duplicate track/URL cache backed by JSON (thread-safe)."""
 
     def __init__(self, path: Path):
         self.path = path
         self.data: dict[str, str] = {}
+        self._lock = threading.RLock()
         self.load()
 
     def load(self) -> None:
-        if self.path.is_file():
-            try:
-                loaded = json.loads(self.path.read_text(encoding='utf-8'))
-                if isinstance(loaded, dict):
-                    self.data = {str(k): str(v) for k, v in loaded.items()}
-            except Exception:
-                self.data = {}
+        with self._lock:
+            if self.path.is_file():
+                try:
+                    loaded = json.loads(self.path.read_text(encoding='utf-8'))
+                    if isinstance(loaded, dict):
+                        self.data = {str(k): str(v) for k, v in loaded.items()}
+                except Exception:
+                    self.data = {}
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding='utf-8')
-        tmp.replace(self.path)
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # Temp único por thread: dois downloads simultâneos não disputam o mesmo .tmp
+            tmp = self.path.with_name(f'{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+            payload = json.dumps(self.data, indent=2, ensure_ascii=False)
+            tmp.write_text(payload, encoding='utf-8')
+            try:
+                tmp.replace(self.path)
+            except OSError:
+                # Windows pode bloquear o replace por antivírus/indexador; tenta escrever direto
+                try:
+                    self.path.write_text(payload, encoding='utf-8')
+                finally:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
 
     def has_valid(self, key: str) -> Path | None:
-        p_str = self.data.get(key)
+        with self._lock:
+            p_str = self.data.get(key)
         if not p_str:
             return None
         p = Path(p_str)
@@ -1166,8 +1187,19 @@ class DownloadCache:
         return None
 
     def put(self, key: str, filepath: Path) -> None:
-        self.data[key] = str(filepath)
-        self.save()
+        with self._lock:
+            self.data[key] = str(filepath)
+            self.save()
+
+    def prune_missing(self) -> int:
+        """Remove registros órfãos (arquivo apagado/movido). Retorna quantos saíram."""
+        with self._lock:
+            dead = [k for k, v in self.data.items() if not Path(v).is_file()]
+            for k in dead:
+                self.data.pop(k, None)
+            if dead:
+                self.save()
+            return len(dead)
 
 
 def copy_folder_to_device(src_dir: Path, dest_dir: Path) -> tuple[int, int]:
@@ -1951,7 +1983,8 @@ def _fast_v1_track_search(query: str, tidal_token: str, country_code: str = "BR"
     return []
 
 
-def fetch_lyrics_online(title: str, artist: str, track_id: str = "", tidal_token: str = "", country_code: str = "BR") -> str:
+def fetch_lyrics_online(title: str, artist: str, track_id: str = "", tidal_token: str = "", country_code: str = "BR",
+                        duration_s: int = 0) -> str:
     """Fetch synced or plain lyrics from TIDAL v1 first (zero cooldown sleep), falling back to LRCLIB."""
     cc = (country_code or "BR").strip().upper()
     tid = str(track_id or "").strip()
@@ -1993,12 +2026,10 @@ def fetch_lyrics_online(title: str, artist: str, track_id: str = "", tidal_token
                     continue
                 data = rl.json()
                 rows = [data] if isinstance(data, dict) else (data if isinstance(data, list) else [])
-                for row in rows[:5]:
-                    if not isinstance(row, dict):
-                        continue
-                    txt = str(row.get("syncedLyrics") or row.get("plainLyrics") or "").strip()
-                    if txt:
-                        return txt
+                from library_tools import pick_best_lrclib_lyrics
+                txt = pick_best_lrclib_lyrics(rows[:10], clean_title, clean_artist, int(duration_s or 0))
+                if txt:
+                    return txt
             except Exception:
                 continue
     return ""
