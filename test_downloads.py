@@ -1043,7 +1043,13 @@ class DownloadConfigAndCliTests(unittest.TestCase):
             try:
                 win.np_lyrics_view.set_lyrics(lrc)
                 win.np_lyrics_view.update_position(28000)
-                self.assertEqual(win.np_lyrics_view._active_idx, 1)
+                lv = win.np_lyrics_view
+                # A introdução instrumental (>= 5 s) vira uma linha '♪' antes do primeiro verso (lógica do YumaPlayer)
+                self.assertEqual(lv._labels[lv._active_idx].text(), 'Every day is a battle I face')
+                self.assertIn('#D4AF37', lv._labels[lv._active_idx].styleSheet())
+                lv.nudge_offset(-2000)  # atrasa a letra: volta ao verso anterior
+                self.assertEqual(lv._labels[lv._active_idx].text(), 'Well, I woke up')
+                lv.set_user_offset(0)
 
                 # Fullscreen Now Playing hides topbar & sidebar; leaving restores them
                 win._switch(mlm_app.TAB_NOW_PLAYING, record=True)

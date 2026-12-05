@@ -68,7 +68,8 @@ from audio_engine import (
     spectral_lossless_check,
     write_poweramp_m3u8,
 )
-from library_tools import analyze_library, quarantine_files, redact_secrets
+from library_tools import LibraryIndex, analyze_library, plan_downloads, quarantine_files, redact_secrets
+from lyrics_engine import LyricsCache, LyricsClock, active_index, format_offset, parse_lyrics, track_cache_key
 from playlist_api import can_submit_url
 from tidal_engine import (
     download_tidal_resource_native,
@@ -1200,74 +1201,168 @@ def clear_download_history(path: Path | None = None) -> None:
         target.unlink(missing_ok=True)
 
 
+# Identidade Black & Gold Glass (paleta oficial do Zero Music)
+C_BG = '#080808'
+C_BG2 = '#101010'
+C_CARD = '#171717'
+C_ELEV = '#202020'
+C_GOLD = '#D4AF37'
+C_GOLD_LIGHT = '#F5D76E'
+C_GOLD_DARK = '#8C6A18'
+C_TEXT = '#F2F0E8'
+C_TEXT2 = '#929292'
+C_GLASS_BORDER = 'rgba(255,255,255,0.08)'
+
 QSS = '''
-QWidget { background: #000000; color: #f4f4f5; font-family: "Segoe UI"; font-size: 12px; }
-QMainWindow, QWidget#shell { background: #000000; }
-QFrame#topbar { background: #000000; border: none; }
-QFrame#bottombar { background: #060608; border-top: 1px solid #16161b; }
-QFrame#sidebar { background: #050507; border-right: 1px solid #141418; border-radius: 0px; }
-QFrame#mainstage { background: #08080a; border: none; border-radius: 12px; }
-QFrame#card { background: #121216; border: 1px solid #1e1e26; border-radius: 10px; }
-QFrame#hero { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #0b1c22, stop:0.55 #102a34, stop:1 #080d12); border: 1px solid #18424f; border-radius: 12px; }
+QWidget { background: transparent; color: #F2F0E8; font-family: "Segoe UI Variable Text", "Segoe UI"; font-size: 12px; }
+QMainWindow, QDialog { background: #080808; }
+QWidget#shell { background: qradialgradient(cx:0.12, cy:0.0, radius:1.15, fx:0.12, fy:0.0, stop:0 #17130a, stop:0.38 #0b0a08, stop:1 #080808); }
+QFrame#topbar { background: transparent; border: none; }
+QFrame#bottombar { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(30,27,20,0.92), stop:1 rgba(12,12,12,0.96)); border: 1px solid rgba(255,255,255,0.08); border-top: 1px solid rgba(212,175,55,0.22); border-radius: 14px; }
+QFrame#sidebar { background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.08); border-radius: 14px; }
+QFrame#mainstage { background: rgba(16,16,16,0.72); border: 1px solid rgba(255,255,255,0.06); border-radius: 14px; }
+QFrame#card, QFrame#glasspill { background: rgba(23,23,23,0.78); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }
+QFrame#hero { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #1d1709, stop:0.55 #141109, stop:1 #0a0a0a); border: 1px solid rgba(212,175,55,0.28); border-radius: 14px; }
 QFrame#hero QLabel, QFrame#hero QLineEdit { background: transparent; }
-QFrame#hero QLineEdit { background: rgba(0, 0, 0, 0.45); border: 1px solid rgba(255,255,255,0.2); border-radius: 18px; padding: 9px 14px; color: #ffffff; }
+QFrame#hero QLineEdit { background: rgba(0, 0, 0, 0.45); border: 1px solid rgba(255,255,255,0.14); border-radius: 18px; padding: 9px 14px; color: #F2F0E8; }
 QLabel { background: transparent; }
-QLabel#headline { font-size: 22px; font-weight: 800; color: #ffffff; }
-QLabel#sub { font-size: 12px; color: #9496a1; }
-QLabel#pill { background: #0e242b; border: 1px solid #195666; border-radius: 14px; padding: 5px 12px; color: #00e5ff; font-weight: 700; }
-QLabel#pillwarn { background: #261e12; border: 1px solid #6b4f1d; border-radius: 14px; padding: 5px 12px; color: #f6c96e; font-weight: 600; }
-QPushButton { border-radius: 16px; border: 1px solid #26262f; background: #16161b; color: #f4f4f5; padding: 8px 14px; font-weight: 600; }
-QPushButton:hover { background: #22222a; border-color: #3a3a48; }
-QPushButton:pressed { background: #2c2c36; }
-QPushButton:disabled { color: #5c5c66; background: #101014; }
-QPushButton#primary { background: #ffffff; border: 1px solid #ffffff; color: #000000; font-weight: 800; }
-QPushButton#primary:hover { background: #00e5ff; border-color: #00e5ff; color: #000000; }
-QPushButton#chip { border-radius: 14px; border: 1px solid #24242c; background: #141419; color: #e4e4e7; padding: 6px 13px; font-size: 12px; font-weight: 600; }
-QPushButton#chip:hover { background: #22222a; border-color: #3a3a48; }
-QPushButton#chip:checked { background: #00e5ff; color: #000000; border-color: #00e5ff; }
-QPushButton#side { text-align: left; border: none; border-radius: 8px; background: transparent; padding: 10px 12px; color: #9ea0ab; font-weight: 600; font-size: 13px; }
-QPushButton#side:hover { background: #141419; color: #ffffff; }
-QPushButton#side:checked { background: #1b1b22; color: #00e5ff; font-weight: 700; }
-QPushButton#navcircle { border-radius: 16px; border: none; background: #15151a; color: #ffffff; min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px; padding: 0; font-size: 14px; font-weight: 700; }
-QPushButton#navcircle:hover { background: #25252e; }
-QPushButton#navcircle:disabled { color: #52525b; background: #0c0c10; }
-QFrame#navpill { background: #1a1a20; border: 1px solid #26262f; border-radius: 17px; min-height: 34px; max-height: 34px; }
+QLabel#headline { font-size: 24px; font-weight: 800; color: #F2F0E8; letter-spacing: 0.2px; }
+QLabel#sub { font-size: 12px; color: #929292; }
+QLabel#goldlabel { color: #D4AF37; font-weight: 700; }
+QLabel#brand { font-size: 17px; font-weight: 900; color: #F2F0E8; letter-spacing: 1.2px; }
+QLabel#sectionhdr { font-size: 10px; font-weight: 800; color: #8C6A18; letter-spacing: 1.4px; padding-left: 6px; margin-top: 10px; }
+QLabel#pill { background: rgba(212,175,55,0.10); border: 1px solid rgba(212,175,55,0.38); border-radius: 14px; padding: 5px 12px; color: #D4AF37; font-weight: 700; }
+QLabel#pillwarn { background: #261e12; border: 1px solid #6b4f1d; border-radius: 14px; padding: 5px 12px; color: #F5D76E; font-weight: 600; }
+QPushButton { border-radius: 16px; border: 1px solid rgba(255,255,255,0.10); background: rgba(32,32,32,0.85); color: #F2F0E8; padding: 8px 14px; font-weight: 600; }
+QPushButton:hover { background: rgba(48,44,34,0.95); border-color: rgba(212,175,55,0.45); }
+QPushButton:pressed { background: #2a2416; border-color: #D4AF37; padding-top: 9px; padding-bottom: 7px; }
+QPushButton:checked { background: rgba(212,175,55,0.16); border-color: #D4AF37; color: #F5D76E; }
+QPushButton:disabled { color: #5a5a5a; background: rgba(20,20,20,0.7); border-color: rgba(255,255,255,0.05); }
+QPushButton:focus { outline: none; }
+QPushButton[busy="true"] { color: #8C6A18; border-style: dashed; border-color: #8C6A18; }
+QPushButton#primary { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #F5D76E, stop:0.5 #D4AF37, stop:1 #B8932B); border: 1px solid #D4AF37; color: #0b0a08; font-weight: 800; }
+QPushButton#primary:hover { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #FBE59A, stop:1 #D4AF37); border-color: #F5D76E; }
+QPushButton#primary:pressed { background: #B8932B; border-color: #8C6A18; }
+QPushButton#primary:disabled { background: #3a3220; color: #7a6a40; border-color: #3a3220; }
+QPushButton#chip { border-radius: 14px; border: 1px solid rgba(255,255,255,0.09); background: rgba(28,28,28,0.85); color: #E6E3D8; padding: 6px 13px; font-size: 12px; font-weight: 600; }
+QPushButton#chip:hover { background: rgba(48,44,34,0.95); border-color: rgba(212,175,55,0.45); color: #F2F0E8; }
+QPushButton#chip:pressed { background: #2a2416; }
+QPushButton#chip:checked { background: #D4AF37; color: #0b0a08; border-color: #D4AF37; }
+QPushButton#chip:disabled { color: #5a5a5a; border-color: rgba(255,255,255,0.04); }
+QPushButton#side { text-align: left; border: none; border-radius: 10px; background: transparent; padding: 10px 12px; color: #929292; font-weight: 600; font-size: 13px; }
+QPushButton#navcircle { border-radius: 16px; border: 1px solid rgba(255,255,255,0.08); background: rgba(32,32,32,0.85); color: #F2F0E8; min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px; padding: 0; font-size: 14px; font-weight: 700; }
+QPushButton#navcircle:hover { background: rgba(48,44,34,0.95); border-color: rgba(212,175,55,0.5); }
+QPushButton#navcircle:disabled { color: #4a4a4a; background: rgba(16,16,16,0.7); }
+QFrame#navpill { background: rgba(32,32,32,0.85); border: 1px solid rgba(255,255,255,0.08); border-radius: 17px; min-height: 34px; max-height: 34px; }
 QPushButton#navpill_btn { border: none; background: transparent; border-radius: 15px; min-width: 34px; max-width: 34px; min-height: 30px; max-height: 30px; padding: 0; }
-QPushButton#navpill_btn:hover { background: rgba(255,255,255,0.09); }
+QPushButton#navpill_btn:hover { background: rgba(212,175,55,0.14); }
 QPushButton#navpill_btn:disabled { background: transparent; }
-QLineEdit#omnibar { background: #15151a; border: 1px solid #23232c; border-radius: 18px; padding: 8px 16px; color: #ffffff; font-size: 13px; }
-QLineEdit#omnibar:focus { border: 1px solid #00e5ff; background: #1b1b22; }
-QLabel#statvalue { color: #00e5ff; font-size: 20px; font-weight: 800; }
-QLabel#statlabel { color: #9496a1; font-size: 11px; }
-QScrollArea { border:none; background:transparent; }
+QLineEdit#omnibar { background: rgba(23,23,23,0.85); border: 1px solid rgba(255,255,255,0.09); border-radius: 18px; padding: 8px 16px; color: #F2F0E8; font-size: 13px; }
+QLineEdit#omnibar:focus { border: 1px solid #D4AF37; background: rgba(32,30,24,0.95); }
+QLabel#statvalue { color: #D4AF37; font-size: 20px; font-weight: 800; }
+QLabel#statlabel { color: #929292; font-size: 11px; }
+QScrollArea { border: none; background: transparent; }
+QScrollArea > QWidget > QWidget { background: transparent; }
+QScrollBar:vertical { background: transparent; width: 8px; margin: 4px 0; }
+QScrollBar::handle:vertical { background: rgba(255,255,255,0.12); border-radius: 4px; min-height: 32px; }
+QScrollBar::handle:vertical:hover { background: rgba(212,175,55,0.55); }
+QScrollBar:horizontal { background: transparent; height: 8px; margin: 0 4px; }
+QScrollBar::handle:horizontal { background: rgba(255,255,255,0.12); border-radius: 4px; min-width: 32px; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0px; height: 0px; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 QListWidget { background: transparent; border: none; outline: none; }
-QListWidget::item { border-radius: 8px; padding: 6px 8px; color: #d4d4d8; }
-QListWidget::item:hover { background: #16161c; }
-QListWidget::item:selected { background: #1b1b24; color: #00e5ff; font-weight: 700; }
-QTableWidget::item { border-bottom: 1px solid #141418; padding: 4px 6px; }
-QTableWidget::item:selected { background: #182329; color: #00e5ff; }
-QComboBox QAbstractItemView { background: #18181f; selection-background-color: #00e5ff; selection-color: #000000; }
-QLineEdit, QPlainTextEdit, QComboBox { background: #121216; border: 1px solid #24242d; border-radius: 8px; padding: 8px 10px; selection-background-color: #00e5ff; selection-color: #000000; color: #ffffff; }
-QPlainTextEdit { font-family: 'Consolas'; font-size: 11px; }
-QTableWidget { background: transparent; alternate-background-color: #0b0b0e; border: none; gridline-color: transparent; outline: none; }
-QHeaderView::section { background: transparent; padding: 8px 6px; border: none; border-bottom: 1px solid #1c1c24; font-weight: 700; color: #7e808c; font-size: 11px; text-transform: uppercase; }
-QProgressBar { background: #1f1f27; border: 0; border-radius: 3px; height: 4px; }
-QProgressBar::chunk { background: #00e5ff; border-radius: 3px; }
-QCheckBox { spacing: 9px; background: transparent; }
-QPushButton#player_icon { border: none; background: transparent; color: #a1a1aa; padding: 4px 6px; border-radius: 8px; }
-QPushButton#player_icon:hover { background: rgba(255,255,255,0.08); color: #ffffff; }
-QPushButton#player_icon:checked { color: #00e5ff; }
-QPushButton#player_play { border: none; background: transparent; color: #ffffff; padding: 2px 6px; border-radius: 14px; }
-QPushButton#player_play:hover { background: rgba(255,255,255,0.12); color: #00e5ff; }
+QListWidget::item { border-radius: 8px; padding: 6px 8px; color: #D9D6CC; }
+QListWidget::item:hover { background: rgba(255,255,255,0.05); }
+QListWidget::item:selected { background: rgba(212,175,55,0.14); color: #F5D76E; font-weight: 700; }
+QTableWidget::item { border-bottom: 1px solid rgba(255,255,255,0.05); padding: 4px 6px; }
+QTableWidget::item:hover { background: rgba(255,255,255,0.035); }
+QTableWidget::item:selected { background: rgba(212,175,55,0.14); color: #F5D76E; }
+QComboBox QAbstractItemView { background: #171717; border: 1px solid rgba(212,175,55,0.3); selection-background-color: #D4AF37; selection-color: #0b0a08; outline: none; }
+QLineEdit, QPlainTextEdit, QComboBox { background: rgba(23,23,23,0.85); border: 1px solid rgba(255,255,255,0.09); border-radius: 9px; padding: 8px 10px; selection-background-color: #D4AF37; selection-color: #0b0a08; color: #F2F0E8; }
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border: 1px solid rgba(212,175,55,0.7); }
+QComboBox:hover { border-color: rgba(212,175,55,0.45); }
+QComboBox::drop-down { border: none; width: 22px; }
+QPlainTextEdit { font-family: 'Cascadia Mono', 'Consolas'; font-size: 11px; }
+QTableWidget { background: transparent; alternate-background-color: rgba(255,255,255,0.018); border: none; gridline-color: transparent; outline: none; }
+QHeaderView { background: transparent; }
+QHeaderView::section { background: transparent; padding: 8px 6px; border: none; border-bottom: 1px solid rgba(212,175,55,0.18); font-weight: 700; color: #8C8A82; font-size: 11px; text-transform: uppercase; }
+QTableCornerButton::section { background: transparent; border: none; }
+QProgressBar { background: rgba(255,255,255,0.07); border: 0; border-radius: 3px; height: 4px; color: transparent; }
+QProgressBar::chunk { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #8C6A18, stop:1 #F5D76E); border-radius: 3px; }
+QCheckBox, QRadioButton { spacing: 9px; background: transparent; color: #E6E3D8; }
+QCheckBox::indicator { width: 16px; height: 16px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.22); background: rgba(23,23,23,0.9); }
+QCheckBox::indicator:hover { border-color: #D4AF37; }
+QCheckBox::indicator:checked { background: #D4AF37; border-color: #D4AF37; }
+QMenu { background: rgba(23,23,23,0.97); border: 1px solid rgba(212,175,55,0.25); border-radius: 10px; padding: 6px; }
+QMenu::item { padding: 6px 18px; border-radius: 6px; color: #F2F0E8; }
+QMenu::item:selected { background: rgba(212,175,55,0.18); color: #F5D76E; }
+QToolTip { background: #171717; color: #F2F0E8; border: 1px solid rgba(212,175,55,0.35); padding: 6px 8px; border-radius: 6px; }
+QMessageBox QLabel { color: #F2F0E8; }
+QSlider::groove:horizontal { background: rgba(255,255,255,0.16); height: 4px; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: #D4AF37; height: 4px; border-radius: 2px; }
+QSlider::handle:horizontal { background: #F2F0E8; width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; }
+QSlider::handle:horizontal:hover { background: #F5D76E; }
+QPushButton#player_icon { border: none; background: transparent; color: #a8a59c; padding: 4px 6px; border-radius: 8px; }
+QPushButton#player_icon:hover { background: rgba(212,175,55,0.12); color: #F2F0E8; }
+QPushButton#player_icon:checked { color: #D4AF37; background: rgba(212,175,55,0.10); }
+QPushButton#player_play { border: 1px solid rgba(212,175,55,0.45); background: rgba(212,175,55,0.10); color: #F2F0E8; padding: 2px 6px; border-radius: 19px; }
+QPushButton#player_play:hover { background: rgba(212,175,55,0.24); border-color: #D4AF37; }
+QPushButton#player_play:pressed { background: rgba(212,175,55,0.35); }
 QSlider#tidalseek { background: transparent; min-height: 16px; }
-QSlider#tidalseek::groove:horizontal { background: rgba(255,255,255,0.22); height: 3px; border-radius: 1px; }
-QSlider#tidalseek::sub-page:horizontal { background: #ffffff; height: 3px; border-radius: 1px; }
-QSlider#tidalseek::add-page:horizontal { background: rgba(255,255,255,0.22); height: 3px; border-radius: 1px; }
-QSlider#tidalseek::handle:horizontal { background: #ffffff; width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; }
-QPushButton#np_tab { border: none; background: transparent; color: rgba(255,255,255,0.72); font-size: 13px; font-weight: 700; padding: 6px 14px; border-radius: 16px; }
-QPushButton#np_tab:hover { color: #ffffff; background: rgba(255,255,255,0.10); }
-QPushButton#np_tab:checked { color: #ffffff; background: rgba(255,255,255,0.18); border: 1.5px solid rgba(255,255,255,0.78); }
+QSlider#tidalseek::groove:horizontal { background: rgba(255,255,255,0.16); height: 3px; border-radius: 1px; }
+QSlider#tidalseek::sub-page:horizontal { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #8C6A18, stop:1 #D4AF37); height: 3px; border-radius: 1px; }
+QSlider#tidalseek::add-page:horizontal { background: rgba(255,255,255,0.16); height: 3px; border-radius: 1px; }
+QSlider#tidalseek::handle:horizontal { background: #F2F0E8; width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; }
+QSlider#tidalseek::handle:horizontal:hover { background: #F5D76E; }
+QPushButton#np_tab { border: none; background: transparent; color: rgba(242,240,232,0.72); font-size: 13px; font-weight: 700; padding: 6px 14px; border-radius: 16px; }
+QPushButton#np_tab:hover { color: #F2F0E8; background: rgba(255,255,255,0.08); }
+QPushButton#np_tab:checked { color: #F5D76E; background: rgba(212,175,55,0.14); border: 1.5px solid rgba(212,175,55,0.75); }
 '''
+
+
+def _set_busy(btn, busy: bool, busy_text: str = '') -> None:
+    """Estado de carregamento padronizado para botões (texto + borda tracejada dourada + desabilitado)."""
+    if btn is None:
+        return
+    if busy:
+        if btn.property('idleText') is None:
+            btn.setProperty('idleText', btn.text())
+        if busy_text:
+            btn.setText('⏳ ' + busy_text)
+    elif btn.property('idleText') is not None:
+        btn.setText(str(btn.property('idleText')))
+        btn.setProperty('idleText', None)
+    btn.setProperty('busy', 'true' if busy else 'false')
+    btn.setEnabled(not busy)
+    btn.style().unpolish(btn)
+    btn.style().polish(btn)
+
+
+def _make_brand_mark(size: int = 30) -> QPixmap:
+    """Marca Zero Music: Z dourado sobre disco preto com aro dourado (vetorial, sem arquivo externo)."""
+    pix = QPixmap(size * 2, size * 2)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    s2 = size * 2
+    grad = QRadialGradient(QPointF(s2 * 0.35, s2 * 0.3), s2 * 0.75)
+    grad.setColorAt(0.0, QColor('#1d1709'))
+    grad.setColorAt(1.0, QColor('#050505'))
+    p.setBrush(grad)
+    p.setPen(QPen(QColor(212, 175, 55, 200), s2 * 0.045))
+    p.drawEllipse(QRectF(s2 * 0.04, s2 * 0.04, s2 * 0.92, s2 * 0.92))
+    gold = QLinearGradient(QPointF(0, s2 * 0.28), QPointF(0, s2 * 0.72))
+    gold.setColorAt(0.0, QColor('#F5D76E'))
+    gold.setColorAt(1.0, QColor('#B8932B'))
+    z = QPolygonF([QPointF(s2 * x, s2 * y) for x, y in (
+        (0.30, 0.29), (0.70, 0.29), (0.70, 0.37), (0.43, 0.63), (0.70, 0.63),
+        (0.70, 0.71), (0.30, 0.71), (0.30, 0.63), (0.57, 0.37), (0.30, 0.37))])
+    p.setPen(Qt.NoPen)
+    p.setBrush(gold)
+    p.drawPolygon(z)
+    p.end()
+    pix.setDevicePixelRatio(2.0)
+    return pix
 
 
 def _make_player_icon(kind: str, color: str = '#ffffff', size: int = 20) -> QIcon:
@@ -1429,8 +1524,23 @@ class _LyricLineLabel(QLabel):
 
 
 class SyncedLyricsView(QScrollArea):
-    """Borderless translucent lyrics viewer with smooth OutCubic scroll transition."""
+    """Letras sincronizadas Black & Gold, com o motor portado do YumaPlayer (lyrics_engine).
+
+    - linha ativa em dourado e centralizada, próximas em branco suave, já cantadas em cinza;
+    - relógio suave entre as atualizações do player (LyricsClock), sem saltos ao pausar/retomar;
+    - ajuste manual de sincronização (offset) e tag [offset:] do arquivo;
+    - rolagem manual do usuário pausa o autoscroll por alguns segundos;
+    - clique numa linha leva a música até ela.
+    """
     seekRequested = Signal(int)
+    offsetChanged = Signal(int)
+
+    _STYLE_PAST = 'font-size: 24px; font-weight: 700; color: rgba(146,146,146,0.55); background: transparent; padding: 2px 0;'
+    _STYLE_NEXT = 'font-size: 24px; font-weight: 700; color: rgba(242,240,232,0.78); background: transparent; padding: 2px 0;'
+    _STYLE_FAR = 'font-size: 24px; font-weight: 700; color: rgba(242,240,232,0.42); background: transparent; padding: 2px 0;'
+    _STYLE_ACTIVE = 'font-size: 29px; font-weight: 900; color: #D4AF37; background: transparent; padding: 4px 0;'
+    _STYLE_PLAIN = 'font-size: 21px; font-weight: 600; color: rgba(242,240,232,0.86); background: transparent; padding: 2px 0;'
+    USER_SCROLL_RESUME_MS = 6000
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1440,23 +1550,56 @@ class SyncedLyricsView(QScrollArea):
         self.setStyleSheet(
             'QScrollArea { background: transparent; border: none; }'
             'QScrollBar:vertical { background: transparent; width: 4px; margin: 12px 0; }'
-            'QScrollBar::handle:vertical { background: rgba(255,255,255,0.28); border-radius: 2px; min-height: 28px; }'
+            'QScrollBar::handle:vertical { background: rgba(212,175,55,0.35); border-radius: 2px; min-height: 28px; }'
             'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }'
         )
         self._container = QWidget()
         self._container.setStyleSheet('background: transparent;')
         self._vbox = QVBoxLayout(self._container)
         self._vbox.setContentsMargins(12, 32, 24, 100)
-        self._vbox.setSpacing(14)
+        self._vbox.setSpacing(16)
         self.setWidget(self._container)
+        self._lyrics = None
         self._lines: list[tuple[int, str]] = []
+        self._times: list[int] = []
         self._labels: list[_LyricLineLabel] = []
         self._active_idx: int = -1
+        self._user_offset_ms = 0
+        self._file_offset_ms = 0
+        self._user_scroll_until = 0.0
+        self._clock = LyricsClock()
         self._scroll_anim = QPropertyAnimation(self.verticalScrollBar(), b'value', self)
-        self._scroll_anim.setDuration(260)
+        self._scroll_anim.setDuration(420)
         self._scroll_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._tick = QTimer(self)
+        self._tick.setInterval(33)
+        self._tick.timeout.connect(self._on_tick)
 
-    def set_lyrics(self, raw_text: str):
+    # --- API -----------------------------------------------------------------
+    @property
+    def user_offset_ms(self) -> int:
+        return self._user_offset_ms
+
+    def set_user_offset(self, offset_ms: int):
+        self._user_offset_ms = int(offset_ms)
+        self._refresh_active(self._clock.position(), force=True)
+        self.offsetChanged.emit(self._user_offset_ms)
+
+    def nudge_offset(self, delta_ms: int):
+        self.set_user_offset(self._user_offset_ms + int(delta_ms))
+
+    def is_synced(self) -> bool:
+        return bool(self._lyrics and self._lyrics.synced)
+
+    def set_playing(self, playing: bool, pos_ms: int | None = None):
+        self._clock.set_playing(playing, pos_ms)
+        if playing and self.is_synced() and self.isVisible():
+            self._tick.start()
+        else:
+            self._tick.stop()
+            self._refresh_active(self._clock.position())
+
+    def set_lyrics(self, raw_text: str, user_offset_ms: int = 0):
         self._scroll_anim.stop()
         while self._vbox.count():
             item = self._vbox.takeAt(0)
@@ -1465,57 +1608,99 @@ class SyncedLyricsView(QScrollArea):
                 w.deleteLater()
         self._labels.clear()
         self._active_idx = -1
-        self._lines = parse_lrc_lyrics(raw_text)
+        self._user_offset_ms = int(user_offset_ms)
+        self._lyrics = parse_lyrics(raw_text)
+        self._file_offset_ms = self._lyrics.offset_ms
+        self._lines = [(ln.time_ms, ln.text) for ln in self._lyrics.lines]
+        self._times = [t for t, _ in self._lines]
         if not self._lines:
-            lbl = QLabel('Letra não disponível para esta faixa.')
-            lbl.setStyleSheet('font-size: 20px; font-weight: 700; color: rgba(255,255,255,0.55); background: transparent;')
+            lbl = QLabel(raw_text.strip() if raw_text and len(raw_text.strip()) < 80 else 'Letra não disponível para esta faixa.')
+            lbl.setStyleSheet('font-size: 20px; font-weight: 700; color: rgba(146,146,146,0.85); background: transparent;')
             lbl.setWordWrap(True)
             self._vbox.addWidget(lbl)
             self._vbox.addStretch()
+            self._tick.stop()
             return
+        synced = self._lyrics.synced
         for ts_ms, txt in self._lines:
             lbl = _LyricLineLabel(txt)
             lbl.setWordWrap(True)
             lbl.setCursor(Qt.PointingHandCursor if ts_ms >= 0 else Qt.ArrowCursor)
-            lbl.setStyleSheet('font-size: 23px; font-weight: 700; color: rgba(255,255,255,0.48); background: transparent; padding: 2px 0;')
+            lbl.setStyleSheet(self._STYLE_FAR if synced else self._STYLE_PLAIN)
             if ts_ms >= 0:
-                lbl.clicked.connect(lambda t=ts_ms: self.seekRequested.emit(t))
+                lbl.clicked.connect(lambda t=ts_ms: self._on_line_clicked(t))
             self._vbox.addWidget(lbl)
             self._labels.append(lbl)
+        if synced:
+            self._vbox.addSpacing(max(120, self.viewport().height() // 2))
         self._vbox.addStretch()
         self.verticalScrollBar().setValue(0)
+        if synced and self._clock.playing and self.isVisible():
+            self._tick.start()
 
     def update_position(self, pos_ms: int):
-        if not self._lines or self._lines[0][0] < 0 or not self._labels:
+        """Posição real do player (chamado a cada positionChanged)."""
+        smoothed = self._clock.update(pos_ms)
+        self._refresh_active(smoothed)
+
+    # --- interno ---------------------------------------------------------------
+    def _on_line_clicked(self, ts_ms: int):
+        self._user_scroll_until = 0.0
+        target = max(0, ts_ms - self._user_offset_ms - self._file_offset_ms)
+        self._clock.reset(target)
+        self.seekRequested.emit(target)
+
+    def _on_tick(self):
+        if not self.isVisible():
+            self._tick.stop()
             return
-        new_idx = -1
-        for i, (ts, _txt) in enumerate(self._lines):
-            if ts <= pos_ms + 250:
-                new_idx = i
-            else:
-                break
-        if new_idx == self._active_idx:
+        self._refresh_active(self._clock.position())
+
+    def wheelEvent(self, event):
+        self._user_scroll_until = time.monotonic() + self.USER_SCROLL_RESUME_MS / 1000
+        self._scroll_anim.stop()
+        super().wheelEvent(event)
+
+    def hideEvent(self, event):
+        self._tick.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._clock.playing and self.is_synced():
+            self._tick.start()
+
+    def _refresh_active(self, pos_ms: int, force: bool = False):
+        if not self._lines or not self._labels or self._times[0] < 0:
             return
-        if 0 <= self._active_idx < len(self._labels):
-            self._labels[self._active_idx].setStyleSheet(
-                'font-size: 23px; font-weight: 700; color: rgba(255,255,255,0.48); background: transparent; padding: 2px 0;'
-            )
+        new_idx = active_index(self._times, pos_ms, self._user_offset_ms, self._file_offset_ms)
+        if new_idx == self._active_idx and not force:
+            return
         self._active_idx = new_idx
-        if 0 <= new_idx < len(self._labels):
-            act_l = self._labels[new_idx]
-            act_l.setStyleSheet(
-                'font-size: 27px; font-weight: 900; color: #ffffff; background: transparent; padding: 4px 0;'
-            )
-            vp_h = max(1, self.viewport().height())
-            target_y = max(0, act_l.y() - int(vp_h * 0.36))
-            sb = self.verticalScrollBar()
-            if abs(sb.value() - target_y) > 6:
-                self._scroll_anim.stop()
-                self._scroll_anim.setStartValue(sb.value())
-                self._scroll_anim.setEndValue(target_y)
-                self._scroll_anim.start()
+        for i, lbl in enumerate(self._labels):
+            if i == new_idx:
+                st = self._STYLE_ACTIVE
+            elif i < new_idx:
+                st = self._STYLE_PAST
+            elif i <= new_idx + 2:
+                st = self._STYLE_NEXT
             else:
-                sb.setValue(target_y)
+                st = self._STYLE_FAR
+            if lbl.styleSheet() != st:
+                lbl.setStyleSheet(st)
+        if time.monotonic() < self._user_scroll_until:
+            return
+        anchor = self._labels[new_idx] if 0 <= new_idx < len(self._labels) else self._labels[0]
+        vp_h = max(1, self.viewport().height())
+        target_y = max(0, anchor.y() + anchor.height() // 2 - int(vp_h * 0.45))
+        sb = self.verticalScrollBar()
+        if abs(sb.value() - target_y) > 6:
+            self._scroll_anim.stop()
+            self._scroll_anim.setStartValue(sb.value())
+            self._scroll_anim.setEndValue(target_y)
+            self._scroll_anim.start()
+        else:
+            sb.setValue(target_y)
 
 
 class PowerampWaveformBar(QWidget):
@@ -1613,7 +1798,7 @@ class PowerampWaveformBar(QWidget):
         bar_w = max(2.0, slot * 0.58)
         frac = (self._pos / float(self._dur)) if self._dur > 0 else 0.0
         head_idx = int(frac * n) if self._dur > 0 else -1
-        played_col = QColor('#00e5ff')
+        played_col = QColor('#D4AF37')
         idle_col = QColor('#2c2c36')
         for idx, val in enumerate(self._bars):
             dist_head = abs(idx - head_idx)
@@ -1695,19 +1880,19 @@ class AnimatedNavButton(QPushButton):
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         if self._active_t > 0.01 or self._hover_t > 0.01:
             bg_alpha = int(min(44, 16 * self._hover_t + 30 * self._active_t))
-            fill_col = QColor(0, 229, 255, bg_alpha) if self._active_t > 0.1 else QColor(255, 255, 255, int(18 * self._hover_t))
+            fill_col = QColor(212, 175, 55, bg_alpha) if self._active_t > 0.1 else QColor(255, 255, 255, int(18 * self._hover_t))
             p.setPen(Qt.NoPen)
             p.setBrush(fill_col)
             p.drawRoundedRect(r, 8.0, 8.0)
         if self._active_t > 0.02:
             bar_h = max(6.0, (r.height() - 12.0) * self._active_t)
             bar_y = r.center().y() - bar_h * 0.5
-            bar_col = QColor(0, 229, 255, int(255 * min(1.0, self._active_t)))
+            bar_col = QColor(212, 175, 55, int(255 * min(1.0, self._active_t)))
             p.setPen(Qt.NoPen)
             p.setBrush(bar_col)
             p.drawRoundedRect(QRectF(2.5, bar_y, 3.2, bar_h), 1.6, 1.6)
-        txt_col = QColor('#00e5ff') if self._active_t > 0.5 else (
-            QColor('#ffffff') if self._hover_t > 0.35 else QColor('#9ea0ab')
+        txt_col = QColor('#D4AF37') if self._active_t > 0.5 else (
+            QColor('#ffffff') if self._hover_t > 0.35 else QColor('#929292')
         )
         font = self.font()
         font.setBold(self._active_t > 0.5)
@@ -1720,7 +1905,7 @@ class AnimatedNavButton(QPushButton):
 class PulsingStatusDot(QWidget):
     """Animated glowing indicator inspired by AMDNR live activity status dot."""
 
-    def __init__(self, color_hex: str = '#00e5ff', size: int = 12, parent=None):
+    def __init__(self, color_hex: str = '#D4AF37', size: int = 12, parent=None):
         super().__init__(parent)
         self._color = QColor(color_hex)
         self._phase = 1.0
@@ -1869,11 +2054,11 @@ class AnimatedMixCard(QFrame):
         self.cover_lbl = QLabel('♫')
         self.cover_lbl.setFixedSize(142, 92)
         self.cover_lbl.setAlignment(Qt.AlignCenter)
-        self.cover_lbl.setStyleSheet('background:#13151d; border-radius:8px; color:#00e5ff; font-size:26px;')
+        self.cover_lbl.setStyleSheet('background:#13151d; border-radius:8px; color:#D4AF37; font-size:26px;')
         vl.addWidget(self.cover_lbl)
 
         self.title_lbl = QLabel(str(self.item_data.get('title') or 'Mix TIDAL')[:22])
-        self.title_lbl.setStyleSheet('font-size:12px; font-weight:800; color:#f4f4f5; background:transparent;')
+        self.title_lbl.setStyleSheet('font-size:12px; font-weight:800; color:#F2F0E8; background:transparent;')
         vl.addWidget(self.title_lbl)
 
         cnt = self.item_data.get('tracks_count') or ''
@@ -1890,9 +2075,9 @@ class AnimatedMixCard(QFrame):
         self.b_play = QPushButton('▶ Tocar')
         self.b_play.setFixedHeight(24)
         self.b_play.setStyleSheet(
-            'QPushButton { background:#00e5ff; color:#000000; border:none; border-radius:6px; '
+            'QPushButton { background:#D4AF37; color:#000000; border:none; border-radius:6px; '
             'font-size:11px; font-weight:800; padding:2px 8px; }'
-            'QPushButton:hover { background:#5ef2ff; }'
+            'QPushButton:hover { background:#F5D76E; }'
         )
         self.b_play.clicked.connect(lambda: self.playRequested.emit(self.item_data))
         self.b_dl = QPushButton('⬇')
@@ -1972,7 +2157,7 @@ class AnimatedMixCard(QFrame):
 class _HoverGlowFilter(QObject):
     """Attach smooth DropShadow glow intensification on CTA buttons (like AMDNR primary triggers)."""
 
-    def __init__(self, btn: QPushButton, color_hex: str = '#00e5ff'):
+    def __init__(self, btn: QPushButton, color_hex: str = '#D4AF37'):
         super().__init__(btn)
         self._btn = btn
         self._base_color = QColor(color_hex)
@@ -2017,7 +2202,7 @@ class _HoverGlowFilter(QObject):
         return False
 
 
-def _attach_hover_glow(btn: QPushButton, color_hex: str = '#00e5ff') -> None:
+def _attach_hover_glow(btn: QPushButton, color_hex: str = '#D4AF37') -> None:
     if QApplication.platformName() == 'offscreen':
         return
     btn._glow_filter = _HoverGlowFilter(btn, color_hex=color_hex)
@@ -2673,7 +2858,7 @@ class SimilarTracksDialog(QDialog):
         layout.setSpacing(10)
 
         hdr = QLabel('✨ Achei artistas e faixas parecidas que talvez você goste — posso adicionar ao download?')
-        hdr.setStyleSheet('font-size:15px; font-weight:800; color:#00e5ff;')
+        hdr.setStyleSheet('font-size:15px; font-weight:800; color:#D4AF37;')
         hdr.setWordWrap(True)
         layout.addWidget(hdr)
 
@@ -3286,6 +3471,16 @@ class MainWindow(QMainWindow):
         self._progress_queue: queue.SimpleQueue[tuple[int, dict]] = queue.SimpleQueue()
         self._done_queue: queue.SimpleQueue[tuple[int, dict]] = queue.SimpleQueue()
         self.download_cache = DownloadCache(app_data() / 'download_cache.json')
+        self.lyrics_cache = LyricsCache(app_data() / 'lyrics_cache')
+        self.library_index = LibraryIndex()
+        self._lib_view = 'songs'
+        self._lib_group_filter: tuple[str, str] = ('', '')
+        try:
+            self._favorites: set[str] = set(json.loads(str(self.settings.value('favorites', '[]')) or '[]'))
+        except (TypeError, ValueError):
+            self._favorites = set()
+        self._lib_index_running = False
+        self._lyrics_key = ''
         self.last_download_dir: Path | None = None
         self.nav_history: list[int] = [TAB_DOWNLOADS]
         self.nav_pos: int = 0
@@ -3413,7 +3608,7 @@ class MainWindow(QMainWindow):
         omni_dl = QPushButton('⬇ Ir / Baixar')
         omni_dl.setObjectName('primary')
         omni_dl.clicked.connect(self.download_from_omnibar)
-        _attach_hover_glow(omni_dl, '#00e5ff')
+        _attach_hover_glow(omni_dl, '#D4AF37')
         tb.addWidget(omni_dl)
 
         quick_folder_btn = QPushButton('📁 Pasta')
@@ -3446,44 +3641,67 @@ class MainWindow(QMainWindow):
         # Left sidebar
         aside = QFrame()
         aside.setObjectName('sidebar')
-        aside.setFixedWidth(232)
+        aside.setFixedWidth(236)
         self._sidebar_frame = aside
         side = QVBoxLayout(aside)
         side.setContentsMargins(10, 12, 10, 12)
         side.setSpacing(6)
 
         lib_head = QHBoxLayout()
-        title = QLabel('♦ TIDAL Hi-Fi')
-        title.setStyleSheet('font-size:16px; font-weight:900; color:#ffffff; letter-spacing:0.6px;')
+        lib_head.setContentsMargins(4, 2, 2, 6)
+        brand_mark = QLabel()
+        brand_mark.setFixedSize(30, 30)
+        brand_mark.setPixmap(_make_brand_mark(30))
+        lib_head.addWidget(brand_mark)
+        title = QLabel('ZERO MUSIC')
+        title.setObjectName('brand')
         lib_head.addWidget(title)
         lib_head.addStretch()
-        tok_small = QPushButton('+ Token')
+        tok_small = QPushButton('+ TIDAL')
         tok_small.setObjectName('chip')
+        tok_small.setToolTip('Conectar ou renovar o login do TIDAL')
         tok_small.clicked.connect(self.tidal_login)
         lib_head.addWidget(tok_small)
         side.addLayout(lib_head)
 
         self.nav_buttons: list[QPushButton] = []
         self.nav_indices: list[int] = []
-        nav_items = [
-            ('🌐  Explorar TIDAL', TAB_EXPLORE),
-            ('⬇  Baixar && Fila', TAB_DOWNLOADS),
-            ('♫  Músicas (Poweramp)', TAB_LIBRARY),
-            ('🕒  Histórico', TAB_HISTORY),
-            ('⚙  Configurações', TAB_SETTINGS),
+        self.nav_views: list[str | None] = []
+        nav_sections = [
+            ('', [('⌂  Início', TAB_EXPLORE, None)]),
+            ('BIBLIOTECA', [
+                ('♫  Músicas', TAB_LIBRARY, 'songs'),
+                ('♪  Artistas', TAB_LIBRARY, 'artists'),
+                ('◉  Álbuns', TAB_LIBRARY, 'albums'),
+                ('♥  Favoritos', TAB_LIBRARY, 'favorites'),
+            ]),
+            ('DOWNLOADS', [
+                ('⬇  Baixar && Fila', TAB_DOWNLOADS, None),
+                ('🕒  Histórico', TAB_HISTORY, None),
+            ]),
+            ('', [('⚙  Configurações', TAB_SETTINGS, None)]),
         ]
-        for label, tab_idx in nav_items:
-            b = AnimatedNavButton(label)
-            b.setObjectName('side')
-            b.setCheckable(True)
-            b.clicked.connect(lambda _=False, idx=tab_idx: self._switch(idx))
-            side.addWidget(b)
-            self.nav_buttons.append(b)
-            self.nav_indices.append(tab_idx)
+        for sec_title, items in nav_sections:
+            if sec_title:
+                hdr = QLabel(sec_title)
+                hdr.setObjectName('sectionhdr')
+                side.addWidget(hdr)
+            for label, tab_idx, view in items:
+                b = AnimatedNavButton(label)
+                b.setObjectName('side')
+                b.setCheckable(True)
+                if view:
+                    b.clicked.connect(lambda _=False, v=view: self._open_library_view(v))
+                else:
+                    b.clicked.connect(lambda _=False, idx=tab_idx: self._switch(idx))
+                side.addWidget(b)
+                self.nav_buttons.append(b)
+                self.nav_indices.append(tab_idx)
+                self.nav_views.append(view)
 
         pl_row = QHBoxLayout()
-        pl_hdr = QLabel('TODAS AS PLAYLISTS')
-        pl_hdr.setStyleSheet('font-size:10px; font-weight:800; color:#71717a; margin-top:8px; padding-left:4px;')
+        pl_hdr = QLabel('PLAYLISTS TIDAL')
+        pl_hdr.setObjectName('sectionhdr')
         pl_row.addWidget(pl_hdr)
         pl_row.addStretch()
         pl_ref = QPushButton('↻')
@@ -3548,7 +3766,7 @@ class MainWindow(QMainWindow):
         self.bottom_art_thumb.setCursor(Qt.PointingHandCursor)
         self.bottom_art_thumb.setToolTip('Abrir / Fechar Player em Tela Cheia com Letras')
         self.bottom_art_thumb.mousePressEvent = lambda _e: self._toggle_now_playing_fullscreen()
-        self.bottom_art_thumb.setStyleSheet('background:#141418; border:1px solid #24242d; border-radius:6px; color:#00e5ff; font-size:20px;')
+        self.bottom_art_thumb.setStyleSheet('background:#141418; border:1px solid #24242d; border-radius:6px; color:#D4AF37; font-size:20px;')
         bb.addWidget(self.bottom_art_thumb)
 
         bl = QVBoxLayout()
@@ -3583,7 +3801,7 @@ class MainWindow(QMainWindow):
         self.bottom_shuffle_btn.setObjectName('player_icon')
         self.bottom_shuffle_btn.setCheckable(True)
         self.bottom_shuffle_btn.setFixedSize(30, 30)
-        self.bottom_shuffle_btn.setIcon(_make_player_icon('shuffle', '#9ea0ab', 18))
+        self.bottom_shuffle_btn.setIcon(_make_player_icon('shuffle', '#929292', 18))
         self.bottom_shuffle_btn.setIconSize(QSize(18, 18))
         self.bottom_shuffle_btn.setToolTip('Modo Aleatório')
         self.bottom_shuffle_btn.toggled.connect(self._set_shuffle_mode)
@@ -3617,7 +3835,7 @@ class MainWindow(QMainWindow):
         self.bottom_repeat_btn.setCheckable(True)
         self.bottom_repeat_btn.setChecked(True)
         self.bottom_repeat_btn.setFixedSize(30, 30)
-        self.bottom_repeat_btn.setIcon(_make_player_icon('repeat', '#00e5ff', 18))
+        self.bottom_repeat_btn.setIcon(_make_player_icon('repeat', '#D4AF37', 18))
         self.bottom_repeat_btn.setIconSize(QSize(18, 18))
         self.bottom_repeat_btn.setToolTip('Reprodução contínua')
         self.bottom_repeat_btn.toggled.connect(self._set_repeat_mode)
@@ -3657,7 +3875,7 @@ class MainWindow(QMainWindow):
         bq_l = QHBoxLayout(self.bottom_queue_box)
         bq_l.setContentsMargins(0, 0, 0, 0)
         bq_l.setSpacing(6)
-        self.bottom_status_dot = PulsingStatusDot('#00e5ff', 10)
+        self.bottom_status_dot = PulsingStatusDot('#D4AF37', 10)
         self.bottom_speed_pill = QLabel(f'{DEFAULT_THREADS} conexões')
         self.bottom_speed_pill.setObjectName('sub')
         self.bottom_progress = QProgressBar()
@@ -3701,13 +3919,27 @@ class MainWindow(QMainWindow):
         self.bottom_vol_slider = QSlider(Qt.Horizontal)
         self.bottom_vol_slider.setObjectName('tidalseek')
         self.bottom_vol_slider.setRange(0, 100)
-        self.bottom_vol_slider.setValue(85)
-        self.bottom_vol_slider.setFixedWidth(70)
-        self.bottom_vol_slider.valueChanged.connect(lambda v: self.audio_output.setVolume(v / 100.0))
+        try:
+            saved_vol = int(self.settings.value('volume', 85))
+        except (TypeError, ValueError):
+            saved_vol = 85
+        self.bottom_vol_slider.setValue(max(0, min(100, saved_vol)))
+        self.audio_output.setVolume(self.bottom_vol_slider.value() / 100.0)
+        self.bottom_vol_slider.setFixedWidth(84)
+        self.bottom_vol_slider.setToolTip('Volume')
+        self.bottom_vol_slider.valueChanged.connect(lambda v: (self.audio_output.setVolume(v / 100.0), self.settings.setValue('volume', int(v))))
         self.bottom_quality_pill = QLabel('Hi-Fi Ready')
         self.bottom_quality_pill.setObjectName('pill')
         self.bottom_quality_pill.setFixedHeight(28)
         self.bottom_quality_pill.setAlignment(Qt.AlignCenter)
+        self.bottom_fav_btn = QPushButton('♡')
+        self.bottom_fav_btn.setObjectName('player_icon')
+        self.bottom_fav_btn.setCheckable(True)
+        self.bottom_fav_btn.setFixedSize(30, 30)
+        self.bottom_fav_btn.setStyleSheet('font-size:17px;')
+        self.bottom_fav_btn.setToolTip('Favoritar a música atual (arquivos locais)')
+        self.bottom_fav_btn.clicked.connect(self._toggle_current_favorite)
+        br.addWidget(self.bottom_fav_btn)
         br.addWidget(b_np_lyr)
         br.addWidget(b_np)
         br.addWidget(vol_lbl)
@@ -3812,8 +4044,9 @@ class MainWindow(QMainWindow):
             return
         changed = (self.stack.currentIndex() != idx)
         self.stack.setCurrentIndex(idx)
-        for btn, tab_idx in zip(self.nav_buttons, self.nav_indices):
-            btn.setChecked(tab_idx == idx)
+        cur_view = getattr(self, '_lib_view', 'songs')
+        for btn, tab_idx, view in zip(self.nav_buttons, self.nav_indices, getattr(self, 'nav_views', [None] * len(self.nav_buttons))):
+            btn.setChecked(tab_idx == idx and (view is None or view == cur_view))
         is_np = (idx == TAB_NOW_PLAYING)
         if getattr(self, '_last_is_np', None) != is_np:
             self._last_is_np = is_np
@@ -4205,6 +4438,7 @@ class MainWindow(QMainWindow):
         b_health.setToolTip('Procura duplicatas (respeitando remix/live/acoustic), arquivos incompletos ou corrompidos '
                             'e registros órfãos. Nada é apagado: os arquivos só são movidos para revisão se você confirmar.')
         b_health.clicked.connect(self.run_library_health_check)
+        self.lib_health_btn = b_health
         self.lib_eq_combo = QComboBox()
         self.lib_eq_combo.setToolTip('Preset Equalizador Poweramp (FFmpeg lossless)')
         for eq_k, (eq_lbl, _af) in EQ_PRESETS.items():
@@ -4219,7 +4453,7 @@ class MainWindow(QMainWindow):
         self.lib_art_banner = QFrame()
         self.lib_art_banner.setObjectName('card')
         self.lib_art_banner.setFixedHeight(108)
-        self.lib_art_banner.setStyleSheet('QFrame#card { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #112a30, stop:1 #0b0b0f); border:1px solid #1e3f47; border-radius:12px; }')
+        self.lib_art_banner.setStyleSheet('QFrame#card { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #1c170b, stop:1 #0b0b0f); border:1px solid #3a2f12; border-radius:12px; }')
         bl = QHBoxLayout(self.lib_art_banner)
         bl.setContentsMargins(12, 10, 14, 10)
         bl.setSpacing(14)
@@ -4229,7 +4463,7 @@ class MainWindow(QMainWindow):
         self.lib_banner_cover.setAlignment(Qt.AlignCenter)
         self.lib_banner_cover.setCursor(Qt.PointingHandCursor)
         self.lib_banner_cover.mousePressEvent = lambda _e: self._open_now_playing_mode('lyrics')
-        self.lib_banner_cover.setStyleSheet('background:#141419; border:1px solid #262630; border-radius:8px; color:#00e5ff; font-size:28px;')
+        self.lib_banner_cover.setStyleSheet('background:#141419; border:1px solid #262630; border-radius:8px; color:#D4AF37; font-size:28px;')
         bl.addWidget(self.lib_banner_cover)
         bt = QVBoxLayout()
         bt.setSpacing(4)
@@ -4246,7 +4480,7 @@ class MainWindow(QMainWindow):
         bl.addLayout(bt, stretch=1)
         b_full = QPushButton('⛶ Tela Cheia')
         b_full.setObjectName('primary')
-        _attach_hover_glow(b_full, '#00e5ff')
+        _attach_hover_glow(b_full, '#D4AF37')
         b_full.clicked.connect(lambda: self._open_now_playing_mode('lyrics'))
         bl.addWidget(b_full)
         layout.addWidget(self.lib_art_banner)
@@ -4254,6 +4488,41 @@ class MainWindow(QMainWindow):
         self.lib_summary = QLabel('Selecione uma pasta ou clique em Atualizar para auditar formato, bits/kHz, espectro e capas.')
         self.lib_summary.setObjectName('sub')
         layout.addWidget(self.lib_summary)
+
+        view_row = QHBoxLayout()
+        view_row.setSpacing(6)
+        self.lib_view_btns: dict[str, QPushButton] = {}
+        for key, label in (('songs', 'Músicas'), ('artists', 'Artistas'), ('albums', 'Álbuns'), ('favorites', '♥ Favoritos')):
+            vb = QPushButton(label)
+            vb.setObjectName('chip')
+            vb.setCheckable(True)
+            vb.clicked.connect(lambda _=False, k=key: self._open_library_view(k))
+            view_row.addWidget(vb)
+            self.lib_view_btns[key] = vb
+        self.lib_filter_chip = QPushButton('')
+        self.lib_filter_chip.setObjectName('chip')
+        self.lib_filter_chip.setToolTip('Remover filtro')
+        self.lib_filter_chip.setVisible(False)
+        self.lib_filter_chip.clicked.connect(lambda: self._set_library_group_filter('', ''))
+        view_row.addWidget(self.lib_filter_chip)
+        view_row.addStretch()
+        self.lib_search = QLineEdit()
+        self.lib_search.setPlaceholderText('Buscar na biblioteca: música, artista, formato...')
+        self.lib_search.setClearButtonEnabled(True)
+        self.lib_search.setMinimumWidth(260)
+        self._lib_search_timer = QTimer(self)
+        self._lib_search_timer.setSingleShot(True)
+        self._lib_search_timer.setInterval(120)
+        self._lib_search_timer.timeout.connect(self._apply_library_filters)
+        self.lib_search.textChanged.connect(lambda _t: self._lib_search_timer.start())
+        view_row.addWidget(self.lib_search)
+        layout.addLayout(view_row)
+
+        self.lib_group_list = QListWidget()
+        self.lib_group_list.setVisible(False)
+        self.lib_group_list.setIconSize(QSize(34, 34))
+        self.lib_group_list.itemClicked.connect(self._on_library_group_clicked)
+        layout.addWidget(self.lib_group_list, stretch=1)
 
         self.lib_table = QTableWidget(0, 7)
         self.lib_table.setHorizontalHeaderLabels(['Título', 'Artista', 'Formato', 'Qualidade Real', 'Espectro', 'Capa', 'Tamanho'])
@@ -4299,6 +4568,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(pcard)
 
         self.player.positionChanged.connect(self._on_player_pos)
+        self.player.sourceChanged.connect(lambda _u: self._sync_favorite_btn())
         self.player.durationChanged.connect(self._on_player_dur)
         self.player.playbackStateChanged.connect(self._on_player_state)
         self.player.mediaStatusChanged.connect(self._on_player_media_status)
@@ -4432,12 +4702,12 @@ class MainWindow(QMainWindow):
         self.explore_hero_cover.setObjectName('coverthumb')
         self.explore_hero_cover.setFixedSize(106, 106)
         self.explore_hero_cover.setAlignment(Qt.AlignCenter)
-        self.explore_hero_cover.setStyleSheet('background:#121218; border:1px solid #262632; border-radius:8px; color:#00e5ff; font-size:34px;')
+        self.explore_hero_cover.setStyleSheet('background:#121218; border:1px solid #262632; border-radius:8px; color:#D4AF37; font-size:34px;')
         hl.addWidget(self.explore_hero_cover)
         ht = QVBoxLayout()
         ht.setSpacing(4)
         self.explore_hero_badge = QLabel('EXPLORAR TIDAL & CURADORIA')
-        self.explore_hero_badge.setStyleSheet('font-size:10px; font-weight:800; color:#00e5ff; letter-spacing:0.8px;')
+        self.explore_hero_badge.setStyleSheet('font-size:10px; font-weight:800; color:#D4AF37; letter-spacing:0.8px;')
         self.explore_hero_title = QLabel('Conecte seu Token ou escolha um gênero acima')
         self.explore_hero_title.setStyleSheet('font-size:20px; font-weight:900; color:#ffffff;')
         self.explore_status_lbl = QLabel('Conecte seu Token TIDAL para explorar playlists, ouvir online e gerar recomendações sem duplicar.')
@@ -4450,7 +4720,7 @@ class MainWindow(QMainWindow):
         h_btns.setSpacing(8)
         b_play_all = QPushButton('▶ Reproduzir Tudo')
         b_play_all.setObjectName('primary')
-        _attach_hover_glow(b_play_all, '#00e5ff')
+        _attach_hover_glow(b_play_all, '#D4AF37')
         b_play_all.clicked.connect(self.explore_play_all)
         b_shuf = QPushButton('🔀 Aleatório')
         b_shuf.setObjectName('chip')
@@ -4555,7 +4825,7 @@ class MainWindow(QMainWindow):
         self.np_cover_lbl.setObjectName('coverthumb')
         self.np_cover_lbl.setFixedSize(460, 460)
         self.np_cover_lbl.setAlignment(Qt.AlignCenter)
-        self.np_cover_lbl.setStyleSheet('background: rgba(0,0,0,0.32); border:none; border-radius:8px; color:#00e5ff; font-size:84px;')
+        self.np_cover_lbl.setStyleSheet('background: rgba(0,0,0,0.32); border:none; border-radius:8px; color:#D4AF37; font-size:84px;')
         center_col.addWidget(self.np_cover_lbl, alignment=Qt.AlignCenter)
 
         self.np_waveform = PowerampWaveformBar('poweramp-np')
@@ -4605,8 +4875,39 @@ class MainWindow(QMainWindow):
 
         self.np_lyrics_view = SyncedLyricsView()
         self.np_lyrics_view.seekRequested.connect(self.player.setPosition)
+        self.np_lyrics_view.offsetChanged.connect(self._on_lyrics_offset_changed)
         self.np_lyrics_view.setVisible(False)
         dl.addWidget(self.np_lyrics_view, stretch=1)
+
+        # Ajuste manual de sincronização (offset por música, salvo no cache de letras)
+        self.np_sync_bar = QFrame()
+        self.np_sync_bar.setObjectName('glasspill')
+        sync_l = QHBoxLayout(self.np_sync_bar)
+        sync_l.setContentsMargins(10, 4, 10, 4)
+        sync_l.setSpacing(6)
+        sync_cap = QLabel('Sincronia da letra')
+        sync_cap.setObjectName('sub')
+        sync_l.addWidget(sync_cap)
+        for txt, delta, tip in (('−0.5 s', -500, 'Atrasar a letra em 0,5 s'), ('−0.1', -100, 'Atrasar 0,1 s'),
+                                ('+0.1', 100, 'Adiantar 0,1 s'), ('+0.5 s', 500, 'Adiantar a letra em 0,5 s')):
+            b_off = QPushButton(txt)
+            b_off.setObjectName('chip')
+            b_off.setToolTip(tip)
+            b_off.clicked.connect(lambda _=False, d=delta: self.np_lyrics_view.nudge_offset(d))
+            sync_l.addWidget(b_off)
+        self.np_sync_lbl = QLabel(format_offset(0))
+        self.np_sync_lbl.setObjectName('goldlabel')
+        self.np_sync_lbl.setMinimumWidth(110)
+        self.np_sync_lbl.setAlignment(Qt.AlignCenter)
+        sync_l.addWidget(self.np_sync_lbl)
+        b_off_reset = QPushButton('Restaurar')
+        b_off_reset.setObjectName('chip')
+        b_off_reset.setToolTip('Voltar à sincronia original da letra')
+        b_off_reset.clicked.connect(lambda: self.np_lyrics_view.set_user_offset(0))
+        sync_l.addWidget(b_off_reset)
+        sync_l.addStretch()
+        self.np_sync_bar.setVisible(False)
+        dl.addWidget(self.np_sync_bar)
 
         # Hidden plain-text fallback stub
         self.np_lyrics_box = QPlainTextEdit()
@@ -4623,7 +4924,7 @@ class MainWindow(QMainWindow):
         self.np_credits_lbl.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.np_credits_lbl.setStyleSheet(
             'background: rgba(0,0,0,0.34); border: 1px solid rgba(255,255,255,0.10); border-radius: 12px; '
-            'padding: 18px; color: #f4f4f5; font-size: 14px; line-height: 1.45;'
+            'padding: 18px; color: #F2F0E8; font-size: 14px; line-height: 1.45;'
         )
         self.np_credits_scroll.setWidget(self.np_credits_lbl)
         dl.addWidget(self.np_credits_scroll, stretch=1)
@@ -4639,7 +4940,7 @@ class MainWindow(QMainWindow):
         self.np_radio_thumb.setObjectName('coverthumb')
         self.np_radio_thumb.setFixedSize(44, 44)
         self.np_radio_thumb.setAlignment(Qt.AlignCenter)
-        self.np_radio_thumb.setStyleSheet('background: rgba(255,255,255,0.08); border-radius: 6px; color: #00e5ff; font-size: 18px;')
+        self.np_radio_thumb.setStyleSheet('background: rgba(255,255,255,0.08); border-radius: 6px; color: #D4AF37; font-size: 18px;')
         rc_l.addWidget(self.np_radio_thumb)
         rc_tx = QVBoxLayout()
         rc_tx.setSpacing(2)
@@ -4757,13 +5058,13 @@ class MainWindow(QMainWindow):
         logged = bool(getattr(self, '_tidal_logged', False))
         if hasattr(self, 'top_status_dot'):
             if active_dl or playing:
-                self.top_status_dot.set_state('#00e5ff', pulsing=True)
+                self.top_status_dot.set_state('#D4AF37', pulsing=True)
             elif logged:
                 self.top_status_dot.set_state('#10b981', pulsing=False)
             else:
                 self.top_status_dot.set_state('#f59e0b', pulsing=False)
         if hasattr(self, 'bottom_status_dot'):
-            self.bottom_status_dot.set_state('#00e5ff' if active_dl else '#f59e0b', pulsing=active_dl)
+            self.bottom_status_dot.set_state('#D4AF37' if active_dl else '#f59e0b', pulsing=active_dl)
 
     def _apply_deps_ui(self, info: dict, tiddl_bin: str | None, spotdl_bin: str | None, ytdlp_bin: str | None, ffmpeg_bin: str | None):
         logged = bool(info.get('connected'))
@@ -5029,6 +5330,8 @@ class MainWindow(QMainWindow):
                 self._batch_payloads = {}
 
             skip_dupes = hasattr(self, 'skip_existing_chk') and self.skip_existing_chk.isChecked()
+            lib_skipped = 0
+            lib_upgrades = 0
             invalid = []
             valid_items = []
             skipped = 0
@@ -5047,6 +5350,16 @@ class MainWindow(QMainWindow):
                             else:
                                 filtered.append(bu)
                         b_urls = filtered
+                        # Biblioteca local: ISRC / título / artista / duração / qualidade (inclui arquivos de outras origens)
+                        by_url = {str(t.get('url') or '').strip(): t for t in (pending_batch.get('tracks') or [])}
+                        known = [(bu, by_url[bu]) for bu in b_urls if bu in by_url]
+                        if known:
+                            drop, ups = self._filter_existing_tracks([t for _u, t in known], str(self.quality.currentData() or 'max'),
+                                                                     pending_batch.get('title') or 'Playlist')
+                            drop_urls = {known[i][0] for i in drop}
+                            lib_skipped += len(drop_urls)
+                            lib_upgrades += ups
+                            b_urls = [bu for bu in b_urls if bu not in drop_urls]
                     if not b_urls:
                         continue
                     disp = f"{pending_batch['title']} ({len(b_urls)} faixas)"
@@ -5060,6 +5373,13 @@ class MainWindow(QMainWindow):
                     w_tracks = list(pending_web_batch.get('tracks') or [])
                     w_svc = pending_web_batch.get('svc') or 'Spotify'
                     w_title = pending_web_batch.get('title') or w_svc
+                    if w_tracks and skip_dupes:
+                        drop, ups = self._filter_existing_tracks(w_tracks, str(self.spotify_quality.currentData() or 'm4a_raw'), w_title)
+                        lib_skipped += len(drop)
+                        lib_upgrades += ups
+                        w_tracks = [t for i, t in enumerate(w_tracks) if i not in drop]
+                        if not w_tracks:
+                            continue
                     if w_tracks:
                         disp = f'{w_title} ({len(w_tracks)} faixas)'
                         valid_items.append((w_svc, raw, disp, {'tracks': w_tracks, 'title': w_title}))
@@ -5103,6 +5423,10 @@ class MainWindow(QMainWindow):
 
             if skipped:
                 self._log(f'ℹ {skipped} faixa(s) já existente(s) no cache/disco foram puladas (anti-duplicata).')
+            if lib_skipped:
+                self._log(f'ℹ {lib_skipped} faixa(s) já estão na biblioteca em qualidade igual ou melhor e não serão baixadas de novo.')
+            if lib_upgrades:
+                self._log(f'⬆ {lib_upgrades} faixa(s) existem só em qualidade inferior: baixando a versão melhor.')
             self._update_queue_summary()
             if invalid:
                 QMessageBox.warning(self, APP, 'Links ignorados:\n' + '\n'.join(invalid[:8]))
@@ -5484,6 +5808,8 @@ class MainWindow(QMainWindow):
                 elif exit_code != 0 and not recent:
                     self.bottom_title.setText(f'Falha no download ({status_txt})')
         self._start_next()
+        if not self.active_jobs and not self.queue:
+            QTimer.singleShot(800, self.refresh_library_index)
 
     def cancel(self):
         self.pause_event.clear()
@@ -5796,6 +6122,7 @@ class MainWindow(QMainWindow):
                     self._on_library_selection_changed()
             ui_ms = int((time.perf_counter() - t_ui0) * 1000)
             log_perf('LIB_SCAN', folder=f'"{target.name}"', count=len(rows_data), cached=0, bg_ms=scan_ms, ui_ms=ui_ms)
+            self._apply_library_filters()
 
         self._run_bg(task, done)
 
@@ -5809,6 +6136,7 @@ class MainWindow(QMainWindow):
         if getattr(self, '_lib_health_running', False):
             return
         self._lib_health_running = True
+        _set_busy(getattr(self, 'lib_health_btn', None), True, 'Verificando...')
         self.lib_summary.setText(f'Verificando a biblioteca em {target.name}...')
         cache = getattr(self, 'download_cache', None)
         cache_snapshot = dict(cache.data) if cache is not None else {}
@@ -5823,6 +6151,7 @@ class MainWindow(QMainWindow):
 
         def done(rep, err):
             self._lib_health_running = False
+            _set_busy(getattr(self, 'lib_health_btn', None), False)
             if err or rep is None:
                 self.lib_summary.setText(f'Falha ao verificar a biblioteca: {err}')
                 return
@@ -6926,12 +7255,12 @@ class MainWindow(QMainWindow):
     def _set_shuffle_mode(self, checked: bool):
         self._shuffle_mode = bool(checked)
         if hasattr(self, 'bottom_shuffle_btn'):
-            self.bottom_shuffle_btn.setIcon(_make_player_icon('shuffle', '#00e5ff' if checked else '#9ea0ab', 18))
+            self.bottom_shuffle_btn.setIcon(_make_player_icon('shuffle', '#D4AF37' if checked else '#929292', 18))
 
     def _set_repeat_mode(self, checked: bool):
         self._repeat_mode = bool(checked)
         if hasattr(self, 'bottom_repeat_btn'):
-            self.bottom_repeat_btn.setIcon(_make_player_icon('repeat', '#00e5ff' if checked else '#9ea0ab', 18))
+            self.bottom_repeat_btn.setIcon(_make_player_icon('repeat', '#D4AF37' if checked else '#929292', 18))
 
     def _play_next_track(self):
         import random
@@ -7013,6 +7342,8 @@ class MainWindow(QMainWindow):
             self.lib_waveform.set_playing(is_playing)
         if hasattr(self, 'np_waveform'):
             self.np_waveform.set_playing(is_playing)
+        if hasattr(self, 'np_lyrics_view'):
+            self.np_lyrics_view.set_playing(is_playing, self.player.position())
         self._refresh_live_dots()
 
     def _on_player_media_status(self, status):
@@ -7077,7 +7408,7 @@ class MainWindow(QMainWindow):
             cov_lbl = QLabel('♫')
             cov_lbl.setFixedSize(40, 40)
             cov_lbl.setAlignment(Qt.AlignCenter)
-            cov_lbl.setStyleSheet('background: rgba(255,255,255,0.08); border-radius: 6px; color: #00e5ff;')
+            cov_lbl.setStyleSheet('background: rgba(255,255,255,0.08); border-radius: 6px; color: #D4AF37;')
             rl.addWidget(cov_lbl)
 
             tx_l = QVBoxLayout()
@@ -7095,7 +7426,7 @@ class MainWindow(QMainWindow):
             add_btn.setStyleSheet(
                 'QPushButton { background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.28); '
                 'border-radius: 15px; color: #ffffff; font-weight: 800; font-size: 16px; padding: 0px; }'
-                'QPushButton:hover { background: #00e5ff; color: #000000; border-color: #00e5ff; }'
+                'QPushButton:hover { background: #D4AF37; color: #000000; border-color: #D4AF37; }'
             )
             add_btn.setToolTip('Baixar esta música em FLAC agora')
             add_btn.clicked.connect(lambda _=False, tr_ref=dict(t), b_ref=add_btn: self._queue_single_track_quick(tr_ref, b_ref))
@@ -7107,6 +7438,227 @@ class MainWindow(QMainWindow):
                     str(t['cover_url']),
                     lambda pix, cl=cov_lbl: cl.setPixmap(pix.scaled(40, 40, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)),
                 )
+
+    # --- Biblioteca: visões (Músicas / Artistas / Álbuns / Favoritos), busca e favoritos -------------
+    def _open_library_view(self, view: str):
+        self._lib_view = view if view in ('songs', 'artists', 'albums', 'favorites') else 'songs'
+        if view in ('songs', 'favorites', 'artists', 'albums'):
+            self._lib_group_filter = ('', '')
+        if self.stack.currentIndex() != TAB_LIBRARY:
+            self._switch(TAB_LIBRARY)
+        else:
+            self._switch(TAB_LIBRARY, record=False)
+        self._apply_library_filters()
+
+    def _set_library_group_filter(self, kind: str, value: str):
+        self._lib_group_filter = (kind, value)
+        if not kind:
+            self._lib_view = 'songs'
+        self._switch(TAB_LIBRARY, record=False)
+        self._apply_library_filters()
+
+    def _row_album(self, path_str: str) -> str:
+        e = self.library_index.entries.get(path_str)
+        return (e.album if e and e.album else '') or 'Sem álbum'
+
+    def _apply_library_filters(self):
+        if not hasattr(self, 'lib_table'):
+            return
+        view = self._lib_view
+        for k, b in getattr(self, 'lib_view_btns', {}).items():
+            b.setChecked(k == view and not self._lib_group_filter[0])
+        kind, value = self._lib_group_filter
+        if kind:
+            self.lib_filter_chip.setText(f'✕  {"Artista" if kind == "artist" else "Álbum"}: {value}')
+        self.lib_filter_chip.setVisible(bool(kind))
+        show_groups = view in ('artists', 'albums') and not kind
+        self.lib_group_list.setVisible(show_groups)
+        self.lib_table.setVisible(not show_groups)
+        query = ' '.join(self.lib_search.text().casefold().split()) if hasattr(self, 'lib_search') else ''
+        if show_groups:
+            groups: dict[str, int] = {}
+            for r in range(self.lib_table.rowCount()):
+                it = self.lib_table.item(r, 0)
+                p_str = it.data(Qt.UserRole) if it else ''
+                art_it = self.lib_table.item(r, 1)
+                key = (art_it.text() if art_it else '') if view == 'artists' else self._row_album(p_str)
+                key = key if key and key != '—' else ('Artista desconhecido' if view == 'artists' else 'Sem álbum')
+                if query and query not in key.casefold():
+                    continue
+                groups[key] = groups.get(key, 0) + 1
+            self.lib_group_list.clear()
+            for name in sorted(groups, key=lambda n: (-groups[n], n.casefold())):
+                gi = QListWidgetItem(f'{name}   ·   {groups[name]} música(s)')
+                gi.setData(Qt.UserRole, name)
+                self.lib_group_list.addItem(gi)
+            if not groups:
+                self.lib_group_list.addItem('Nada encontrado. Clique em ↻ Atualizar para ler a pasta.')
+            return
+        favs = self._favorites
+        shown = 0
+        self.lib_table.setUpdatesEnabled(False)
+        try:
+            for r in range(self.lib_table.rowCount()):
+                it = self.lib_table.item(r, 0)
+                p_str = it.data(Qt.UserRole) if it else ''
+                visible = True
+                if view == 'favorites' and not kind:
+                    visible = p_str in favs
+                if visible and kind == 'artist':
+                    a_it = self.lib_table.item(r, 1)
+                    visible = (a_it.text() if a_it else '') == value or (value == 'Artista desconhecido' and (not a_it or a_it.text() in ('', '—')))
+                if visible and kind == 'album':
+                    visible = self._row_album(p_str) == value
+                if visible and query:
+                    hay = ' '.join((self.lib_table.item(r, c).text() if self.lib_table.item(r, c) else '') for c in (0, 1, 2, 3)).casefold()
+                    visible = all(tok in hay for tok in query.split())
+                self.lib_table.setRowHidden(r, not visible)
+                shown += int(visible)
+        finally:
+            self.lib_table.setUpdatesEnabled(True)
+        if view == 'favorites' and not kind and shown == 0 and self.lib_table.rowCount():
+            self.lib_summary.setText('Nenhum favorito nesta pasta ainda. Toque uma música e use o ♡ no player.')
+        elif query or kind or view == 'favorites':
+            self.lib_summary.setText(f'{shown} de {self.lib_table.rowCount()} música(s) exibida(s)')
+
+    def _on_library_group_clicked(self, item: QListWidgetItem):
+        name = item.data(Qt.UserRole)
+        if not name:
+            return
+        self._set_library_group_filter('artist' if self._lib_view == 'artists' else 'album', str(name))
+
+    def _save_favorites(self):
+        self.settings.setValue('favorites', json.dumps(sorted(self._favorites), ensure_ascii=False))
+
+    def _toggle_current_favorite(self):
+        cur = self._current_play_track or {}
+        p_str = str(cur.get('orig_path') or cur.get('path') or '')
+        if not p_str or not Path(p_str).is_file():
+            self.bottom_fav_btn.setChecked(False)
+            self._log('♡ Favoritos funcionam com músicas da sua biblioteca local.')
+            return
+        if p_str in self._favorites:
+            self._favorites.discard(p_str)
+        else:
+            self._favorites.add(p_str)
+        self._save_favorites()
+        self._sync_favorite_btn()
+        if self._lib_view == 'favorites':
+            self._apply_library_filters()
+
+    def _sync_favorite_btn(self):
+        if not hasattr(self, 'bottom_fav_btn'):
+            return
+        cur = self._current_play_track or {}
+        p_str = str(cur.get('orig_path') or cur.get('path') or '')
+        fav = bool(p_str) and p_str in self._favorites
+        self.bottom_fav_btn.setChecked(fav)
+        self.bottom_fav_btn.setText('♥' if fav else '♡')
+
+    def refresh_library_index(self):
+        """Atualiza em segundo plano o índice usado para não baixar o que já existe (só lê o que mudou)."""
+        if self._lib_index_running or getattr(self, 'shutting_down', False):
+            return
+        self._lib_index_running = True
+        roots = [Path(self.base)]
+        cache_path = app_data() / 'library_index.json'
+
+        def task():
+            t0 = time.perf_counter()
+            idx = LibraryIndex(cache_path)
+            stats = idx.refresh(roots)
+            idx.save()
+            log_perf('LIB_INDEX', ms=int((time.perf_counter() - t0) * 1000), **stats)
+            return idx
+
+        def done(idx, err):
+            self._lib_index_running = False
+            if idx is not None and not err:
+                self.library_index = idx
+
+        self._run_bg(task, done)
+
+    def _filter_existing_tracks(self, tracks: list[dict], user_quality: str, title: str) -> tuple[set[int], int]:
+        """Confere cada faixa contra a biblioteca. Retorna (índices a NÃO baixar, nº de upgrades mantidos)."""
+        plan = plan_downloads(tracks, self.library_index, user_quality)
+        have = [d for d in plan if d.action == 'skip']
+        better = [d for d in plan if d.action == 'upgrade']
+        if not have and not better:
+            return set(), 0
+        skip_idx = {d.index for d in have}
+        take_upgrades = True
+        interactive = QApplication.platformName() != 'offscreen' and '--verify-frozen-tidal' not in sys.argv
+        if interactive:
+            dlg = QDialog(self)
+            dlg.setWindowTitle('Já na sua biblioteca')
+            dlg.resize(760, 520)
+            lay = QVBoxLayout(dlg)
+            head = QLabel(f'<b>{title}</b>: {len(have)} faixa(s) já estão na biblioteca em qualidade igual ou melhor e '
+                          f'não serão baixadas de novo.' + (f' {len(better)} existe(m) só em qualidade inferior.' if better else ''))
+            head.setWordWrap(True)
+            lay.addWidget(head)
+            lst = QListWidget()
+            for d in have + better:
+                tag = '✔ já tenho' if d.action == 'skip' else '⬆ upgrade'
+                it = QListWidgetItem(f'{tag}  •  {d.track.get("artist") or ""} — {d.track.get("title") or d.track.get("name") or ""}'
+                                     f'   →   {d.existing.quality_text()}  •  {d.existing.path.name}')
+                it.setToolTip(str(d.existing.path))
+                it.setData(Qt.UserRole, str(d.existing.path))
+                lst.addItem(it)
+            lst.itemDoubleClicked.connect(lambda it: self._play_local_file(Path(it.data(Qt.UserRole))))
+            lay.addWidget(lst, stretch=1)
+            hint = QLabel('Duplo clique toca o arquivo que você já tem.')
+            hint.setObjectName('sub')
+            lay.addWidget(hint)
+            up_chk = QCheckBox(f'Baixar a versão melhor das {len(better)} faixa(s) em qualidade inferior')
+            up_chk.setChecked(True)
+            up_chk.setVisible(bool(better))
+            lay.addWidget(up_chk)
+            row = QHBoxLayout()
+            row.addStretch()
+            b_all = QPushButton('Baixar tudo mesmo assim')
+            b_all.setToolTip('Baixa de novo inclusive o que você já tem (os arquivos atuais não são apagados)')
+            b_ok = QPushButton('Pular as que já tenho')
+            b_ok.setObjectName('primary')
+            b_ok.setDefault(True)
+            row.addWidget(b_all)
+            row.addWidget(b_ok)
+            lay.addLayout(row)
+            choice = {'all': False}
+            b_all.clicked.connect(lambda: (choice.__setitem__('all', True), dlg.accept()))
+            b_ok.clicked.connect(dlg.accept)
+            if dlg.exec() != QDialog.Accepted:
+                return skip_idx, len(better)
+            if choice['all']:
+                return set(), 0
+            take_upgrades = up_chk.isChecked()
+        if not take_upgrades:
+            skip_idx |= {d.index for d in better}
+        return skip_idx, (len(better) if take_upgrades else 0)
+
+    def _play_local_file(self, p: Path):
+        if not p.is_file():
+            return
+        artist, _alb = track_artist_album(p)
+        self._play_source = 'library'
+        self._current_play_track = {'title': p.stem, 'artist': artist, 'path': str(p), 'orig_path': str(p)}
+        self._lyrics_loaded_track_key = ''
+        self.bottom_title.setText(p.stem)
+        self.bottom_sub.setText(artist or p.parent.name)
+        self._last_cover_path = str(p)
+        self._update_cover_visuals(p, title=p.stem, artist=artist, meta_line=p.suffix.lstrip('.').upper())
+        self.player.setSource(QUrl.fromLocalFile(str(p)))
+        self.player.play()
+
+    def _on_lyrics_offset_changed(self, offset_ms: int):
+        if hasattr(self, 'np_sync_lbl'):
+            self.np_sync_lbl.setText(format_offset(offset_ms))
+        key = getattr(self, '_lyrics_key', '')
+        if key:
+            try:
+                self.lyrics_cache.set_offset(key, offset_ms)
+            except OSError:
+                pass
 
     def _load_np_content(self, mode: str):
         if not hasattr(self, 'np_drawer'):
@@ -7124,6 +7676,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'np_radio_card'):
             self.np_radio_card.setVisible(mode == 'similar')
         self.np_lyrics_view.setVisible(mode == 'lyrics')
+        if hasattr(self, 'np_sync_bar'):
+            self.np_sync_bar.setVisible(False)
         self.np_similar_list.setVisible(mode == 'similar')
         self.np_drawer_dl_btn.setVisible(mode == 'similar')
 
@@ -7146,7 +7700,7 @@ class MainWindow(QMainWindow):
                     ('Direitos', meta.get('copyright')),
                 ):
                     if val_k:
-                        rows.append(f'<div style="margin:6px 0;"><b style="color:#00e5ff;">{lbl_k}:</b> {val_k}</div>')
+                        rows.append(f'<div style="margin:6px 0;"><b style="color:#D4AF37;">{lbl_k}:</b> {val_k}</div>')
                 if meta.get('credits'):
                     rows.append('<hr style="border:0;border-top:1px solid rgba(255,255,255,0.12);margin:12px 0;">')
                     rows.append('<div style="font-weight:800;margin-bottom:6px;color:#ffffff;">CONTRIBUINTES & FICHA TÉCNICA</div>')
@@ -7178,58 +7732,76 @@ class MainWindow(QMainWindow):
         if mode == 'lyrics':
             self.np_lyrics_view.set_lyrics('Carregando letra...')
             path_s = cur.get('orig_path') or cur.get('path') or ''
+            tid = _tidal_track_id(cur)
+            try:
+                dur_s = int((self.player.duration() or 0) / 1000)
+            except Exception:
+                dur_s = 0
+            lyr_key = track_cache_key(str(cur.get('title') or Path(path_s).stem if path_s else cur.get('title') or ''),
+                                      str(cur.get('artist') or ''), dur_s, tid)
+            self._lyrics_key = lyr_key
+            saved_offset = self.lyrics_cache.get_offset(lyr_key)
+
+            def show_lyrics(txt: str, source: str) -> None:
+                self.np_lyrics_view.set_lyrics(txt or 'Letra não disponível para esta faixa.', user_offset_ms=saved_offset)
+                self.np_lyrics_view.set_playing(self.player.playbackState() == QMediaPlayer.PlayingState, self.player.position())
+                self.np_lyrics_view.update_position(self.player.position())
+                if hasattr(self, 'np_sync_bar'):
+                    self.np_sync_bar.setVisible(self.np_lyrics_view.is_synced())
+                    self.np_sync_lbl.setText(format_offset(saved_offset))
+                log_perf('LYRICS_LOAD', mode='lyrics', source=source, has=int(bool(txt)),
+                         synced=int(self.np_lyrics_view.is_synced()), ms=int((time.perf_counter() - t0) * 1000))
+
+            plain_fallback = ''
             if path_s and Path(path_s).is_file():
                 p = Path(path_s)
                 lrc = p.with_suffix('.lrc')
                 if lrc.is_file():
-                    self.np_lyrics_view.set_lyrics(lrc.read_text(encoding='utf-8', errors='replace'))
-                    self.np_lyrics_view.update_position(self.player.position())
-                    log_perf('LYRICS_LOAD', mode='lyrics', source='lrc', ms=int((time.perf_counter() - t0) * 1000))
+                    show_lyrics(lrc.read_text(encoding='utf-8', errors='replace'), 'lrc')
                     return
+            cached = self.lyrics_cache.get(lyr_key)
+            if cached:
+                show_lyrics(cached, 'cache')
+                return
+            if path_s and Path(path_s).is_file():
                 try:
                     from mutagen import File as _MFile
-                    mf = _MFile(p)
+                    mf = _MFile(Path(path_s))
                     if mf and mf.tags:
                         for k in ('LYRICS', 'lyrics', 'UNSYNCEDLYRICS', '©lyr'):
                             v = mf.tags.get(k)
                             txt = v[0] if isinstance(v, list) and v else (v if isinstance(v, str) else '')
                             if txt and str(txt).strip():
-                                self.np_lyrics_view.set_lyrics(str(txt).strip())
-                                self.np_lyrics_view.update_position(self.player.position())
-                                log_perf('LYRICS_LOAD', mode='lyrics', source='tags', ms=int((time.perf_counter() - t0) * 1000))
-                                return
+                                if parse_lyrics(str(txt)).synced:
+                                    show_lyrics(str(txt).strip(), 'tags')
+                                    return
+                                plain_fallback = plain_fallback or str(txt).strip()
                 except Exception:
                     pass
             info = read_tidal_token_info()
             tok, cc = info.get('token', ''), info.get('country_code', 'BR')
-            tid = _tidal_track_id(cur)
 
             def apply_lyr(txt):
                 if req_id != self._lyrics_req_id or getattr(self, '_np_active_mode', '') != 'lyrics':
                     return
-                self.np_lyrics_view.set_lyrics(txt or 'Letra não disponível para esta faixa.')
-                self.np_lyrics_view.update_position(self.player.position())
-                log_perf('LYRICS_LOAD', mode='lyrics', source='tidal', has=int(bool(txt)), ms=int((time.perf_counter() - t0) * 1000))
+                show_lyrics(txt or plain_fallback, 'online' if txt else ('tags' if plain_fallback else 'none'))
 
             if cur.get('title') or tid:
-                try:
-                    dur_s = int((self.player.duration() or 0) / 1000)
-                except Exception:
-                    dur_s = 0
-
                 def task_online_lyr():
                     txt = fetch_lyrics_online(str(cur.get('title') or ''), str(cur.get('artist') or ''), track_id=tid,
                                               tidal_token=tok, country_code=cc, duration_s=dur_s)
-                    if txt and path_s and Path(path_s).is_file():
-                        try:
-                            Path(path_s).with_suffix('.lrc').write_text(txt + '\n', encoding='utf-8')
-                        except OSError:
-                            pass
+                    if txt:
+                        self.lyrics_cache.put(lyr_key, txt, 'online')
+                        if path_s and Path(path_s).is_file():
+                            try:
+                                Path(path_s).with_suffix('.lrc').write_text(txt + '\n', encoding='utf-8')
+                            except OSError:
+                                pass
                     return txt
 
                 self._run_bg(task_online_lyr, lambda txt, _e: apply_lyr(txt))
                 return
-            self.np_lyrics_view.set_lyrics('Letra não disponível para esta faixa.')
+            show_lyrics(plain_fallback, 'tags' if plain_fallback else 'none')
         else:
             self.np_drawer_title.setText('Músicas sugeridas')
             if hasattr(self, 'np_radio_title'):
@@ -7320,6 +7892,9 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if not getattr(self, '_lib_index_started', False):
+            self._lib_index_started = True
+            QTimer.singleShot(1500, self.refresh_library_index)
         if hasattr(self, '_media_filter') and QApplication.platformName() != 'offscreen':
             self._media_filter.register(int(self.winId()))
 
