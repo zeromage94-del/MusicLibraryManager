@@ -20,17 +20,21 @@ from pathlib import Path
 from typing import Iterable
 
 AUDIO_EXTS = frozenset({'.flac', '.m4a', '.opus', '.mp3', '.ogg', '.wav'})
+LOSSLESS_EXTS = frozenset({'.flac', '.wav'})
 PARTIAL_EXTS = frozenset({'.part', '.tmp', '.temp', '.ytdl', '.crdownload', '.download'})
 QUARANTINE_DIRNAME = '_Revisar (Zero Music)'
 
 # Ordem de preferência ao escolher a melhor cópia de uma duplicata.
 _FORMAT_RANK = {'.flac': 50, '.wav': 40, '.m4a': 30, '.opus': 25, '.ogg': 20, '.mp3': 15}
 
-# Palavras que distinguem versões diferentes da mesma música (portado do YumaPlayer TrackMatcher).
+# Palavras que distinguem versões diferentes da mesma música (portado do YumaPlayer TrackMatcher),
+# mais remaster/deluxe/explicit/clean: versões diferentes nunca contam como duplicata.
 VERSION_WORDS = (
     'remix', 'live', 'acoustic', 'instrumental', 'karaoke', 'sped up', 'slowed', 'nightcore',
     'demo', 'cover', 'edit', 'mix', 'version', 'unplugged', 'orchestral', 'piano',
+    'remaster', 'remastered', 'deluxe', 'explicit', 'clean', 'mono', 'stereo', 'ao vivo', 'acústico', 'acustico',
 )
+_VERSION_CANON = {'remastered': 'remaster', 'ao vivo': 'live', 'acústico': 'acoustic', 'acustico': 'acoustic'}
 _VERSION_PATTERNS = tuple((w, re.compile(r'\b' + re.escape(w) + r'\b')) for w in VERSION_WORDS)
 _STOP_WORDS = frozenset({'the', 'and', 'e', 'a', 'o'})
 
@@ -61,10 +65,12 @@ def core_title(title: str) -> str:
 
 
 def version_tags(title: str) -> frozenset[str]:
-    """Marcas de versão presentes no título (remix, live...). Versões diferentes não são duplicatas."""
-    raw = _fold(title)
-    raw = _NOISE_PAREN.sub(' ', raw)  # "Remastered 2011" não conta como versão diferente
-    return frozenset(w for w, pat in _VERSION_PATTERNS if pat.search(raw))
+    """Marcas de versão presentes no título (remix, live, remaster, deluxe...).
+
+    Versões diferentes nunca são duplicatas: "Song" e "Song (Remastered 2011)" ficam separadas.
+    """
+    raw = str(title or '').casefold()
+    return frozenset(_VERSION_CANON.get(w, w) for w, pat in _VERSION_PATTERNS if pat.search(raw))
 
 
 def split_artists(artist: str) -> list[str]:
@@ -100,6 +106,17 @@ class TrackEntry:
     bits: int = 0
     sample_rate: int = 0
     has_cover: bool = False
+    isrc: str = ''
+
+    @property
+    def lossless(self) -> bool:
+        return self.path.suffix.lower() in LOSSLESS_EXTS
+
+    def quality_text(self) -> str:
+        fmt = self.path.suffix.lower().lstrip('.').upper()
+        if self.bits and self.sample_rate:
+            return f'{fmt} {self.bits}-bit / {self.sample_rate / 1000:g} kHz'
+        return fmt
 
     @property
     def quality_rank(self) -> tuple:
@@ -150,6 +167,7 @@ def read_entry(path: Path) -> TrackEntry:
             e.title = str((tags.get('title') or [''])[0])
             e.artist = str((tags.get('artist') or tags.get('albumartist') or [''])[0])
             e.album = str((tags.get('album') or [''])[0])
+            e.isrc = str((tags.get('isrc') or [''])[0] or '').strip().upper()
             info = getattr(mf, 'info', None)
             e.duration = float(getattr(info, 'length', 0) or 0)
             e.bits = int(getattr(info, 'bits_per_sample', 0) or 0)
@@ -159,6 +177,14 @@ def read_entry(path: Path) -> TrackEntry:
                 raw = MutagenFile(path)
                 pics = getattr(raw, 'pictures', None) or []
                 rtags = getattr(raw, 'tags', None)
+                if not e.isrc and rtags is not None and hasattr(rtags, 'get'):
+                    for k in ('----:com.apple.iTunes:ISRC', 'TSRC'):
+                        v = rtags.get(k)
+                        if v:
+                            v0 = v[0] if isinstance(v, list) else v
+                            v0 = v0.decode('utf-8', 'ignore') if isinstance(v0, bytes) else str(getattr(v0, 'text', [v0])[0])
+                            e.isrc = v0.strip().upper()
+                            break
                 if not pics and rtags is not None:
                     keys = list(rtags.keys()) if hasattr(rtags, 'keys') else []
                     e.has_cover = any(str(k).startswith(('APIC', 'covr', 'metadata_block_picture')) for k in keys)
@@ -427,3 +453,191 @@ def pick_best_lrclib_lyrics(rows: list, title: str, artist: str, duration_s: int
         if plain:
             return plain
     return ''
+
+
+# ---------------------------------------------------------------------------
+# Deduplicação antes do download
+# ---------------------------------------------------------------------------
+
+def requested_bits(track_quality: str, user_quality: str) -> int:
+    """Bits que o download realmente traria: 24 (Hi-Res), 16 (CD) ou 0 (com perdas)."""
+    tq = str(track_quality or '').upper()
+    uq = str(user_quality or '').lower()
+    if uq in ('normal', 'mp3_watch', 'm4a_raw', 'opus_raw', 'mp3_320', 'lossy'):
+        return 0
+    if uq == 'max' and 'HI_RES' in tq:
+        return 24
+    if tq in ('HIGH', 'LOW'):
+        return 0
+    return 16
+
+
+def existing_is_adequate(existing: TrackEntry, want_bits: int) -> bool:
+    """Arquivo local já serve? FLAC igual ou melhor que o pedido nunca é baixado de novo.
+
+    Um arquivo com perdas não serve quando o pedido é lossless (vira "upgrade disponível").
+    """
+    if want_bits <= 0:
+        return True
+    if not existing.lossless:
+        return False
+    if existing.bits:
+        return existing.bits >= want_bits
+    return want_bits <= 16
+
+
+def _track_field(tr: dict, *names, default=''):
+    for n in names:
+        v = tr.get(n)
+        if v not in (None, ''):
+            return v
+    return default
+
+
+class LibraryIndex:
+    """Índice incremental da biblioteca local (cache JSON por caminho+tamanho+data).
+
+    Encontra uma faixa por ISRC ou por artista principal + título normalizado + marcas de versão
+    + duração (±3 s), considerando acentos, maiúsculas, espaços, "feat." e "The".
+    """
+
+    def __init__(self, cache_path: Path | None = None, reader=read_entry):
+        self.cache_path = Path(cache_path) if cache_path else None
+        self.reader = reader
+        self.entries: dict[str, TrackEntry] = {}
+        self._by_isrc: dict[str, list[TrackEntry]] = {}
+        self._by_key: dict[tuple, list[TrackEntry]] = {}
+        self._stamps: dict[str, tuple[int, int]] = {}
+        self._load_cache()
+
+    def _load_cache(self) -> None:
+        if not self.cache_path or not self.cache_path.is_file():
+            return
+        try:
+            import json
+            data = json.loads(self.cache_path.read_text(encoding='utf-8'))
+            for p_str, rec in (data.get('files') or {}).items():
+                e = TrackEntry(path=Path(p_str), title=rec.get('t', ''), artist=rec.get('a', ''), album=rec.get('al', ''),
+                               duration=float(rec.get('d') or 0), size=int(rec.get('s') or 0), bits=int(rec.get('b') or 0),
+                               sample_rate=int(rec.get('r') or 0), has_cover=bool(rec.get('c')), isrc=rec.get('i', ''))
+                self.entries[p_str] = e
+                self._stamps[p_str] = (int(rec.get('s') or 0), int(rec.get('m') or 0))
+        except Exception:
+            self.entries.clear()
+            self._stamps.clear()
+
+    def save(self) -> None:
+        if not self.cache_path:
+            return
+        import json
+        files = {}
+        for p_str, e in self.entries.items():
+            size, mtime = self._stamps.get(p_str, (e.size, 0))
+            files[p_str] = {'t': e.title, 'a': e.artist, 'al': e.album, 'd': round(e.duration, 2), 's': size, 'm': mtime,
+                            'b': e.bits, 'r': e.sample_rate, 'c': int(e.has_cover), 'i': e.isrc}
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.cache_path.with_suffix('.tmp')
+        tmp.write_text(json.dumps({'v': 1, 'files': files}, ensure_ascii=False), encoding='utf-8')
+        tmp.replace(self.cache_path)
+
+    def refresh(self, roots: Iterable[Path], max_files: int = 50000) -> dict:
+        """Escaneia só o que mudou: novos e alterados são lidos, removidos saem do índice."""
+        seen: set[str] = set()
+        added = changed = 0
+        for root in roots:
+            root = Path(root)
+            if not root.is_dir():
+                continue
+            for p in iter_library_files(root, max_files=max_files):
+                if p.suffix.lower() not in AUDIO_EXTS:
+                    continue
+                p_str = str(p)
+                if p_str in seen:
+                    continue
+                seen.add(p_str)
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                stamp = (int(st.st_size), int(st.st_mtime))
+                if self._stamps.get(p_str) == stamp and p_str in self.entries:
+                    continue
+                if p_str in self.entries:
+                    changed += 1
+                else:
+                    added += 1
+                if file_problem(p):
+                    self.entries.pop(p_str, None)
+                    self._stamps.pop(p_str, None)
+                    continue
+                self.entries[p_str] = self.reader(p)
+                self._stamps[p_str] = stamp
+        removed = [k for k in self.entries if k not in seen]
+        for k in removed:
+            self.entries.pop(k, None)
+            self._stamps.pop(k, None)
+        self._rebuild()
+        return {'files': len(self.entries), 'added': added, 'changed': changed, 'removed': len(removed)}
+
+    def _rebuild(self) -> None:
+        self._by_isrc.clear()
+        self._by_key.clear()
+        for e in self.entries.values():
+            if e.isrc:
+                self._by_isrc.setdefault(e.isrc.upper(), []).append(e)
+            self._by_key.setdefault(e.dedupe_key(), []).append(e)
+
+    def find(self, title: str, artist: str, duration_s: float = 0, isrc: str = '') -> TrackEntry | None:
+        """Melhor cópia local da mesma gravação e da mesma versão, ou None."""
+        cands: list[TrackEntry] = []
+        isrc = str(isrc or '').strip().upper()
+        if isrc and isrc in self._by_isrc:
+            cands = [e for e in self._by_isrc[isrc] if e.dedupe_key()[2] == version_tags(title)]
+        if not cands:
+            key = (normalize_artist(artist), core_title(title), version_tags(title))
+            if key[1]:
+                cands = list(self._by_key.get(key, []))
+                if not cands and key[0]:
+                    # Artista participante como principal ("A feat. B" x "B, A") — mesma faixa
+                    for a in split_artists(artist)[1:]:
+                        cands = list(self._by_key.get((normalize_artist(a), key[1], key[2]), []))
+                        if cands:
+                            break
+            if duration_s:
+                cands = [e for e in cands if not e.duration or abs(e.duration - float(duration_s)) <= 3.0]
+        if not cands:
+            return None
+        return sorted(cands, key=lambda e: e.quality_rank, reverse=True)[0]
+
+
+@dataclass
+class DedupeDecision:
+    index: int
+    track: dict
+    existing: TrackEntry | None
+    action: str  # 'download' | 'skip' | 'upgrade'
+
+
+def plan_downloads(tracks: list[dict], index: LibraryIndex, user_quality: str) -> list[DedupeDecision]:
+    """Decide, faixa a faixa e na ordem da playlist, o que baixar, pular ou oferecer como upgrade."""
+    out: list[DedupeDecision] = []
+    for i, tr in enumerate(tracks):
+        title = str(_track_field(tr, 'title', 'name'))
+        artist = str(_track_field(tr, 'artist', 'artists'))
+        if isinstance(tr.get('artists'), list) and not tr.get('artist'):
+            artist = ', '.join(str(a.get('name') if isinstance(a, dict) else a) for a in tr['artists'])
+        dur = _track_field(tr, 'duration_s', 'duration', default=0) or 0
+        try:
+            dur = float(dur)
+            if dur > 10000:  # milissegundos
+                dur /= 1000
+        except (TypeError, ValueError):
+            dur = 0
+        ex = index.find(title, artist, dur, str(_track_field(tr, 'isrc')))
+        if ex is None:
+            out.append(DedupeDecision(i, tr, None, 'download'))
+        elif existing_is_adequate(ex, requested_bits(str(_track_field(tr, 'quality')), user_quality)):
+            out.append(DedupeDecision(i, tr, ex, 'skip'))
+        else:
+            out.append(DedupeDecision(i, tr, ex, 'upgrade'))
+    return out

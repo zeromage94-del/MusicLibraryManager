@@ -28,7 +28,9 @@ class NormalizationTests(unittest.TestCase):
 
     def test_version_tags(self):
         self.assertEqual(version_tags('Midnight City (Live)'), frozenset({'live'}))
-        self.assertEqual(version_tags('Midnight City (Remastered)'), frozenset())
+        self.assertEqual(version_tags('Midnight City (Remastered 2011)'), frozenset({'remaster'}))
+        self.assertEqual(version_tags('Ao Vivo em SP'), frozenset({'live'}))
+        self.assertEqual(version_tags('Midnight City'), frozenset())
         self.assertIn('remix', version_tags('Midnight City - Eric Prydz Remix'))
 
     def test_artist_normalization(self):
@@ -41,7 +43,7 @@ class DuplicateTests(unittest.TestCase):
     def test_prefers_best_quality_copy(self):
         g = find_duplicate_groups([
             _entry('a/Last Nite.m4a', 'Last Nite', 'The Strokes'),
-            _entry('b/Last Nite.flac', 'Last Nite (Remastered)', 'The Strokes', bits=24, sr=96000),
+            _entry('b/Last Nite.flac', 'Last Nite (feat. Ninguém)', 'The Strokes', bits=24, sr=96000),
             _entry('c/Last Nite.flac', 'Last Nite', 'Strokes, The', bits=16),
         ])
         self.assertEqual(len(g), 1)
@@ -52,6 +54,7 @@ class DuplicateTests(unittest.TestCase):
         g = find_duplicate_groups([
             _entry('1.flac', 'Kids', 'MGMT', dur=302),
             _entry('2.flac', 'Kids (Live)', 'MGMT', dur=310),
+            _entry('4.flac', 'Kids (Remastered)', 'MGMT', dur=302),
             _entry('3.flac', 'Kids', 'MGMT', dur=180),  # homônima, outra faixa
         ])
         self.assertEqual(g, [])
@@ -184,6 +187,66 @@ class LrclibPickTests(unittest.TestCase):
                 {'trackName': 'Kids', 'artistName': 'MGMT', 'syncedLyrics': '[00:01.00] certa'}]
         self.assertEqual(pick_best_lrclib_lyrics(rows, 'Kids', 'MGMT'), '[00:01.00] certa')
         self.assertEqual(pick_best_lrclib_lyrics([], 'Kids', 'MGMT'), '')
+
+
+class PreDownloadDedupeTests(unittest.TestCase):
+    def _index(self, entries):
+        from library_tools import LibraryIndex
+        idx = LibraryIndex()
+        for e in entries:
+            idx.entries[str(e.path)] = e
+        idx._rebuild()
+        return idx
+
+    def test_plan_skip_upgrade_download_and_versions(self):
+        from library_tools import plan_downloads
+        flac16 = _entry('/m/MGMT - Kids.flac', 'Kids', 'MGMT', dur=302, bits=16, sr=44100)
+        flac16.isrc = 'USSM10703620'
+        mp3 = _entry('/m/Strokes - Last Nite.mp3', 'Last Nite', 'The Strokes', dur=197, bits=0, sr=44100)
+        idx = self._index([flac16, mp3])
+        tracks = [
+            {'title': 'Kids', 'artist': 'MGMT', 'duration_s': 303, 'quality': 'LOSSLESS'},
+            {'title': 'Kids', 'artist': 'MGMT', 'duration_s': 303, 'quality': 'HI_RES_LOSSLESS'},
+            {'title': 'Last Nite', 'artist': 'Strokes, The', 'duration_s': 197, 'quality': 'LOSSLESS'},
+            {'title': 'Kids (Live)', 'artist': 'MGMT', 'duration_s': 330, 'quality': 'LOSSLESS'},
+            {'title': 'Kids (Remastered)', 'artist': 'MGMT', 'duration_s': 302, 'quality': 'LOSSLESS'},
+            {'title': 'Qualquer Nome', 'artist': 'Outro', 'isrc': 'ussm10703620', 'quality': 'LOSSLESS'},
+            {'name': 'Kids', 'artists': ['MGMT'], 'duration': 302000},
+        ]
+        acts = [d.action for d in plan_downloads(tracks, idx, 'max')]
+        self.assertEqual(acts, ['skip', 'upgrade', 'upgrade', 'download', 'download', 'skip', 'skip'])
+        self.assertEqual([d.action for d in plan_downloads(tracks[:2], idx, 'high')], ['skip', 'skip'])
+
+    def test_feat_and_accents(self):
+        from library_tools import plan_downloads
+        e = _entry('/m/x.flac', 'Coração (feat. Ana)', 'Beyoncé & Jay-Z', dur=200)
+        idx = self._index([e])
+        tr = {'title': 'Coracao', 'artist': 'Beyonce', 'duration_s': 201, 'quality': 'LOSSLESS'}
+        self.assertEqual(plan_downloads([tr], idx, 'max')[0].action, 'skip')
+
+    def test_incremental_refresh_and_cache(self):
+        from library_tools import LibraryIndex
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'lib'
+            root.mkdir()
+            (root / 'MGMT - Kids.flac').write_bytes(FLAC_HEAD)
+            (root / 'broken.flac').write_bytes(b'')
+            reads = []
+            reader = lambda p: (reads.append(p.name), TrackEntry(path=p, size=p.stat().st_size))[1]
+            cache = Path(tmp) / 'index.json'
+            idx = LibraryIndex(cache, reader=reader)
+            st = idx.refresh([root])
+            self.assertEqual((st['files'], st['added']), (1, 2))
+            idx.save()
+            idx2 = LibraryIndex(cache, reader=reader)
+            reads.clear()
+            st2 = idx2.refresh([root])
+            self.assertEqual(reads, [])                      # nada mudou: zero leituras
+            self.assertEqual(st2['files'], 1)
+            self.assertIsNotNone(idx2.find('Kids', 'MGMT'))
+            (root / 'MGMT - Kids.flac').unlink()
+            self.assertEqual(idx2.refresh([root])['removed'], 1)
+            self.assertIsNone(idx2.find('Kids', 'MGMT'))
 
 
 if __name__ == '__main__':
