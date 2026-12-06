@@ -118,3 +118,19 @@ Casamento Spotify→TIDAL: revisado, não alterado. `rank_tidal_candidates` já 
 Testes nesta máquina (Linux, PySide6 offscreen): 109 passam; 5 de `test_downloads.py` falham porque o tiddl instalado aqui é o 3.x e esses testes usam a API 2.x (`tiddl.api`), já falhavam antes desta rodada (eram 93 passando e os mesmos 5 falhando). No CI Windows (`build-windows.yml`) testes, capturas e a compilação do EXE/Setup/Portátil passaram.
 
 Redesenho completo da interface, auditoria de código morto e medições de desempenho **não** foram feitos nesta rodada.
+
+## 12. Quarta rodada — motores autorizados e ícones (branch `claude/jolly-tesla-vg3esf`)
+
+O usuário autorizou melhorar os motores de download e refinar a interface do PC com a referência Apple Music. O que **não** mudou continua valendo: nada que use tokens/contas de terceiros, chaves extraídas de apps oficiais ou contorno de proteção de conteúdo foi alterado ou melhorado (ver §4 e §11); o trabalho é só sobre a transferência de bytes já autorizados pela conta do próprio usuário e sobre a interface.
+
+**Confiabilidade do download (novo `download_robust.py`):**
+- `fetch_to_buffer`: retenta falhas transitórias com backoff + jitter; retoma de onde parou via HTTP Range quando o CDN permite; rejeita payload vazio/truncado (tamanho mínimo + assinatura do contêiner) antes de gravar.
+- TIDAL nativo: stream único e cada segmento DASH passam pelo helper; grava em `.part` e renomeia (atômico).
+- yt-dlp: `retries`/`fragment_retries`/`extractor_retries`, backoff e `continuedl`.
+- 13 testes novos (`test_download_robust.py`) com sessão falsa, sem rede.
+
+**CI mais honesto:** o passo de testes do Windows rodava unittest e depois o stress test; no PowerShell o sucesso seguia só o último comando, então falhas de teste ficavam escondidas. Corrigido: cada comando propaga o código de saída. Agora o verde do CI significa que os 127 testes passaram de fato (confirmado: "Ran 127 tests ... OK").
+
+**Interface:** todos os botões do player (equalizador, timer, favorito, mini player, volume e os do mini-player) passaram de emoji para ícones vetoriais desenhados por `QPainter`, consistentes com os controles centrais que já eram vetoriais. Nenhum arquivo de asset novo; nada de função mudou.
+
+O refresh de token TIDAL já era robusto (renova 24h antes de expirar, a cada 120s com o app aberto) — revisado, mantido. Casamento Spotify→TIDAL revisado, sem alteração.
