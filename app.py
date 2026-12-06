@@ -7066,6 +7066,39 @@ class MainWindow(QMainWindow):
 
         self._run_bg(task, done)
 
+    def _render_blurred_backdrop(self, pix: QPixmap) -> str:
+        """Gera a capa desfocada e escurecida usada atrás do player em tela cheia. Retorna o caminho do PNG."""
+        try:
+            small = pix.toImage().scaled(28, 28, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            big = small.scaled(640, 640, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            canvas = QImage(640, 640, QImage.Format_RGB32)
+            canvas.fill(QColor('#080808'))
+            p = QPainter(canvas)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.setOpacity(0.55)
+            p.drawImage(0, 0, big)
+            p.setOpacity(1.0)
+            shade = QLinearGradient(0, 0, 0, 640)
+            shade.setColorAt(0.0, QColor(8, 8, 8, 120))
+            shade.setColorAt(0.6, QColor(8, 8, 8, 190))
+            shade.setColorAt(1.0, QColor(8, 8, 8, 250))
+            p.fillRect(0, 0, 640, 640, shade)
+            p.end()
+            out_dir = app_data() / 'np_backdrops'
+            out_dir.mkdir(parents=True, exist_ok=True)
+            key = hashlib.sha1(bytes(small.constBits())).hexdigest()[:16]
+            out = out_dir / f'{key}.png'
+            if not out.is_file():
+                canvas.save(str(out), 'PNG')
+                for old in sorted(out_dir.glob('*.png'), key=lambda q: q.stat().st_mtime)[:-20]:
+                    try:
+                        old.unlink()
+                    except OSError:
+                        pass
+            return out.as_posix()
+        except Exception:
+            return ''
+
     def _apply_pixmap_visuals(self, pix: QPixmap, title: str = '', artist: str = '', meta_line: str = ''):
         r_bg, g_bg, b_bg = 24, 30, 38
         if not pix.isNull():
@@ -7094,7 +7127,9 @@ class MainWindow(QMainWindow):
                 self.np_cover_lbl.setPixmap(pix.scaled(460, 460, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             if hasattr(self, 'np_radio_thumb'):
                 self.np_radio_thumb.setPixmap(pix.scaled(44, 44, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+            self._np_blur_bg_path = self._render_blurred_backdrop(pix)
         else:
+            self._np_blur_bg_path = ''
             for lbl_name, txt in (('lib_banner_cover', '♫'), ('art_cover_lbl', '♦'), ('bottom_art_thumb', '♦'), ('np_cover_lbl', '♦'), ('np_radio_thumb', '♫')):
                 lbl = getattr(self, lbl_name, None)
                 if lbl is not None:
@@ -7102,7 +7137,14 @@ class MainWindow(QMainWindow):
                     lbl.setText(txt)
 
         new_rgb = (r_bg, g_bg, b_bg)
-        if getattr(self, '_last_theme_rgb', None) != new_rgb:
+        blur_path = getattr(self, '_np_blur_bg_path', '')
+        if blur_path and hasattr(self, 'now_playing_page'):
+            # Capa desfocada ao fundo da tela de letras/player (escurecida para manter a leitura)
+            self._last_theme_rgb = None
+            self.now_playing_page.setStyleSheet(
+                f'QFrame#nowplaying {{ border-image: url("{blur_path}") 0 0 0 0 stretch stretch; border-radius:0px; }}'
+            )
+        elif getattr(self, '_last_theme_rgb', None) != new_rgb:
             self._last_theme_rgb = new_rgb
             if hasattr(self, 'lib_art_banner'):
                 self.lib_art_banner.setStyleSheet(

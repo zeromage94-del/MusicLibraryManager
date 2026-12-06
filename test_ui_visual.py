@@ -26,6 +26,19 @@ LRC = ('[00:01.00]Primeira linha da letra\n[00:04.00]Segunda linha em destaque d
        '[00:07.00]Terceira linha que vem a seguir\n[00:10.00]Quarta linha\n[00:13.00]Quinta linha\n')
 
 
+def _demo_cover():
+    from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPixmap
+    pix = QPixmap(400, 400)
+    p = QPainter(pix)
+    g = QLinearGradient(0, 0, 400, 400)
+    g.setColorAt(0, QColor('#7a1f5c'))
+    g.setColorAt(0.5, QColor('#d4af37'))
+    g.setColorAt(1, QColor('#123a6b'))
+    p.fillRect(0, 0, 400, 400, g)
+    p.end()
+    return pix
+
+
 def _report_min_widths(win, mlm_app):
     """Imprime no log do CI quem força a largura mínima da janela (diagnóstico de responsividade)."""
     from PySide6.QtWidgets import QWidget
@@ -80,6 +93,7 @@ class UiVisualTests(unittest.TestCase):
                     ('letras', lambda: (win._switch(mlm_app.TAB_NOW_PLAYING),
                                         win.np_drawer.isHidden() and win._open_np_drawer('lyrics'),
                                         win._load_np_content('lyrics'),
+                                        win._apply_pixmap_visuals(_demo_cover(), 'Faixa de Teste', 'Artista', 'FLAC 24-bit / 96 kHz'),
                                         win.np_lyrics_view.set_lyrics(LRC), win.np_lyrics_view.update_position(4200),
                                         win.np_sync_bar.setVisible(True))),
                 ]

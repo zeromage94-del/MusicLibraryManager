@@ -50,7 +50,7 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: ZeroMusic-v1.1-Windows-x64
+          name: ZeroMusic-v1.2-Windows-x64
           path: release/ZeroMusic_*
       - name: Publicar Release (tag v* ou execução manual com release_tag)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
@@ -64,7 +64,12 @@ jobs:
           body: |
             **Zero Music para Windows x64**
 
-            - `ZeroMusic_Setup_v1.1_Windows_x64.exe`: instalador (não exige administrador)
-            - `ZeroMusic_Portatil_v1.1_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
+            - `ZeroMusic_Setup_v1.2_Windows_x64.exe`: instalador (não exige administrador)
+            - `ZeroMusic_Portatil_v1.2_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
 
-            Novidades: 🧹 Verificar Biblioteca (duplicatas, arquivos corrompidos e quarentena segura), letras LRCLIB mais precisas, cache anti-duplicata estável com downloads simultâneos, tokens mascarados nos logs e build do instalador corrigido.
+            Novidades da v1.2:
+            - Visual Black & Gold Glass: nova barra lateral (Início, Músicas, Artistas, Álbuns, Favoritos, Downloads, Histórico), player inferior de vidro escuro e estados claros nos botões.
+            - Letras com o motor do YumaPlayer: linha atual em dourado e centralizada, rolagem suave, ajuste manual de sincronia salvo por música, cache local, capa desfocada ao fundo.
+            - Antes de baixar, o app confere a biblioteca (ISRC, título, artista, duração e qualidade) e pula o que você já tem; versões diferentes (remaster, live, remix) nunca contam como duplicata.
+            - Biblioteca com busca instantânea, visões por artista e álbum, favoritos e volume lembrado entre sessões.
+            - Interface testada em 1280x720, 1366x768, 1920x1080 e 2560x1440.
