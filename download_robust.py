@@ -142,7 +142,6 @@ def fetch_to_buffer(
     buf = bytearray()
     resume_ok = False
     last_exc: Optional[BaseException] = None
-    total_len = expected_length
 
     for attempt in range(max_retries + 1):
         if cancel_check and cancel_check():
@@ -165,7 +164,6 @@ def fetch_to_buffer(
                     resume_ok = _server_allows_range(r)
                     cl = _content_length(r)
                     if cl is not None:
-                        total_len = (cl if expected_length is None else expected_length)
                         if expected_length is None:
                             expected_length = cl
                 elif status != 206:

@@ -25,8 +25,6 @@ display refresh rate, by design.
 
 from __future__ import annotations
 
-from typing import Optional
-
 # Clamp the per-frame cadence to a sane band. 180 Hz is the stated ceiling; going
 # below 60 would make continuous animations choppy, above 180 wastes CPU for no
 # perceptible gain in this UI.

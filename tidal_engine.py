@@ -13,10 +13,8 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 import requests
-from requests.adapters import HTTPAdapter
 
-from flac_matcher import norm
-from audio_engine import _fast_v1_track_search, _load_match_cache, init_global_session_pool, log_perf, make_pooled_session, rank_tidal_candidates, search_tidal_v2_tracks
+from audio_engine import _fast_v1_track_search, init_global_session_pool, log_perf, make_pooled_session, rank_tidal_candidates, search_tidal_v2_tracks
 from download_robust import DownloadError, fetch_to_buffer, verify_audio_payload
 
 NO_WINDOW = (getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0x00004000)) if os.name == 'nt' else 0

@@ -20,11 +20,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-import requests
 
 from PySide6.QtCore import (
     Property, QAbstractNativeEventFilter, QEasingCurve, QEvent, QObject, QPointF, QProcess,
-    QProcessEnvironment, QPropertyAnimation, QRect, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal,
+    QPropertyAnimation, QRect, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
     QColor, QDesktopServices, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath,
@@ -46,7 +45,6 @@ from audio_engine import (
     _get_pooled_session,
     apply_replaygain,
     copy_files_to_mtp,
-    copy_folder_to_device,
     export_compact_copy,
     extract_embedded_cover_bytes,
     extract_local_track_credits,
