@@ -105,5 +105,21 @@ class MainWindowQolTest(unittest.TestCase):
             qa.processEvents()
 
 
+class EtaTests(unittest.TestCase):
+    def test_no_estimate_without_enough_data(self):
+        self.assertIsNone(ui_qol.estimate_remaining_s(5, 50))
+        self.assertIsNone(ui_qol.estimate_remaining_s(60, 1))
+        self.assertIsNone(ui_qol.estimate_remaining_s(60, 100))
+        self.assertIsNone(ui_qol.estimate_remaining_s(60, None))
+
+    def test_linear_estimate_and_format(self):
+        self.assertAlmostEqual(ui_qol.estimate_remaining_s(60, 25), 180)
+        self.assertEqual(ui_qol.format_eta(180), '~3 min restantes')
+        self.assertEqual(ui_qol.format_eta(42), '~45 s restantes')
+        self.assertEqual(ui_qol.format_eta(3900), '~1 h 05 min restantes')
+        self.assertEqual(ui_qol.format_eta(None), '')
+
+
+
 if __name__ == '__main__':
     unittest.main()

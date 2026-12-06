@@ -6731,6 +6731,12 @@ class MainWindow(QMainWindow):
             lbl = f'{cur}/{tot} ({pct}%)' if (cur and tot) else f'{pct}%'
             if spd:
                 lbl += f' • {spd}'
+            started = getattr(self, '_job_started_t', {})
+            started.setdefault(row, now)
+            self._job_started_t = started
+            eta = ui_qol.format_eta(ui_qol.estimate_remaining_s(now - started[row], pct))
+            if eta:
+                lbl += f' • {eta}'
             self._status(row, lbl)
         elif spd:
             self._status(row, spd)
@@ -6745,6 +6751,7 @@ class MainWindow(QMainWindow):
 
     def _on_worker_finished(self, row: int, res: dict):
         was_pre_cancelled = row in self._cancelling_jobs and row not in self.active_jobs
+        getattr(self, '_job_started_t', {}).pop(row, None)
         job = self.active_jobs.pop(row, None) or self._cancelling_jobs.pop(row, None)
         if job and job.get('worker'):
             self._finishing_workers.add(job['worker'])

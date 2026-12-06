@@ -224,6 +224,33 @@ class DiagnosticsOverlay(QLabel):
         self.move(par.width() - self.width() - 16, par.height() - self.height() - 110)
 
 
+def estimate_remaining_s(elapsed_s: float, pct) -> float | None:
+    """Linear estimate of the seconds left for a job from its own elapsed time and percent.
+
+    Returns None while there is too little data to say anything honest (under 10 s or 3 %).
+    """
+    try:
+        pct = float(pct)
+    except (TypeError, ValueError):
+        return None
+    if elapsed_s < 10 or pct < 3 or pct >= 100:
+        return None
+    return elapsed_s * (100.0 - pct) / pct
+
+
+def format_eta(seconds: float | None) -> str:
+    """'~45 s restantes', '~3 min restantes', '~1 h 05 min restantes' (empty when unknown)."""
+    if seconds is None or seconds < 0:
+        return ''
+    s = int(round(seconds))
+    if s < 60:
+        return f'~{max(5, (s + 4) // 5 * 5)} s restantes'
+    m = (s + 30) // 60
+    if m < 60:
+        return f'~{m} min restantes'
+    return f'~{m // 60} h {m % 60:02d} min restantes'
+
+
 SHORTCUTS_HELP = [
     ('Ctrl+K', 'Ir para a busca / colar link'),
     ('Espaço', 'Tocar / pausar'),
