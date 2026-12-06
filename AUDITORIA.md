@@ -102,3 +102,19 @@ Nenhuma adicionada ou removida. `library_tools.py` usa apenas a biblioteca padr�
 - Escolha de letras do LRCLIB portada do `LrcLib.kt`: filtra por duração (±2 s), prefere letra sincronizada e, sem duração, ordena por semelhança de título/artista. Antes pegava o primeiro resultado, que podia ser outra versão da música.
 
 **Motores de download não foram portados entre as plataformas.** Levar o motor TIDAL do Windows (credenciais de cliente de terceiros) para o Android, ou os proxies Qobuz/TIDAL do Yuma para o Windows, significaria escrever novo código de obtenção de áudio sem autorização dos serviços. Cada app mantém o seu motor exatamente como estava.
+
+## 11. Terceira rodada — metadados (branch `claude/jolly-tesla-vg3esf`)
+
+| Problema | Causa encontrada | Correção | Verificado |
+|---|---|---|---|
+| Downloads Spotify/YouTube Music saíam com poucos metadados | `_tag_spotify_local_file` gravava só 4 campos em M4A/MP3 e engolia erros; o número da faixa na playlist era gravado como número da faixa do álbum | Novo `track_metadata.py`: grava título, artistas, álbum, artista do álbum, data, faixa/disco, ISRC, gênero e capa em FLAC, MP3, M4A, Opus e OGG; erros vão para o `performance.log` (`TAG_ERR`) | Testes com arquivos reais gerados pelo ffmpeg nos 5 formatos |
+| Álbum das faixas do YouTube Music = nome da playlist | A prévia usava o título da playlist quando a faixa não trazia álbum | Marca `album_is_playlist`; nesse caso o álbum não é gravado | Teste |
+| Fallback yt-dlp após 404 do TIDAL saía sem tags | O arquivo alternativo não recebia os dados da faixa TIDAL | Recebe título, artista, álbum, ISRC, faixa/disco e capa 1280px da faixa original | Teste |
+| Biblioteca não mostrava os metadados da faixa selecionada e trocava a capa da música tocando | Seleção atualizava o player | Painel lateral "Detalhes" (capa, qualidade real, todos os campos, o que falta); a capa do player só muda se nada está tocando | `test_metadata_panel.py` com a janela real (offscreen) |
+| Músicas antigas sem metadados | — | Botão "🏷 Recuperar Metadados" (lote, cancelável) e "Completar metadados desta faixa": usa os dados conhecidos do download e o MusicBrainz/Cover Art Archive (ISRC primeiro; por busca só com título exato, mesma versão, artista e duração ±4 s, score ≥ 90). Só preenche o que está vazio; nunca inventa nem apaga | Testes com MusicBrainz simulado; **não** testado contra o serviço real |
+
+Casamento Spotify→TIDAL: revisado, não alterado. `rank_tidal_candidates` já põe o ISRC idêntico em primeiro e recusa versões diferentes (remix, ao vivo, etc.); sem conta TIDAL neste ambiente, mudanças ali não poderiam ser testadas.
+
+Testes nesta máquina (Linux, PySide6 offscreen): 109 passam; 5 de `test_downloads.py` falham porque o tiddl instalado aqui é o 3.x e esses testes usam a API 2.x (`tiddl.api`), já falhavam antes desta rodada (eram 93 passando e os mesmos 5 falhando). No CI Windows (`build-windows.yml`) testes, capturas e a compilação do EXE/Setup/Portátil passaram.
+
+Redesenho completo da interface, auditoria de código morto e medições de desempenho **não** foram feitos nesta rodada.
