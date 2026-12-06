@@ -147,12 +147,14 @@ def fetch_to_buffer(
     for attempt in range(max_retries + 1):
         if cancel_check and cancel_check():
             return bytes(buf)
-        headers = {}
+        kwargs = {'timeout': timeout, 'stream': True}
         if resume_ok and buf:
-            headers['Range'] = f'bytes={len(buf)}-'
+            # Only send headers when actually resuming, so this stays compatible
+            # with session objects whose .get() does not accept a headers kwarg.
+            kwargs['headers'] = {'Range': f'bytes={len(buf)}-'}
         try:
             sess = session_factory()
-            with sess.get(url, timeout=timeout, stream=True, headers=headers) as r:
+            with sess.get(url, **kwargs) as r:
                 status = getattr(r, 'status_code', 200)
                 # A fresh (non-resume) request that is a retryable status: raise to retry.
                 if status in _RETRY_STATUS:
