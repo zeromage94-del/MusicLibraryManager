@@ -32,12 +32,25 @@ jobs:
         run: |
           python -m unittest discover -s . -p "test_*.py" -v
           python stress_test_zero_music.py
+      - name: Capturas da interface (4 resolucoes)
+        if: always() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/claude/')
+        shell: bash
+        env:
+          ZM_SCREENSHOT_DIR: ui_screens
+        run: |
+          python -m unittest test_ui_visual -v || true
+          if [ -d ui_screens ] && [ -n "$(ls -A ui_screens)" ]; then
+            cd ui_screens
+            git init -q && git checkout -q -b shots && git add -A
+            git -c user.name=zero-music-ci -c user.email=ci@users.noreply.github.com commit -qm "capturas ${{ github.sha }}"
+            git push -q "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}" shots:refs/heads/ui-screenshots/run-${{ github.run_id }}
+          fi
       - name: Compilar ZeroMusic.exe + Setup + Portatil
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: ZeroMusic-v1.1-Windows-x64
+          name: ZeroMusic-v1.2-Windows-x64
           path: release/ZeroMusic_*
       - name: Publicar Release (tag v* ou execução manual com release_tag)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
@@ -51,7 +64,12 @@ jobs:
           body: |
             **Zero Music para Windows x64**
 
-            - `ZeroMusic_Setup_v1.1_Windows_x64.exe`: instalador (não exige administrador)
-            - `ZeroMusic_Portatil_v1.1_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
+            - `ZeroMusic_Setup_v1.2_Windows_x64.exe`: instalador (não exige administrador)
+            - `ZeroMusic_Portatil_v1.2_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
 
-            Novidades: 🧹 Verificar Biblioteca (duplicatas, arquivos corrompidos e quarentena segura), letras LRCLIB mais precisas, cache anti-duplicata estável com downloads simultâneos, tokens mascarados nos logs e build do instalador corrigido.
+            Novidades da v1.2:
+            - Visual Black & Gold Glass: nova barra lateral (Início, Músicas, Artistas, Álbuns, Favoritos, Downloads, Histórico), player inferior de vidro escuro e estados claros nos botões.
+            - Letras com o motor do YumaPlayer: linha atual em dourado e centralizada, rolagem suave, ajuste manual de sincronia salvo por música, cache local, capa desfocada ao fundo.
+            - Antes de baixar, o app confere a biblioteca (ISRC, título, artista, duração e qualidade) e pula o que você já tem; versões diferentes (remaster, live, remix) nunca contam como duplicata.
+            - Biblioteca com busca instantânea, visões por artista e álbum, favoritos e volume lembrado entre sessões.
+            - Interface testada em 1280x720, 1366x768, 1920x1080 e 2560x1440.

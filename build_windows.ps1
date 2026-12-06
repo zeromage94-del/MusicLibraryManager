@@ -55,9 +55,9 @@ if ($chk.ExitCode -ne 0) { throw "ZeroMusic.exe --build-check falhou (exit=$($ch
 Get-Process -Name ZeroMusic -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
 Write-Host 'Build-check OK'
 
-Write-Host '5/5 - Gerando ZIP Portatil + Instalador Setup v1.1'
+Write-Host '5/5 - Gerando ZIP Portatil + Instalador Setup v1.2'
 Get-ChildItem release/MusicLibraryManager_* -ErrorAction SilentlyContinue | Remove-Item -Force
-$portable = Join-Path $root 'release/ZeroMusic_Portatil_v1.1_Windows_x64.zip'
+$portable = Join-Path $root 'release/ZeroMusic_Portatil_v1.2_Windows_x64.zip'
 if (Test-Path $portable) { Remove-Item $portable -Force }
 Compress-Archive -Path $bin -DestinationPath $portable -CompressionLevel Optimal
 
@@ -73,7 +73,7 @@ if (-not $SkipInstaller) {
    } else { $isccPath = $iscc.Source }
    & $isccPath 'packaging/ZeroMusic.iss'
    if ($LASTEXITCODE -ne 0) { throw 'Falha Inno Setup' }
-   $setup = Join-Path $root 'release/ZeroMusic_Setup_v1.1_Windows_x64.exe'
+   $setup = Join-Path $root 'release/ZeroMusic_Setup_v1.2_Windows_x64.exe'
    if (-not (Test-Path $setup)) { throw 'Setup.exe nao gerado' }
 }
 Get-ChildItem release/* | ForEach-Object { Write-Host ($_.Name + ': ' + $_.Length + ' bytes') }
