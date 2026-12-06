@@ -61,7 +61,7 @@ jobs:
           }
       - uses: actions/upload-artifact@v4
         with:
-          name: ZeroMusic-v1.4-Windows-x64
+          name: ZeroMusic-v1.5-Windows-x64
           path: release/ZeroMusic_*
       - name: Publicar Release (tag v* ou execução manual com release_tag)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
@@ -75,8 +75,14 @@ jobs:
           body: |
             **Zero Music para Windows x64**
 
-            - `ZeroMusic_Setup_v1.4_Windows_x64.exe`: instalador (não exige administrador)
-            - `ZeroMusic_Portatil_v1.4_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
+            - `ZeroMusic_Setup_v1.5_Windows_x64.exe`: instalador (não exige administrador)
+            - `ZeroMusic_Portatil_v1.5_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
+
+            Novidades da v1.5.0:
+            - Motores de download mais resistentes: novas tentativas com espera progressiva, retomada por faixa de bytes (Range) quando o servidor permite, e verificação de tamanho e assinatura do contêiner antes de salvar — um arquivo truncado ou vazio nunca mais é gravado como concluído. Gravação atômica via arquivo `.part`.
+            - Ícones e botões do player vetorizados (desenhados em tempo real, sem emojis): favoritos, equalizador, timer para dormir, mini player, fila e volume, com cor dourada de destaque.
+            - Suporte a monitores de alta taxa de atualização: as animações contínuas (ondas, pulso) seguem a taxa do monitor detectada (60 a 180 Hz) em vez de 60 Hz fixos. O relógio de áudio continua independente da taxa de tela.
+            - Opção "Reduzir animações" em Configurações, para acessibilidade e para economizar CPU.
 
             Novidades da v1.4.1:
             - Mini player flutuante sempre por cima (botão ▭ ou Ctrl+M).
