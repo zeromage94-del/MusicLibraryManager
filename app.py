@@ -2140,6 +2140,95 @@ class PowerampWaveformBar(QWidget):
         p.end()
 
 
+class MiniPlayer(QWidget):
+    """Mini player flutuante (sempre por cima): capa, faixa e controles. Arraste para mover."""
+
+    def __init__(self, host: 'MainWindow'):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.host = host
+        self.setObjectName('mini_player')
+        self.setAttribute(Qt.WA_TranslucentBackground, False)
+        self.setFixedSize(360, 92)
+        self.setStyleSheet(
+            '#mini_player{background:#101010;border:1px solid #8C6A18;border-radius:14px;}'
+            'QLabel{color:#F2F0E8;} QLabel#mini_sub{color:#929292;font-size:11px;}'
+            'QPushButton{background:transparent;color:#F2F0E8;border:none;font-size:16px;}'
+            'QPushButton:hover{color:#F5D76E;}'
+        )
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(10)
+        self.cover = QLabel('♦')
+        self.cover.setFixedSize(72, 72)
+        self.cover.setAlignment(Qt.AlignCenter)
+        self.cover.setStyleSheet('background:#171717;border-radius:8px;color:#D4AF37;font-size:24px;')
+        lay.addWidget(self.cover)
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        self.title = QLabel('')
+        self.title.setStyleSheet('font-weight:800;')
+        self.title.setMinimumWidth(1)
+        self.sub = QLabel('')
+        self.sub.setObjectName('mini_sub')
+        self.sub.setMinimumWidth(1)
+        col.addWidget(self.title)
+        col.addWidget(self.sub)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        for txt, tip, fn in (('⏮', 'Anterior', host._play_prev_track), ('⏯', 'Tocar/pausar', host._toggle_play_pause),
+                             ('⏭', 'Próxima', host._play_next_track), ('⤢', 'Voltar à janela principal', self._restore)):
+            b = QPushButton(txt)
+            b.setToolTip(tip)
+            b.setFixedSize(34, 28)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        row.addStretch()
+        col.addLayout(row)
+        lay.addLayout(col, stretch=1)
+        self._drag = None
+        self._timer = QTimer(self)
+        self._timer.setInterval(500)
+        self._timer.timeout.connect(self.sync)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.sync()
+        self._timer.start()
+
+    def hideEvent(self, e):
+        self._timer.stop()
+        super().hideEvent(e)
+
+    def sync(self):
+        h = self.host
+        fm = self.title.fontMetrics()
+        self.title.setText(fm.elidedText(h.bottom_title.text(), Qt.ElideRight, 250))
+        self.sub.setText(self.sub.fontMetrics().elidedText(h.bottom_sub.text(), Qt.ElideRight, 250))
+        pm = h.bottom_art_thumb.pixmap()
+        if pm is not None and not pm.isNull():
+            self.cover.setPixmap(pm.scaled(72, 72, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+        else:
+            self.cover.setText('♦')
+
+    def _restore(self):
+        self.hide()
+        self.host.showNormal()
+        self.host.raise_()
+        self.host.activateWindow()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None and e.buttons() & Qt.LeftButton:
+            self.move(e.globalPosition().toPoint() - self._drag)
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+        self.host.settings.setValue('miniPlayerPos', f'{self.x()},{self.y()}')
+
+
 class AnimatedNavButton(QPushButton):
     """Sidebar navigation item with smooth 160ms wash fade and glowing left accent indicator."""
 
@@ -4354,6 +4443,12 @@ class MainWindow(QMainWindow):
         self.bottom_fav_btn.setToolTip('Favoritar a música atual (arquivos locais)')
         self.bottom_fav_btn.clicked.connect(self._toggle_current_favorite)
         br.addWidget(self.bottom_fav_btn)
+        self.bottom_mini_btn = QPushButton('▭')
+        self.bottom_mini_btn.setObjectName('player_icon')
+        self.bottom_mini_btn.setFixedSize(30, 30)
+        self.bottom_mini_btn.setToolTip('Mini player flutuante (Ctrl+M)')
+        self.bottom_mini_btn.clicked.connect(self.toggle_mini_player)
+        br.addWidget(self.bottom_mini_btn)
         br.addWidget(b_np_lyr)
         br.addWidget(b_np)
         br.addWidget(vol_lbl)
@@ -4388,6 +4483,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_MediaNext), self, activated=self._play_next_track)
         QShortcut(QKeySequence(Qt.Key_MediaPrevious), self, activated=self._play_prev_track)
         QShortcut(QKeySequence(Qt.Key_F11), self, activated=self._toggle_os_fullscreen)
+        QShortcut(QKeySequence('Ctrl+M'), self, activated=self.toggle_mini_player)
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._toggle_play_pause_space)
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._on_escape_pressed)
 
@@ -5099,6 +5195,19 @@ class MainWindow(QMainWindow):
         self.anim_chk.setChecked(str(self.settings.value('animations', 'true')) == 'true')
         self.anim_chk.toggled.connect(lambda on: self.settings.setValue('animations', 'true' if on else 'false'))
         play.addWidget(self.anim_chk)
+
+        bk = self._card(layout)
+        bk.addWidget(QLabel('<b>Backup das configurações</b>'))
+        bk.addWidget(QLabel('Salva preferências, favoritos e ajustes num arquivo .json para levar a outro PC. '
+                            'Senhas e tokens (TIDAL, Spotify, IA) ficam no cofre do Windows e não entram no arquivo.'))
+        brow = FlowLayout(spacing=8)
+        b_exp = QPushButton('Exportar configurações…')
+        b_exp.clicked.connect(self.export_settings)
+        b_imp = QPushButton('Importar configurações…')
+        b_imp.clicked.connect(self.import_settings)
+        brow.addWidget(b_exp)
+        brow.addWidget(b_imp)
+        bk.addLayout(brow)
 
         layout.addStretch()
         scroll.setWidget(page)
@@ -9653,10 +9762,118 @@ class MainWindow(QMainWindow):
         if not getattr(self, '_lib_index_started', False):
             self._lib_index_started = True
             QTimer.singleShot(1500, self.refresh_library_index)
+            QTimer.singleShot(900, self._restore_pending_downloads)
         if hasattr(self, '_media_filter') and QApplication.platformName() != 'offscreen':
             self._media_filter.register(int(self.winId()))
 
+    # ---------- mini player, fila que sobrevive ao fechar e backup ----------
+    def toggle_mini_player(self):
+        if not hasattr(self, '_mini_player') or self._mini_player is None:
+            self._mini_player = MiniPlayer(self)
+            pos = str(self.settings.value('miniPlayerPos', '') or '')
+            try:
+                x, y = (int(v) for v in pos.split(','))
+                self._mini_player.move(x, y)
+            except ValueError:
+                scr = QApplication.primaryScreen().availableGeometry()
+                self._mini_player.move(scr.right() - 380, scr.bottom() - 120)
+        if self._mini_player.isVisible():
+            self._mini_player._restore()
+        else:
+            self._mini_player.show()
+            self.showMinimized()
+
+    def _pending_downloads_path(self) -> Path:
+        return app_data() / 'pending_downloads.json'
+
+    def _save_pending_downloads(self):
+        """Guarda o que estava na fila/baixando para oferecer de novo na próxima abertura."""
+        items = []
+        for job in list(self.active_jobs.values()):
+            if isinstance(job.get('url'), str) and job.get('url'):
+                items.append({'svc': job.get('svc'), 'url': job['url'], 'disp': str(job.get('disp') or '')})
+        for q in list(self.queue):
+            if len(q) >= 2 and isinstance(q[1], str) and q[1]:
+                items.append({'svc': q[0], 'url': q[1], 'disp': str(q[8]) if len(q) >= 9 else q[1]})
+        path = self._pending_downloads_path()
+        try:
+            if items:
+                path.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding='utf-8')
+            elif path.exists():
+                path.unlink()
+        except OSError:
+            pass
+
+    def _restore_pending_downloads(self):
+        path = self._pending_downloads_path()
+        if not path.is_file():
+            return
+        try:
+            items = json.loads(path.read_text(encoding='utf-8'))
+            path.unlink()
+        except (OSError, ValueError):
+            return
+        urls = []
+        for it in items if isinstance(items, list) else []:
+            u = str((it or {}).get('url') or '').strip()
+            if u and u not in urls:
+                urls.append(u)
+        if not urls:
+            return
+        self.links.setPlainText('\n'.join(urls))
+        self._log(f'↺ {len(urls)} download(s) não terminaram na última vez e voltaram para a caixa de links. '
+                  'Clique em "Ir / Baixar" para continuar (o anti-duplicata pula o que já baixou).')
+        self.bottom_title.setText(f'{len(urls)} download(s) pendente(s) da última sessão')
+
+    _SECRET_HINTS = ('token', 'secret', 'password', 'senha', 'apikey', 'api_key', 'cookie', 'refresh')
+
+    def export_settings(self):
+        fn, _ = QFileDialog.getSaveFileName(self, 'Exportar configurações', str(Path.home() / 'ZeroMusic_config.json'), 'JSON (*.json)')
+        if not fn:
+            return
+        data = {}
+        for k in self.settings.allKeys():
+            if any(h in k.lower() for h in self._SECRET_HINTS):
+                continue
+            v = self.settings.value(k)
+            if isinstance(v, (str, int, float, bool)) or v is None:
+                data[k] = v
+            elif isinstance(v, (list, tuple)):
+                data[k] = [str(x) for x in v]
+            else:
+                continue
+        payload = {'app': 'Zero Music', 'format': 1, 'settings': data}
+        try:
+            Path(fn).write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding='utf-8')
+            QMessageBox.information(self, APP, f'{len(data)} configurações exportadas para:\n{fn}')
+        except OSError as e:
+            QMessageBox.warning(self, APP, f'Não foi possível salvar: {e}')
+
+    def import_settings(self):
+        fn, _ = QFileDialog.getOpenFileName(self, 'Importar configurações', str(Path.home()), 'JSON (*.json)')
+        if not fn:
+            return
+        try:
+            payload = json.loads(Path(fn).read_text(encoding='utf-8'))
+            data = payload.get('settings') if isinstance(payload, dict) else None
+            if not isinstance(data, dict):
+                raise ValueError('arquivo não é um backup do Zero Music')
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, APP, f'Arquivo inválido: {e}')
+            return
+        n = 0
+        for k, v in data.items():
+            if any(h in str(k).lower() for h in self._SECRET_HINTS):
+                continue
+            self.settings.setValue(str(k), v)
+            n += 1
+        self.settings.sync()
+        QMessageBox.information(self, APP, f'{n} configurações importadas. Feche e abra o Zero Music para aplicar tudo.')
+
     def closeEvent(self, event):
+        if hasattr(self, '_mini_player') and self._mini_player is not None:
+            self._mini_player.close()
+        self._save_pending_downloads()
         if hasattr(self, '_media_filter'):
             self._media_filter.unregister()
         self.shutting_down = True
