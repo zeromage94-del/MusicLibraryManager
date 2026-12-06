@@ -7490,7 +7490,7 @@ class MainWindow(QMainWindow):
                 return self._eq_render(p, preset_k, ffmpeg_bin)
 
             def done_eq(out_p, err):
-                if req_id != self._eq_req_id:
+                if req_id != self._eq_req_id or self.shutting_down:
                     return
                 target_play = out_p if (not err and out_p) else p
                 self.player.setSource(QUrl.fromLocalFile(str(target_play)))
@@ -7591,7 +7591,7 @@ class MainWindow(QMainWindow):
             return self._eq_render(orig_p, k, ffmpeg_bin)
 
         def done(out_p, err):
-            if req_id != self._eq_req_id or err or not out_p:
+            if req_id != self._eq_req_id or err or not out_p or self.shutting_down:
                 return
             self.player.setSource(QUrl.fromLocalFile(str(out_p)))
             self.player.setPosition(resume_pos)
@@ -9198,6 +9198,9 @@ class MainWindow(QMainWindow):
         self.shutting_down = True
         log_perf('APP_CLOSING', active=len(self.active_jobs), queued=len(self.queue))
         self.pause_event.clear()
+        self._finish_crossfade()
+        self._audio_tick.stop()
+        self._eq_req_id += 1
         self.player.stop()
         self.player.setSource(QUrl())
         if hasattr(self, '_thumb_pool'):
@@ -9212,7 +9215,7 @@ class MainWindow(QMainWindow):
                     w.wait(4000)
                 except RuntimeError:
                     pass
-        for w in list(self._finishing_workers) + list(self.bg_workers):
+        for w in list(self._finishing_workers) + list(self.bg_workers) + list(getattr(self, '_workers', ())):
             if w is not None:
                 try:
                     w.wait(4000)
