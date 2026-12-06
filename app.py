@@ -1743,6 +1743,68 @@ def _make_player_icon(kind: str, color: str = '#ffffff', size: int = 20) -> QIco
             sy = 0.16 if dy < 0.5 else -0.16
             p.drawLine(QPointF(s * dx, s * dy), QPointF(s * (dx + sx), s * dy))
             p.drawLine(QPointF(s * dx, s * dy), QPointF(s * dx, s * (dy + sy)))
+    elif kind in ('heart', 'heart_filled'):
+        path = QPainterPath()
+        path.moveTo(s * 0.50, s * 0.78)
+        path.cubicTo(s * 0.04, s * 0.50, s * 0.22, s * 0.16, s * 0.50, s * 0.36)
+        path.cubicTo(s * 0.78, s * 0.16, s * 0.96, s * 0.50, s * 0.50, s * 0.78)
+        if kind == 'heart_filled':
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            p.drawPath(path)
+        else:
+            p.setPen(QPen(col, max(1.7, s * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(path)
+    elif kind == 'sliders':
+        pen = QPen(col, max(1.8, s * 0.10), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        for x_f, knob_f in ((0.26, 0.64), (0.50, 0.34), (0.74, 0.58)):
+            p.drawLine(QPointF(s * x_f, s * 0.18), QPointF(s * x_f, s * 0.82))
+            p.setBrush(col)
+            p.drawEllipse(QPointF(s * x_f, s * knob_f), s * 0.085, s * 0.085)
+            p.setBrush(Qt.NoBrush)
+    elif kind == 'moon':
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        full = QPainterPath()
+        full.addEllipse(QPointF(s * 0.50, s * 0.50), s * 0.34, s * 0.34)
+        cut = QPainterPath()
+        cut.addEllipse(QPointF(s * 0.64, s * 0.40), s * 0.32, s * 0.32)
+        p.drawPath(full.subtracted(cut))
+    elif kind == 'mini':
+        pen = QPen(col, max(1.7, s * 0.085), Qt.SolidLine, Qt.SquareCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.22, s * 0.68, s * 0.56), s * 0.06, s * 0.06)
+        p.setBrush(col)
+        p.drawRoundedRect(QRectF(s * 0.46, s * 0.46, s * 0.30, s * 0.24), s * 0.04, s * 0.04)
+    elif kind == 'queue':
+        pen = QPen(col, max(1.8, s * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        for y_f in (0.30, 0.50):
+            p.drawLine(QPointF(s * 0.18, s * y_f), QPointF(s * 0.82, s * y_f))
+        p.drawLine(QPointF(s * 0.18, s * 0.70), QPointF(s * 0.56, s * 0.70))
+        p.setBrush(col)
+        p.setPen(Qt.NoPen)
+        tri = QPolygonF([QPointF(s * 0.66, s * 0.62), QPointF(s * 0.84, s * 0.72), QPointF(s * 0.66, s * 0.82)])
+        p.drawPolygon(tri)
+    elif kind in ('volume', 'volume_mute'):
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        spk = QPolygonF([
+            QPointF(s * 0.14, s * 0.38), QPointF(s * 0.30, s * 0.38), QPointF(s * 0.46, s * 0.22),
+            QPointF(s * 0.46, s * 0.78), QPointF(s * 0.30, s * 0.62), QPointF(s * 0.14, s * 0.62),
+        ])
+        p.drawPolygon(spk)
+        pen = QPen(col, max(1.6, s * 0.075), Qt.SolidLine, Qt.RoundCap)
+        p.setPen(pen)
+        if kind == 'volume_mute':
+            p.drawLine(QPointF(s * 0.60, s * 0.38), QPointF(s * 0.84, s * 0.62))
+            p.drawLine(QPointF(s * 0.84, s * 0.38), QPointF(s * 0.60, s * 0.62))
+        else:
+            p.setBrush(Qt.NoBrush)
+            p.drawArc(QRectF(s * 0.40, s * 0.28, s * 0.36, s * 0.44), -55 * 16, 110 * 16)
+            p.drawArc(QRectF(s * 0.44, s * 0.18, s * 0.50, s * 0.64), -50 * 16, 100 * 16)
     p.end()
     return QIcon(pix)
 
@@ -2176,9 +2238,11 @@ class MiniPlayer(QWidget):
         col.addWidget(self.sub)
         row = QHBoxLayout()
         row.setSpacing(4)
-        for txt, tip, fn in (('⏮', 'Anterior', host._play_prev_track), ('⏯', 'Tocar/pausar', host._toggle_play_pause),
-                             ('⏭', 'Próxima', host._play_next_track), ('⤢', 'Voltar à janela principal', self._restore)):
-            b = QPushButton(txt)
+        for ic, tip, fn in (('prev', 'Anterior', host._play_prev_track), ('play', 'Tocar/pausar', host._toggle_play_pause),
+                            ('next', 'Próxima', host._play_next_track), ('fullscreen', 'Voltar à janela principal', self._restore)):
+            b = QPushButton()
+            b.setIcon(_make_player_icon(ic, '#ffffff', 16))
+            b.setIconSize(QSize(16, 16))
             b.setToolTip(tip)
             b.setFixedSize(34, 28)
             b.clicked.connect(fn)
@@ -4400,8 +4464,11 @@ class MainWindow(QMainWindow):
         b_np.setToolTip('Tela Cheia do Player')
         b_np.clicked.connect(self._toggle_now_playing_fullscreen)
 
-        vol_lbl = QLabel('🔊')
+        vol_lbl = QLabel()
         vol_lbl.setObjectName('sub')
+        vol_lbl.setPixmap(_make_player_icon('volume', '#a8a8a8', 18).pixmap(18, 18))
+        vol_lbl.setFixedSize(20, 30)
+        vol_lbl.setAlignment(Qt.AlignCenter)
         self.bottom_vol_slider = QSlider(Qt.Horizontal)
         self.bottom_vol_slider.setObjectName('tidalseek')
         self.bottom_vol_slider.setRange(0, 100)
@@ -4419,17 +4486,21 @@ class MainWindow(QMainWindow):
         self.bottom_quality_pill.setObjectName('pill')
         self.bottom_quality_pill.setFixedHeight(28)
         self.bottom_quality_pill.setAlignment(Qt.AlignCenter)
-        self.bottom_audio_btn = QPushButton('🎚')
+        self.bottom_audio_btn = QPushButton()
         self.bottom_audio_btn.setObjectName('player_icon')
         self.bottom_audio_btn.setFixedSize(30, 30)
+        self.bottom_audio_btn.setIcon(_make_player_icon('sliders', '#cfcfcf', 18))
+        self.bottom_audio_btn.setIconSize(QSize(18, 18))
         self.bottom_audio_btn.setToolTip('Áudio: equalizador de 5 bandas, tom, velocidade, crossfade e normalização')
         self.bottom_audio_btn.clicked.connect(self.open_audio_settings)
         br.addWidget(self.bottom_audio_btn)
-        self.bottom_sleep_btn = QPushButton('☾')
+        self.bottom_sleep_btn = QPushButton()
         self.bottom_sleep_btn.setObjectName('player_icon')
         self.bottom_sleep_btn.setCheckable(True)
         self.bottom_sleep_btn.setMinimumWidth(30)
         self.bottom_sleep_btn.setFixedHeight(30)
+        self.bottom_sleep_btn.setIcon(_make_player_icon('moon', '#cfcfcf', 18))
+        self.bottom_sleep_btn.setIconSize(QSize(18, 18))
         self.bottom_sleep_btn.setToolTip('Timer para dormir')
         sleep_menu = QMenu(self.bottom_sleep_btn)
         for txt, mins in (('15 minutos', 15), ('30 minutos', 30), ('45 minutos', 45), ('1 hora', 60), ('1h30', 90),
@@ -4439,17 +4510,20 @@ class MainWindow(QMainWindow):
         self.bottom_sleep_btn.clicked.connect(lambda: (self._update_sleep_btn(), sleep_menu.exec(
             self.bottom_sleep_btn.mapToGlobal(self.bottom_sleep_btn.rect().topLeft()) - QPointF(0, sleep_menu.sizeHint().height()).toPoint())))
         br.addWidget(self.bottom_sleep_btn)
-        self.bottom_fav_btn = QPushButton('♡')
+        self.bottom_fav_btn = QPushButton()
         self.bottom_fav_btn.setObjectName('player_icon')
         self.bottom_fav_btn.setCheckable(True)
         self.bottom_fav_btn.setFixedSize(30, 30)
-        self.bottom_fav_btn.setStyleSheet('font-size:17px;')
+        self.bottom_fav_btn.setIcon(_make_player_icon('heart', '#cfcfcf', 18))
+        self.bottom_fav_btn.setIconSize(QSize(18, 18))
         self.bottom_fav_btn.setToolTip('Favoritar a música atual (arquivos locais)')
         self.bottom_fav_btn.clicked.connect(self._toggle_current_favorite)
         br.addWidget(self.bottom_fav_btn)
-        self.bottom_mini_btn = QPushButton('▭')
+        self.bottom_mini_btn = QPushButton()
         self.bottom_mini_btn.setObjectName('player_icon')
         self.bottom_mini_btn.setFixedSize(30, 30)
+        self.bottom_mini_btn.setIcon(_make_player_icon('mini', '#cfcfcf', 18))
+        self.bottom_mini_btn.setIconSize(QSize(18, 18))
         self.bottom_mini_btn.setToolTip('Mini player flutuante (Ctrl+M)')
         self.bottom_mini_btn.clicked.connect(self.toggle_mini_player)
         br.addWidget(self.bottom_mini_btn)
@@ -8905,7 +8979,8 @@ class MainWindow(QMainWindow):
         p_str = str(cur.get('orig_path') or cur.get('path') or '')
         fav = bool(p_str) and p_str in self._favorites
         self.bottom_fav_btn.setChecked(fav)
-        self.bottom_fav_btn.setText('♥' if fav else '♡')
+        self.bottom_fav_btn.setIcon(_make_player_icon('heart_filled' if fav else 'heart',
+                                                      C_GOLD if fav else '#cfcfcf', 18))
 
     # ------------------------------------------------------------------ Início (estilo Apple Music)
     # ------------------------------------------------------------------ barra lateral recolhível
