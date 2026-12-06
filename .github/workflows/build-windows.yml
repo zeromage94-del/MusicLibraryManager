@@ -61,7 +61,7 @@ jobs:
           }
       - uses: actions/upload-artifact@v4
         with:
-          name: ZeroMusic-v1.5-Windows-x64
+          name: ZeroMusic-v1.5.1-Windows-x64
           path: release/ZeroMusic_*
       - name: Publicar Release (tag v* ou execução manual com release_tag)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
@@ -75,8 +75,15 @@ jobs:
           body: |
             **Zero Music para Windows x64**
 
-            - `ZeroMusic_Setup_v1.5_Windows_x64.exe`: instalador (não exige administrador)
-            - `ZeroMusic_Portatil_v1.5_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
+            - `ZeroMusic_Setup_v1.5.1_Windows_x64.exe`: instalador (não exige administrador)
+            - `ZeroMusic_Portatil_v1.5.1_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
+
+            Novidades da v1.5.1:
+            - Todos os botões, caixas de seleção e listas agora usam ícones vetoriais nítidos (sem emoji), que acompanham a cor do texto e a escala do Windows.
+            - Link copiado: ao voltar para o programa com um link do TIDAL, Spotify, YouTube, SoundCloud ou Bandcamp na área de transferência, aparece "Adicionar à fila" (pode desligar em Configurações).
+            - Arraste e solte links de música na janela para colocá-los na fila.
+            - Atalhos: Ctrl+K (busca/colar link), F1 (lista de atalhos), Ctrl+Shift+D (modo diagnóstico com Hz, repinturas/s e memória medidos no próprio programa).
+            - Fila de downloads mostra o tempo restante estimado de cada item.
 
             Novidades da v1.5.0:
             - Motores de download mais resistentes: novas tentativas com espera progressiva, retomada por faixa de bytes (Range) quando o servidor permite, e verificação de tamanho e assinatura do contêiner antes de salvar — um arquivo truncado ou vazio nunca mais é gravado como concluído. Gravação atômica via arquivo `.part`.

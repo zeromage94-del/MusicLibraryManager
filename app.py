@@ -27,7 +27,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor, QDesktopServices, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath,
-    QPen, QPixmap, QPolygonF, QRadialGradient, QShortcut,
+    QPalette, QPen, QPixmap, QPolygonF, QRadialGradient, QShortcut,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -69,6 +69,7 @@ from audio_engine import (
 from library_tools import LibraryIndex, analyze_library, plan_downloads, quarantine_files, redact_secrets
 from track_metadata import format_duration, missing_fields, read_track_metadata, recover_file_metadata
 import ui_motion
+import ui_qol
 from playback_engine import (
     LoudnessCache, SleepTimer, SPEED_STEPS, StallGuard, clamp_gains, combine_filters, crossfade_gains,
     crossfade_start_ms, effective_fade_ms, eq_filter, loudnorm_cmd, next_index, normalization_gain,
@@ -1804,8 +1805,236 @@ def _make_player_icon(kind: str, color: str = '#ffffff', size: int = 20) -> QIco
             p.setBrush(Qt.NoBrush)
             p.drawArc(QRectF(s * 0.40, s * 0.28, s * 0.36, s * 0.44), -55 * 16, 110 * 16)
             p.drawArc(QRectF(s * 0.44, s * 0.18, s * 0.50, s * 0.64), -50 * 16, 100 * 16)
+    else:
+        _draw_ui_icon(p, kind, col, s)
     p.end()
     return QIcon(pix)
+
+
+def _draw_ui_icon(p: QPainter, kind: str, col: QColor, s: float) -> None:
+    """Line icons for general UI actions (download, refresh, folder...), same stroke as the player."""
+    w = max(1.5, s * 0.085)
+    pen = QPen(col, w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    P = lambda x, y: QPointF(s * x, s * y)  # noqa: E731
+
+    def poly(pts, fill=False, closed=True):
+        pg = QPolygonF([P(x, y) for x, y in pts])
+        if fill:
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            p.drawPolygon(pg)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(pen)
+        elif closed:
+            p.drawPolygon(pg)
+        else:
+            p.drawPolyline(pg)
+
+    if kind == 'download':
+        p.drawLine(P(0.5, 0.14), P(0.5, 0.62))
+        poly([(0.30, 0.44), (0.5, 0.64), (0.70, 0.44)], closed=False)
+        p.drawLine(P(0.20, 0.82), P(0.80, 0.82))
+    elif kind == 'upload':
+        p.drawLine(P(0.5, 0.66), P(0.5, 0.18))
+        poly([(0.30, 0.36), (0.5, 0.16), (0.70, 0.36)], closed=False)
+        p.drawLine(P(0.20, 0.82), P(0.80, 0.82))
+    elif kind == 'refresh':
+        p.drawArc(QRectF(s * 0.20, s * 0.20, s * 0.60, s * 0.60), 50 * 16, 280 * 16)
+        poly([(0.60, 0.16), (0.80, 0.24), (0.66, 0.40)], fill=True)
+    elif kind == 'close':
+        p.drawLine(P(0.26, 0.26), P(0.74, 0.74))
+        p.drawLine(P(0.74, 0.26), P(0.26, 0.74))
+    elif kind == 'stop':
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawRoundedRect(QRectF(s * 0.24, s * 0.24, s * 0.52, s * 0.52), s * 0.06, s * 0.06)
+    elif kind == 'check':
+        poly([(0.20, 0.52), (0.42, 0.72), (0.80, 0.30)], closed=False)
+    elif kind == 'checkbox':
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.16, s * 0.68, s * 0.68), s * 0.12, s * 0.12)
+        poly([(0.30, 0.50), (0.45, 0.64), (0.70, 0.36)], closed=False)
+    elif kind == 'sparkle':
+        poly([(0.5, 0.10), (0.59, 0.41), (0.90, 0.5), (0.59, 0.59), (0.5, 0.90),
+              (0.41, 0.59), (0.10, 0.5), (0.41, 0.41)], fill=True)
+    elif kind == 'folder':
+        poly([(0.12, 0.26), (0.40, 0.26), (0.48, 0.34), (0.88, 0.34), (0.88, 0.80), (0.12, 0.80)])
+    elif kind == 'key':
+        p.drawEllipse(QRectF(s * 0.14, s * 0.34, s * 0.32, s * 0.32))
+        p.drawLine(P(0.46, 0.50), P(0.88, 0.50))
+        p.drawLine(P(0.74, 0.50), P(0.74, 0.66))
+        p.drawLine(P(0.86, 0.50), P(0.86, 0.62))
+    elif kind == 'search':
+        p.drawEllipse(QRectF(s * 0.18, s * 0.18, s * 0.48, s * 0.48))
+        p.drawLine(P(0.60, 0.60), P(0.84, 0.84))
+    elif kind == 'trash':
+        p.drawLine(P(0.18, 0.28), P(0.82, 0.28))
+        poly([(0.40, 0.28), (0.40, 0.18), (0.60, 0.18), (0.60, 0.28)], closed=False)
+        poly([(0.28, 0.32), (0.72, 0.32), (0.68, 0.84), (0.32, 0.84)])
+    elif kind == 'send':
+        p.drawRoundedRect(QRectF(s * 0.30, s * 0.10, s * 0.40, s * 0.80), s * 0.08, s * 0.08)
+        p.drawLine(P(0.46, 0.78), P(0.54, 0.78))
+    elif kind == 'list':
+        p.drawRoundedRect(QRectF(s * 0.22, s * 0.16, s * 0.56, s * 0.70), s * 0.08, s * 0.08)
+        for y in (0.38, 0.52, 0.66):
+            p.drawLine(P(0.34, y), P(0.66, y))
+    elif kind == 'tag':
+        poly([(0.14, 0.14), (0.52, 0.14), (0.86, 0.48), (0.48, 0.86), (0.14, 0.52)])
+        p.setBrush(col)
+        p.drawEllipse(QPointF(s * 0.33, s * 0.33), s * 0.05, s * 0.05)
+        p.setBrush(Qt.NoBrush)
+    elif kind == 'spectrum':
+        for x, h in ((0.20, 0.30), (0.36, 0.56), (0.52, 0.70), (0.68, 0.44), (0.84, 0.20)):
+            p.drawLine(P(x, 0.84), P(x, 0.84 - h))
+    elif kind == 'health':
+        p.drawEllipse(QRectF(s * 0.14, s * 0.14, s * 0.72, s * 0.72))
+        poly([(0.32, 0.52), (0.45, 0.65), (0.69, 0.38)], closed=False)
+    elif kind == 'watch':
+        p.drawRoundedRect(QRectF(s * 0.26, s * 0.26, s * 0.48, s * 0.48), s * 0.12, s * 0.12)
+        p.drawLine(P(0.38, 0.26), P(0.40, 0.10))
+        p.drawLine(P(0.62, 0.26), P(0.60, 0.10))
+        p.drawLine(P(0.38, 0.74), P(0.40, 0.90))
+        p.drawLine(P(0.62, 0.74), P(0.60, 0.90))
+        poly([(0.50, 0.38), (0.50, 0.50), (0.60, 0.56)], closed=False)
+    elif kind == 'bolt':
+        poly([(0.58, 0.08), (0.24, 0.56), (0.48, 0.56), (0.42, 0.92), (0.78, 0.42), (0.54, 0.42), (0.60, 0.08)], fill=True)
+    elif kind == 'gem':
+        poly([(0.20, 0.38), (0.34, 0.18), (0.66, 0.18), (0.80, 0.38), (0.50, 0.86)])
+        p.drawLine(P(0.20, 0.38), P(0.80, 0.38))
+        poly([(0.40, 0.18), (0.50, 0.38), (0.60, 0.18)], closed=False)
+    elif kind == 'headphones':
+        p.drawArc(QRectF(s * 0.18, s * 0.16, s * 0.64, s * 0.64), 0, 180 * 16)
+        p.setBrush(col)
+        p.drawRoundedRect(QRectF(s * 0.14, s * 0.50, s * 0.16, s * 0.30), s * 0.05, s * 0.05)
+        p.drawRoundedRect(QRectF(s * 0.70, s * 0.50, s * 0.16, s * 0.30), s * 0.05, s * 0.05)
+        p.setBrush(Qt.NoBrush)
+    elif kind == 'hourglass':
+        p.drawLine(P(0.26, 0.14), P(0.74, 0.14))
+        p.drawLine(P(0.26, 0.86), P(0.74, 0.86))
+        poly([(0.32, 0.14), (0.68, 0.86)], closed=False)
+        poly([(0.68, 0.14), (0.32, 0.86)], closed=False)
+
+
+# Leading symbols/emoji used in button labels -> vector icon kind (item 15 do redesign).
+_SYMBOL_ICON = {
+    '⬇': 'download', '▶': 'play', '⏸': 'pause', '⏹': 'stop', '✕': 'close', '✖': 'close',
+    '✨': 'sparkle', '↻': 'refresh', '🔄': 'refresh', '📁': 'folder', '📂': 'folder', '🔑': 'key',
+    '🔍': 'search', '🗑': 'trash', '☑': 'checkbox', '✓': 'check', '📲': 'send', '📱': 'send',
+    '📤': 'upload', '📋': 'list', '🏷': 'tag', '🔬': 'spectrum', '🧹': 'health', '⌚': 'watch',
+    '⚡': 'bolt', '💎': 'gem', '🏠': 'home', '🔀': 'shuffle', '🎚': 'sliders', '🎛': 'sliders',
+    '⛶': 'fullscreen', '☾': 'moon', '⏳': 'hourglass', '♡': 'heart', '♥': 'heart_filled',
+    '🎧': 'headphones',
+}
+
+
+def split_leading_symbol(text: str) -> tuple[str | None, str]:
+    """Return (icon_kind, remaining_text) when ``text`` starts with a mapped symbol."""
+    if not text:
+        return None, text
+    kind = _SYMBOL_ICON.get(text[0])
+    if kind is None:
+        return None, text
+    rest = text[1:].lstrip('️').strip()
+    return kind, rest
+
+
+class _VecLabelMixin:
+    """Renders a leading symbol/emoji of a button-like label as a crisp vector icon.
+
+    The icon follows the widget's own text colour from the polished palette (so it matches
+    the QSS: white on dark buttons, dark on gold ones) and is re-rendered on style, palette,
+    font or DPI changes. QIcon derives the disabled look. Labels without a mapped symbol
+    behave exactly like the plain Qt widget.
+    """
+
+    _vec_palette_role = QPalette.ButtonText
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._vec_kind = None
+        self._vec_owned = False
+        self._apply_label(super().text())
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt API
+        self._apply_label(text)
+
+    def _apply_label(self, text: str) -> None:
+        kind, rest = split_leading_symbol(text or '')
+        self._vec_kind = kind
+        super().setText(rest if kind else (text or ''))
+        self._render_vec_icon()
+
+    def _render_vec_icon(self) -> None:
+        if not self._vec_kind:
+            if self._vec_owned:
+                self.setIcon(QIcon())
+                self._vec_owned = False
+            return
+        col = self.palette().color(self._vec_palette_role)
+        icon_only = not super().text()
+        side = int(round(self.fontMetrics().height() * (1.05 if icon_only else 0.9)))
+        side = max(12, min(32, side))
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        self.setIcon(_make_player_icon(self._vec_kind, col.name(), int(round(side * max(2.0, dpr)))))
+        self.setIconSize(QSize(side, side))
+        self._vec_owned = True
+
+    def event(self, e):
+        res = super().event(e)
+        if getattr(self, '_vec_kind', None) and e.type() in (
+            QEvent.Polish, QEvent.StyleChange, QEvent.PaletteChange, QEvent.FontChange,
+        ):
+            self._render_vec_icon()
+        return res
+
+
+class ZButton(_VecLabelMixin, QPushButton):
+    """QPushButton whose leading symbol/emoji becomes a vector icon (see _VecLabelMixin)."""
+
+
+class ZCheckBox(_VecLabelMixin, QCheckBox):
+    _vec_palette_role = QPalette.WindowText
+
+
+class ZRadioButton(_VecLabelMixin, QRadioButton):
+    _vec_palette_role = QPalette.WindowText
+
+
+class ZComboBox(QComboBox):
+    """QComboBox whose item labels starting with a symbol/emoji get a vector icon instead."""
+
+    _ICON_COLOR = C_GOLD
+
+    def _vec_item(self, text):
+        kind, rest = split_leading_symbol(text or '')
+        if not kind:
+            return None, text
+        return _make_player_icon(kind, self._ICON_COLOR, 36), rest
+
+    def addItem(self, *args, **kwargs):  # noqa: N802 - Qt API
+        if args and isinstance(args[0], str):
+            icon, text = self._vec_item(args[0])
+            if icon is not None:
+                return super().addItem(icon, text, *args[1:], **kwargs)
+        return super().addItem(*args, **kwargs)
+
+    def addItems(self, texts):  # noqa: N802 - Qt API
+        for t in texts:
+            self.addItem(t)
+
+    def insertItem(self, index, *args, **kwargs):  # noqa: N802 - Qt API
+        if args and isinstance(args[0], str):
+            icon, text = self._vec_item(args[0])
+            if icon is not None:
+                return super().insertItem(index, icon, text, *args[1:], **kwargs)
+        return super().insertItem(index, *args, **kwargs)
+
+    def setItemText(self, index, text):  # noqa: N802 - Qt API
+        icon, clean = self._vec_item(text)
+        if icon is not None:
+            self.setItemIcon(index, icon)
+        super().setItemText(index, clean)
 
 
 _RE_LRC_LINE = re.compile(r'\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]')
@@ -2241,7 +2470,7 @@ class MiniPlayer(QWidget):
         row.setSpacing(4)
         for ic, tip, fn in (('prev', 'Anterior', host._play_prev_track), ('play', 'Tocar/pausar', host._toggle_play_pause),
                             ('next', 'Próxima', host._play_next_track), ('fullscreen', 'Voltar à janela principal', self._restore)):
-            b = QPushButton()
+            b = ZButton()
             b.setIcon(_make_player_icon(ic, '#ffffff', 16))
             b.setIconSize(QSize(16, 16))
             b.setToolTip(tip)
@@ -2563,7 +2792,7 @@ class AnimatedMixCard(QFrame):
         ar = QHBoxLayout(self.act_row)
         ar.setContentsMargins(0, 0, 0, 0)
         ar.setSpacing(4)
-        self.b_play = QPushButton('▶ Tocar')
+        self.b_play = ZButton('▶ Tocar')
         self.b_play.setFixedHeight(24)
         self.b_play.setStyleSheet(
             'QPushButton { background:#D4AF37; color:#000000; border:none; border-radius:6px; '
@@ -2571,7 +2800,7 @@ class AnimatedMixCard(QFrame):
             'QPushButton:hover { background:#F5D76E; }'
         )
         self.b_play.clicked.connect(lambda: self.playRequested.emit(self.item_data))
-        self.b_dl = QPushButton('⬇')
+        self.b_dl = ZButton('⬇')
         self.b_dl.setFixedSize(28, 24)
         self.b_dl.setToolTip('Baixar playlist / mix em FLAC')
         self.b_dl.setStyleSheet(
@@ -2753,11 +2982,11 @@ class TidalTokenDialog(QDialog):
         d1.setWordWrap(True)
         ol.addWidget(d1)
         row1 = QHBoxLayout()
-        self.browser_btn = QPushButton('⚡ Conectar TIDAL 1-Clique (FLAC 16-bit + Hi-Res Híbrido)')
+        self.browser_btn = ZButton('⚡ Conectar TIDAL 1-Clique (FLAC 16-bit + Hi-Res Híbrido)')
         self.browser_btn.setObjectName('primary')
         self.browser_btn.clicked.connect(self._start_browser_auth)
         row1.addWidget(self.browser_btn)
-        self.cancel_poll_btn = QPushButton('Cancelar espera')
+        self.cancel_poll_btn = ZButton('Cancelar espera')
         self.cancel_poll_btn.clicked.connect(self._stop_polling)
         row1.addWidget(self.cancel_poll_btn)
         ol.addLayout(row1)
@@ -2767,14 +2996,14 @@ class TidalTokenDialog(QDialog):
         ol.addWidget(self.device_lbl)
 
         pkce_row = QHBoxLayout()
-        self.pkce_btn = QPushButton('💎 Login Completo PKCE (16-bit + 24-bit Hi-Res em 1 Token)')
+        self.pkce_btn = ZButton('💎 Login Completo PKCE (16-bit + 24-bit Hi-Res em 1 Token)')
         self.pkce_btn.clicked.connect(self._start_pkce_auth)
         pkce_row.addWidget(self.pkce_btn)
         self.pkce_url_input = QLineEdit()
         self.pkce_url_input.setPlaceholderText('Cole aqui a URL final https://tidal.com/android/login/auth?code=...')
         self.pkce_url_input.setVisible(False)
         pkce_row.addWidget(self.pkce_url_input, stretch=1)
-        self.pkce_confirm_btn = QPushButton('Confirmar PKCE')
+        self.pkce_confirm_btn = ZButton('Confirmar PKCE')
         self.pkce_confirm_btn.setObjectName('primary')
         self.pkce_confirm_btn.setVisible(False)
         self.pkce_confirm_btn.clicked.connect(self._finish_pkce_auth)
@@ -2803,7 +3032,7 @@ class TidalTokenDialog(QDialog):
         self.token_input = QLineEdit()
         self.token_input.setPlaceholderText('Bearer eyJ... ou {"token":"..."}')
         tok_row.addWidget(self.token_input, stretch=1)
-        paste_btn = QPushButton('Colar')
+        paste_btn = ZButton('Colar')
         paste_btn.clicked.connect(lambda: self.token_input.setText(QApplication.clipboard().text().strip()))
         tok_row.addWidget(paste_btn)
         form.addRow('Token / Bearer:', tok_row)
@@ -2829,14 +3058,14 @@ class TidalTokenDialog(QDialog):
         ml.addLayout(form)
 
         act_row = QHBoxLayout()
-        self.save_btn = QPushButton('Validar e Salvar Token')
+        self.save_btn = ZButton('Validar e Salvar Token')
         self.save_btn.setObjectName('primary')
         self.save_btn.clicked.connect(self._validate_and_save)
         act_row.addWidget(self.save_btn)
-        import_btn = QPushButton('Importar JSON...')
+        import_btn = ZButton('Importar JSON...')
         import_btn.clicked.connect(self._import_json)
         act_row.addWidget(import_btn)
-        clear_btn = QPushButton('Desconectar')
+        clear_btn = ZButton('Desconectar')
         clear_btn.clicked.connect(self._clear_token)
         act_row.addWidget(clear_btn)
         ml.addLayout(act_row)
@@ -2844,7 +3073,7 @@ class TidalTokenDialog(QDialog):
 
         close_row = QHBoxLayout()
         close_row.addStretch()
-        close_btn = QPushButton('Fechar')
+        close_btn = ZButton('Fechar')
         close_btn.clicked.connect(self.accept)
         close_row.addWidget(close_btn)
         layout.addLayout(close_row)
@@ -3103,7 +3332,7 @@ class PlaylistPreviewDialog(QDialog):
         layout.addWidget(self.header_lbl)
 
         bar = QHBoxLayout()
-        self.select_all_chk = QCheckBox('Selecionar todas')
+        self.select_all_chk = ZCheckBox('Selecionar todas')
         self.select_all_chk.setChecked(True)
         self.select_all_chk.toggled.connect(self._set_all_checked)
         bar.addWidget(self.select_all_chk)
@@ -3111,7 +3340,7 @@ class PlaylistPreviewDialog(QDialog):
         self.filter_input.setPlaceholderText('Filtrar por título ou artista...')
         self.filter_input.textChanged.connect(self._apply_filter)
         bar.addWidget(self.filter_input, stretch=1)
-        self.match_tidal_btn = QPushButton('💎 Converter → TIDAL FLAC (ISRC)')
+        self.match_tidal_btn = ZButton('💎 Converter → TIDAL FLAC (ISRC)')
         self.match_tidal_btn.clicked.connect(self._match_tidal_flac)
         bar.addWidget(self.match_tidal_btn)
         layout.addLayout(bar)
@@ -3134,9 +3363,9 @@ class PlaylistPreviewDialog(QDialog):
         self.status_lbl = QLabel('')
         self.status_lbl.setObjectName('sub')
         foot.addWidget(self.status_lbl, stretch=1)
-        b_cancel = QPushButton('Cancelar')
+        b_cancel = ZButton('Cancelar')
         b_cancel.clicked.connect(self.reject)
-        self.dl_sel_btn = QPushButton('⬇ Baixar Selecionadas')
+        self.dl_sel_btn = ZButton('⬇ Baixar Selecionadas')
         self.dl_sel_btn.setObjectName('primary')
         self.dl_sel_btn.setEnabled(False)
         self.dl_sel_btn.clicked.connect(self._confirm)
@@ -3358,7 +3587,7 @@ class SimilarTracksDialog(QDialog):
         layout.addWidget(sub)
 
         bar = QHBoxLayout()
-        chk_all = QCheckBox('Selecionar todas')
+        chk_all = ZCheckBox('Selecionar todas')
         chk_all.setChecked(True)
         chk_all.toggled.connect(self._toggle_all)
         bar.addWidget(chk_all)
@@ -3389,9 +3618,9 @@ class SimilarTracksDialog(QDialog):
         layout.addWidget(self.table, stretch=1)
 
         foot = QHBoxLayout()
-        b_skip = QPushButton('Pular sugestões')
+        b_skip = ZButton('Pular sugestões')
         b_skip.clicked.connect(self.reject)
-        b_add = QPushButton('✨ Adicionar Selecionadas ao Download')
+        b_add = ZButton('✨ Adicionar Selecionadas ao Download')
         b_add.setObjectName('primary')
         b_add.clicked.connect(self._confirm)
         foot.addStretch()
@@ -3443,7 +3672,7 @@ class DeviceSendDialog(QDialog):
         info = QLabel(f'Origem: <b>{self.src_dir.name}</b> ({len(self.files)} música(s))')
         layout.addWidget(info)
 
-        self.rb_mtp = QRadioButton('📱 Celular Android / Dispositivo USB (MTP — ex.: S25+ de Felipe)')
+        self.rb_mtp = ZRadioButton('📱 Celular Android / Dispositivo USB (MTP — ex.: S25+ de Felipe)')
         self.rb_mtp.setChecked(True)
         layout.addWidget(self.rb_mtp)
 
@@ -3453,15 +3682,15 @@ class DeviceSendDialog(QDialog):
         ml.setContentsMargins(10, 10, 10, 10)
         ml.setSpacing(8)
         ml.addWidget(QLabel('Dispositivo / Armazenamento:'), 0, 0)
-        self.dev_combo = QComboBox()
+        self.dev_combo = ZComboBox()
         self.dev_combo.currentIndexChanged.connect(self._on_device_changed)
         ml.addWidget(self.dev_combo, 0, 1)
-        ref_btn = QPushButton('🔄 Atualizar')
+        ref_btn = ZButton('🔄 Atualizar')
         ref_btn.clicked.connect(self._reload_devices)
         ml.addWidget(ref_btn, 0, 2)
 
         ml.addWidget(QLabel('Pasta no Celular:'), 1, 0)
-        self.sub_combo = QComboBox()
+        self.sub_combo = ZComboBox()
         ml.addWidget(self.sub_combo, 1, 1, 1, 2)
 
         ml.addWidget(QLabel('Subpasta da playlist (opcional):'), 2, 0)
@@ -3470,34 +3699,34 @@ class DeviceSendDialog(QDialog):
         ml.addWidget(self.sub_name_input, 2, 1, 1, 2)
         layout.addWidget(mtp_box)
 
-        self.rb_fs = QRadioButton('📁 Pasta normal no PC / Pendrive / Cartão SD (com letra C:\\, D:\\, E:\\)')
+        self.rb_fs = ZRadioButton('📁 Pasta normal no PC / Pendrive / Cartão SD (com letra C:\\, D:\\, E:\\)')
         layout.addWidget(self.rb_fs)
         fs_row = QHBoxLayout()
         self.fs_input = QLineEdit(str(self.host.settings.value('lastDeviceDir', str(Path.home()))))
         fs_row.addWidget(self.fs_input, stretch=1)
-        fs_btn = QPushButton('Escolher Pasta...')
+        fs_btn = ZButton('Escolher Pasta...')
         fs_btn.clicked.connect(self._pick_fs)
         fs_row.addWidget(fs_btn)
         layout.addLayout(fs_row)
 
         fmt_row = QHBoxLayout()
         fmt_row.addWidget(QLabel('Formato de envio:'))
-        self.fmt_combo = QComboBox()
+        self.fmt_combo = ZComboBox()
         self.fmt_combo.addItem('Manter originais (FLAC Hi-Res / M4A • ideal Poweramp)', 'orig')
         self.fmt_combo.addItem('⌚ Converter p/ Relógio (MP3 256 kbps • Huawei Fit 5 / Universal)', 'mp3_watch')
         self.fmt_combo.addItem('📱 Compactar p/ Celular (Opus 160 kbps • menor espaço)', 'opus')
         fmt_row.addWidget(self.fmt_combo, stretch=1)
         layout.addLayout(fmt_row)
 
-        self.m3u_chk = QCheckBox('🎧 Criar playlist .m3u8 (pronta para importar no Poweramp)')
+        self.m3u_chk = ZCheckBox('🎧 Criar playlist .m3u8 (pronta para importar no Poweramp)')
         self.m3u_chk.setChecked(True)
         layout.addWidget(self.m3u_chk)
 
         foot = QHBoxLayout()
         foot.addStretch()
-        b_cancel = QPushButton('Cancelar')
+        b_cancel = ZButton('Cancelar')
         b_cancel.clicked.connect(self.reject)
-        b_send = QPushButton('📲 Enviar Agora')
+        b_send = ZButton('📲 Enviar Agora')
         b_send.setObjectName('primary')
         b_send.clicked.connect(self._accept)
         foot.addWidget(b_cancel)
@@ -4103,7 +4332,7 @@ class MainWindow(QMainWindow):
         np_l = QHBoxLayout(nav_pill)
         np_l.setContentsMargins(3, 2, 3, 2)
         np_l.setSpacing(2)
-        self.nav_back_btn = QPushButton()
+        self.nav_back_btn = ZButton()
         self.nav_back_btn.setObjectName('navpill_btn')
         self.nav_back_btn.setIcon(_make_player_icon('chevron_left', '#d4d4d8', 18))
         self.nav_back_btn.setIconSize(QSize(18, 18))
@@ -4111,7 +4340,7 @@ class MainWindow(QMainWindow):
         self.nav_back_btn.clicked.connect(self._nav_back)
         np_l.addWidget(self.nav_back_btn)
 
-        self.nav_fwd_btn = QPushButton()
+        self.nav_fwd_btn = ZButton()
         self.nav_fwd_btn.setObjectName('navpill_btn')
         self.nav_fwd_btn.setIcon(_make_player_icon('chevron_right', '#d4d4d8', 18))
         self.nav_fwd_btn.setIconSize(QSize(18, 18))
@@ -4120,7 +4349,7 @@ class MainWindow(QMainWindow):
         np_l.addWidget(self.nav_fwd_btn)
         tb.addWidget(nav_pill)
 
-        home_btn = QPushButton()
+        home_btn = ZButton()
         home_btn.setObjectName('navcircle')
         home_btn.setIcon(_make_player_icon('home', '#ffffff', 17))
         home_btn.setIconSize(QSize(17, 17))
@@ -4134,13 +4363,13 @@ class MainWindow(QMainWindow):
         self.omni_input.returnPressed.connect(self.download_from_omnibar)
         tb.addWidget(self.omni_input, stretch=1)
 
-        omni_dl = QPushButton('⬇ Ir / Baixar')
+        omni_dl = ZButton('⬇ Ir / Baixar')
         omni_dl.setObjectName('primary')
         omni_dl.clicked.connect(self.download_from_omnibar)
         _attach_hover_glow(omni_dl, '#D4AF37')
         tb.addWidget(omni_dl)
 
-        quick_folder_btn = QPushButton('📁 Pasta')
+        quick_folder_btn = ZButton('📁 Pasta')
         quick_folder_btn.setToolTip('Escolher pasta onde os downloads serão salvos')
         quick_folder_btn.clicked.connect(self.pick_download_folder)
         tb.addWidget(quick_folder_btn)
@@ -4149,12 +4378,12 @@ class MainWindow(QMainWindow):
         self.top_status_dot.setToolTip('Indicador ao vivo (TIDAL / Downloads / Reprodução)')
         tb.addWidget(self.top_status_dot)
 
-        self.top_tidal_btn = QPushButton('🔑 Conectar TIDAL')
+        self.top_tidal_btn = ZButton('🔑 Conectar TIDAL')
         self.top_tidal_btn.setObjectName('chip')
         self.top_tidal_btn.clicked.connect(self.tidal_login)
         tb.addWidget(self.top_tidal_btn)
 
-        cfg_btn = QPushButton()
+        cfg_btn = ZButton()
         cfg_btn.setObjectName('navcircle')
         cfg_btn.setIcon(_make_player_icon('settings', '#ffffff', 17))
         cfg_btn.setIconSize(QSize(17, 17))
@@ -4197,7 +4426,7 @@ class MainWindow(QMainWindow):
         title.setObjectName('brand')
         lib_head.addWidget(title)
         lib_head.addStretch()
-        self.side_collapse_btn = QPushButton()
+        self.side_collapse_btn = ZButton()
         self.side_collapse_btn.setObjectName('navpill_btn')
         self.side_collapse_btn.setIcon(QIcon(_make_line_icon('collapse', '#929292', 18)))
         self.side_collapse_btn.setIconSize(QSize(18, 18))
@@ -4253,7 +4482,7 @@ class MainWindow(QMainWindow):
         self._side_section_labels.append(pl_hdr)
         pl_row.addWidget(pl_hdr)
         pl_row.addStretch()
-        pl_ref = QPushButton('↻')
+        pl_ref = ZButton('↻')
         self._side_pl_ref = pl_ref
         pl_ref.setObjectName('navcircle')
         pl_ref.setFixedSize(24, 24)
@@ -4277,7 +4506,7 @@ class MainWindow(QMainWindow):
         self.sidebar_queue_lbl.setObjectName('sub')
         self.sidebar_queue_lbl.setWordWrap(True)
         tl.addWidget(self.sidebar_queue_lbl)
-        self.right_open_last_btn = QPushButton('📂 Abrir Último Download')
+        self.right_open_last_btn = ZButton('📂 Abrir Último Download')
         self.right_open_last_btn.setObjectName('chip')
         self.right_open_last_btn.clicked.connect(self.open_last_download_folder)
         tl.addWidget(self.right_open_last_btn)
@@ -4348,7 +4577,7 @@ class MainWindow(QMainWindow):
         bc_btns.setAlignment(Qt.AlignCenter)
         bc_btns.setSpacing(18)
 
-        self.bottom_shuffle_btn = QPushButton()
+        self.bottom_shuffle_btn = ZButton()
         self.bottom_shuffle_btn.setObjectName('player_icon')
         self.bottom_shuffle_btn.setCheckable(True)
         self.bottom_shuffle_btn.setFixedSize(30, 30)
@@ -4357,7 +4586,7 @@ class MainWindow(QMainWindow):
         self.bottom_shuffle_btn.setToolTip('Modo Aleatório')
         self.bottom_shuffle_btn.toggled.connect(self._set_shuffle_mode)
 
-        b_prev = QPushButton()
+        b_prev = ZButton()
         b_prev.setObjectName('player_icon')
         b_prev.setFixedSize(30, 30)
         b_prev.setIcon(_make_player_icon('prev', '#ffffff', 18))
@@ -4365,7 +4594,7 @@ class MainWindow(QMainWindow):
         b_prev.setToolTip('Faixa anterior (tecla Mídia Anterior)')
         b_prev.clicked.connect(self._play_prev_track)
 
-        self.bottom_play_btn = QPushButton()
+        self.bottom_play_btn = ZButton()
         self.bottom_play_btn.setObjectName('player_play')
         self.bottom_play_btn.setFixedSize(34, 34)
         self.bottom_play_btn.setIcon(_make_player_icon('play', '#ffffff', 22))
@@ -4373,7 +4602,7 @@ class MainWindow(QMainWindow):
         self.bottom_play_btn.setToolTip('Tocar / Pausar (tecla Play/Pause do teclado)')
         self.bottom_play_btn.clicked.connect(self._toggle_play_pause)
 
-        b_next = QPushButton()
+        b_next = ZButton()
         b_next.setObjectName('player_icon')
         b_next.setFixedSize(30, 30)
         b_next.setIcon(_make_player_icon('next', '#ffffff', 18))
@@ -4381,7 +4610,7 @@ class MainWindow(QMainWindow):
         b_next.setToolTip('Próxima faixa (tecla Próxima Mídia)')
         b_next.clicked.connect(self._play_next_track)
 
-        self.bottom_repeat_btn = QPushButton()
+        self.bottom_repeat_btn = ZButton()
         self.bottom_repeat_btn.setObjectName('player_icon')
         self.bottom_repeat_btn.setCheckable(True)
         self.bottom_repeat_btn.setChecked(True)
@@ -4433,11 +4662,11 @@ class MainWindow(QMainWindow):
         self.bottom_progress.setRange(0, 100)
         self.bottom_progress.setValue(0)
         self.bottom_progress.setFixedWidth(84)
-        self.bottom_pause_btn = QPushButton('⏸')
+        self.bottom_pause_btn = ZButton('⏸')
         self.bottom_pause_btn.setObjectName('chip')
         self.bottom_pause_btn.setToolTip('Pausar / Retomar fila')
         self.bottom_pause_btn.clicked.connect(self.toggle_pause_queue)
-        b_cancel = QPushButton('✖')
+        b_cancel = ZButton('✖')
         b_cancel.setObjectName('chip')
         b_cancel.setToolTip('Cancelar fila atual')
         b_cancel.clicked.connect(self.cancel)
@@ -4449,7 +4678,7 @@ class MainWindow(QMainWindow):
         self.bottom_queue_box.setVisible(False)
         br.addWidget(self.bottom_queue_box)
 
-        b_np_lyr = QPushButton()
+        b_np_lyr = ZButton()
         b_np_lyr.setObjectName('player_icon')
         b_np_lyr.setFixedSize(30, 30)
         b_np_lyr.setIcon(_make_player_icon('lyrics', '#d4d4d8', 18))
@@ -4457,7 +4686,7 @@ class MainWindow(QMainWindow):
         b_np_lyr.setToolTip('Abrir Player Tela Cheia com Letras')
         b_np_lyr.clicked.connect(lambda: self._open_now_playing_mode('lyrics'))
 
-        b_np = QPushButton()
+        b_np = ZButton()
         b_np.setObjectName('player_icon')
         b_np.setFixedSize(30, 30)
         b_np.setIcon(_make_player_icon('fullscreen', '#d4d4d8', 18))
@@ -4487,7 +4716,7 @@ class MainWindow(QMainWindow):
         self.bottom_quality_pill.setObjectName('pill')
         self.bottom_quality_pill.setFixedHeight(28)
         self.bottom_quality_pill.setAlignment(Qt.AlignCenter)
-        self.bottom_audio_btn = QPushButton()
+        self.bottom_audio_btn = ZButton()
         self.bottom_audio_btn.setObjectName('player_icon')
         self.bottom_audio_btn.setFixedSize(30, 30)
         self.bottom_audio_btn.setIcon(_make_player_icon('sliders', '#cfcfcf', 18))
@@ -4495,7 +4724,7 @@ class MainWindow(QMainWindow):
         self.bottom_audio_btn.setToolTip('Áudio: equalizador de 5 bandas, tom, velocidade, crossfade e normalização')
         self.bottom_audio_btn.clicked.connect(self.open_audio_settings)
         br.addWidget(self.bottom_audio_btn)
-        self.bottom_sleep_btn = QPushButton()
+        self.bottom_sleep_btn = ZButton()
         self.bottom_sleep_btn.setObjectName('player_icon')
         self.bottom_sleep_btn.setCheckable(True)
         self.bottom_sleep_btn.setMinimumWidth(30)
@@ -4511,7 +4740,7 @@ class MainWindow(QMainWindow):
         self.bottom_sleep_btn.clicked.connect(lambda: (self._update_sleep_btn(), sleep_menu.exec(
             self.bottom_sleep_btn.mapToGlobal(self.bottom_sleep_btn.rect().topLeft()) - QPointF(0, sleep_menu.sizeHint().height()).toPoint())))
         br.addWidget(self.bottom_sleep_btn)
-        self.bottom_fav_btn = QPushButton()
+        self.bottom_fav_btn = ZButton()
         self.bottom_fav_btn.setObjectName('player_icon')
         self.bottom_fav_btn.setCheckable(True)
         self.bottom_fav_btn.setFixedSize(30, 30)
@@ -4520,7 +4749,7 @@ class MainWindow(QMainWindow):
         self.bottom_fav_btn.setToolTip('Favoritar a música atual (arquivos locais)')
         self.bottom_fav_btn.clicked.connect(self._toggle_current_favorite)
         br.addWidget(self.bottom_fav_btn)
-        self.bottom_mini_btn = QPushButton()
+        self.bottom_mini_btn = ZButton()
         self.bottom_mini_btn.setObjectName('player_icon')
         self.bottom_mini_btn.setFixedSize(30, 30)
         self.bottom_mini_btn.setIcon(_make_player_icon('mini', '#cfcfcf', 18))
@@ -4565,6 +4794,88 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence('Ctrl+M'), self, activated=self.toggle_mini_player)
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._toggle_play_pause_space)
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._on_escape_pressed)
+        QShortcut(QKeySequence('Ctrl+K'), self, activated=self._focus_omnibar)
+        QShortcut(QKeySequence(Qt.Key_F1), self, activated=self._show_shortcuts)
+        QShortcut(QKeySequence('Ctrl+Shift+D'), self, activated=self._toggle_diagnostics)
+        # Qualidade de vida: aviso de link copiado, arrastar e soltar links, modo diagnóstico.
+        self._link_banner = ui_qol.LinkBanner(self)
+        self._link_banner.accepted.connect(self._queue_links_from_banner)
+        self._clip_offer = ui_qol.ClipboardOffer()
+        self._diag = ui_qol.DiagnosticsOverlay(self)
+        self.setAcceptDrops(True)
+        if qa_inst is not None:
+            qa_inst.applicationStateChanged.connect(self._on_app_state_changed)
+
+    def _focus_omnibar(self):
+        self.omni_input.setFocus(Qt.ShortcutFocusReason)
+        self.omni_input.selectAll()
+
+    def _show_shortcuts(self):
+        rows = ''.join(
+            f'<tr><td style="padding:4px 16px 4px 0;color:{C_GOLD}"><b>{k}</b></td><td>{v}</td></tr>'
+            for k, v in ui_qol.SHORTCUTS_HELP
+        )
+        QMessageBox.information(self, 'Atalhos de teclado', f'<table>{rows}</table>')
+
+    def _toggle_diagnostics(self):
+        self._diag.toggle()
+
+    def _append_links(self, links):
+        existing = self.links.toPlainText().strip()
+        new = [u for u in links if u not in existing]
+        if new:
+            self.links.setPlainText('\n'.join(([existing] if existing else []) + new))
+        return new
+
+    def _on_app_state_changed(self, state):
+        if state != Qt.ApplicationActive:
+            return
+        if str(self.settings.value('detectClipboardLinks', 'true')) != 'true':
+            return
+        try:
+            links = self._clip_offer.check(QApplication.clipboard().text(), self.links.toPlainText())
+        except Exception:
+            return
+        if links:
+            self._link_banner.offer(
+                links, f'Você copiou um {ui_qol.describe_links(links)}. Adicionar à fila de download?'
+            )
+
+    def _queue_links_from_banner(self, links):
+        self._append_links(links)
+        self._switch(TAB_DOWNLOADS)
+        self.add_jobs()
+
+    @staticmethod
+    def _drop_text(mime):
+        text = mime.text() if mime.hasText() else ''
+        if mime.hasUrls():
+            text += '\n' + '\n'.join(u.toString() for u in mime.urls())
+        return text
+
+    def dragEnterEvent(self, e):  # noqa: N802 - Qt API
+        if ui_qol.extract_music_links(self._drop_text(e.mimeData())):
+            e.acceptProposedAction()
+        else:
+            super().dragEnterEvent(e)
+
+    def dropEvent(self, e):  # noqa: N802 - Qt API
+        links = ui_qol.extract_music_links(self._drop_text(e.mimeData()))
+        if not links:
+            return super().dropEvent(e)
+        e.acceptProposedAction()
+        new = self._append_links(links)
+        self._switch(TAB_DOWNLOADS)
+        n = len(new)
+        msg = (f'{n} link(s) adicionados à caixa de download. Clique em "Adicionar à Fila e Baixar".'
+               if n else 'Esses links já estavam na caixa de download.')
+        self._link_banner.offer([], msg, timeout_ms=7000)
+
+    def resizeEvent(self, e):  # noqa: N802 - Qt API
+        super().resizeEvent(e)
+        banner = getattr(self, '_link_banner', None)
+        if banner is not None and banner.isVisible():
+            banner.reposition()
 
     def _apply_responsive_wraps(self):
         # Textos longos não podem ditar a largura mínima da janela (1280x720 precisa caber).
@@ -4802,17 +5113,17 @@ class MainWindow(QMainWindow):
         hl.addWidget(self.dl_folder_label)
 
         folder_row = QHBoxLayout()
-        pick_btn = QPushButton('Escolher Pasta...')
+        pick_btn = ZButton('Escolher Pasta...')
         pick_btn.clicked.connect(self.pick_download_folder)
         folder_row.addWidget(pick_btn)
-        open_btn = QPushButton('Abrir Pasta')
+        open_btn = ZButton('Abrir Pasta')
         open_btn.clicked.connect(self.open_folder)
         folder_row.addWidget(open_btn)
-        self.open_last_btn = QPushButton('Último DOWNLOAD FEITO')
+        self.open_last_btn = ZButton('Último DOWNLOAD FEITO')
         self.open_last_btn.setEnabled(False)
         self.open_last_btn.clicked.connect(self.open_last_download_folder)
         folder_row.addWidget(self.open_last_btn)
-        logs_btn = QPushButton('📋 Abrir Logs')
+        logs_btn = ZButton('📋 Abrir Logs')
         logs_btn.setToolTip('Abrir pasta com logs de desempenho (performance.log) e erros (crash.log)')
         logs_btn.clicked.connect(self.open_logs_folder)
         folder_row.addWidget(logs_btn)
@@ -4835,7 +5146,7 @@ class MainWindow(QMainWindow):
         q_grid = QGridLayout()
         q_grid.setSpacing(8)
         q_grid.addWidget(QLabel('Qualidade TIDAL (FLAC):'), 0, 0)
-        self.quality = QComboBox()
+        self.quality = ZComboBox()
         self.quality.addItem('FLAC Máxima Hi-Res: até 24-bit / 192 kHz (MAX)', 'max')
         self.quality.addItem('FLAC CD Lossless: 16-bit / 44,1 kHz (HIGH)', 'high')
         self.quality.addItem('AAC Alta Qualidade: 320 kbps (NORMAL)', 'normal')
@@ -4845,7 +5156,7 @@ class MainWindow(QMainWindow):
         q_grid.addWidget(self.quality, 0, 1)
 
         q_grid.addWidget(QLabel('Qualidade Spotify / Web:'), 1, 0)
-        self.spotify_quality = QComboBox()
+        self.spotify_quality = ZComboBox()
         for key, (_, _, label) in SPOTIFY_QUALITIES.items():
             self.spotify_quality.addItem(label, key)
         saved_spot = str(self.settings.value('spotifyQuality', 'm4a_raw'))
@@ -4855,7 +5166,7 @@ class MainWindow(QMainWindow):
 
         q_grid.addWidget(QLabel('Velocidade & Paralelo:'), 2, 0)
         speed_policy_row = QHBoxLayout()
-        self.download_threads = QComboBox()
+        self.download_threads = ZComboBox()
         self.download_threads.addItem('8 conexões', 8)
         self.download_threads.addItem('12 conexões', 12)
         self.download_threads.addItem('4 conexões', 4)
@@ -4864,7 +5175,7 @@ class MainWindow(QMainWindow):
         self.download_threads.currentIndexChanged.connect(lambda: self.settings.setValue('downloadThreads', self.download_threads.currentData()))
         speed_policy_row.addWidget(self.download_threads)
 
-        self.concurrent_combo = QComboBox()
+        self.concurrent_combo = ZComboBox()
         for n in (1, 2, 3, 4):
             self.concurrent_combo.addItem(f'{n} paralelo(s)', n)
         saved_conc = int(self.settings.value('maxConcurrentJobs', 1))
@@ -4874,7 +5185,7 @@ class MainWindow(QMainWindow):
         q_grid.addLayout(speed_policy_row, 2, 1)
 
         q_grid.addWidget(QLabel('Modo de qualidade:'), 3, 0)
-        self.download_policy = QComboBox()
+        self.download_policy = ZComboBox()
         self.download_policy.addItem('Automático (FLAC + HQ)', 'auto')
         self.download_policy.addItem('Somente FLAC', 'flac')
         self.download_policy.setCurrentIndex(max(0, self.download_policy.findData(str(self.settings.value('downloadPolicy', 'auto')))))
@@ -4882,7 +5193,7 @@ class MainWindow(QMainWindow):
         q_grid.addWidget(self.download_policy, 3, 1)
 
         q_grid.addWidget(QLabel('Nome dos arquivos:'), 4, 0)
-        self.rename_preset_combo = QComboBox()
+        self.rename_preset_combo = ZComboBox()
         for key, label in RENAME_PRESETS.items():
             self.rename_preset_combo.addItem(label, key)
         saved_preset = str(self.settings.value('renamePreset', 'flat_artist'))
@@ -4891,23 +5202,23 @@ class MainWindow(QMainWindow):
         q_grid.addWidget(self.rename_preset_combo, 4, 1)
         c.addLayout(q_grid)
 
-        self.flat_download_chk = QCheckBox('Pasta única p/ celular (DOWNLOAD FEITO data/hora)')
+        self.flat_download_chk = ZCheckBox('Pasta única p/ celular (DOWNLOAD FEITO data/hora)')
         self.flat_download_chk.setToolTip('Salva todas as músicas soltas em uma única pasta DOWNLOAD FEITO DD-MM-AAAA HH-MM-SS com capa e metadados.')
         self.flat_download_chk.setChecked(self.settings.value('flatDownloadFolder', 'true') == 'true')
         self.flat_download_chk.toggled.connect(lambda ch: self.settings.setValue('flatDownloadFolder', 'true' if ch else 'false'))
         c.addWidget(self.flat_download_chk)
 
-        self.skip_existing_chk = QCheckBox('Retomar sem duplicar (pular já baixadas)')
+        self.skip_existing_chk = ZCheckBox('Retomar sem duplicar (pular já baixadas)')
         self.skip_existing_chk.setChecked(self.settings.value('skipDuplicates', 'true') == 'true')
         self.skip_existing_chk.toggled.connect(lambda ch: self.settings.setValue('skipDuplicates', 'true' if ch else 'false'))
         c.addWidget(self.skip_existing_chk)
 
-        self.fallback_404_chk = QCheckBox('Se faixa TIDAL der 404, buscar alternativa em Alta Qualidade')
+        self.fallback_404_chk = ZCheckBox('Se faixa TIDAL der 404, buscar alternativa em Alta Qualidade')
         self.fallback_404_chk.setChecked(self.settings.value('fallback404', 'true') == 'true')
         self.fallback_404_chk.toggled.connect(lambda ch: self.settings.setValue('fallback404', 'true' if ch else 'false'))
         c.addWidget(self.fallback_404_chk)
 
-        self.spotify_to_tidal_chk = QCheckBox('💎 Converter Spotify → TIDAL FLAC (ISRC) automaticamente (requer Token TIDAL)')
+        self.spotify_to_tidal_chk = ZCheckBox('💎 Converter Spotify → TIDAL FLAC (ISRC) automaticamente (requer Token TIDAL)')
         self.spotify_to_tidal_chk.setToolTip(
             'Lê as faixas da playlist Spotify e busca o equivalente lossless no TIDAL (requer assinatura/Token TIDAL ativo).'
         )
@@ -4915,17 +5226,17 @@ class MainWindow(QMainWindow):
         self.spotify_to_tidal_chk.toggled.connect(lambda ch: self.settings.setValue('spotifyToTidalFlac', 'true' if ch else 'false'))
         c.addWidget(self.spotify_to_tidal_chk)
 
-        self.suggest_similar_chk = QCheckBox('✨ Sugerir músicas e artistas parecidos (curadoria TIDAL) antes de baixar')
+        self.suggest_similar_chk = ZCheckBox('✨ Sugerir músicas e artistas parecidos (curadoria TIDAL) antes de baixar')
         self.suggest_similar_chk.setChecked(self.settings.value('suggestSimilarTracks', 'true') == 'true')
         self.suggest_similar_chk.toggled.connect(lambda ch: self.settings.setValue('suggestSimilarTracks', 'true' if ch else 'false'))
         c.addWidget(self.suggest_similar_chk)
 
         opt_row = QHBoxLayout()
-        self.preview_btn = QPushButton('🔍 Ver Faixas / Selecionar')
+        self.preview_btn = ZButton('🔍 Ver Faixas / Selecionar')
         self.preview_btn.clicked.connect(self.open_playlist_preview)
         opt_row.addWidget(self.preview_btn)
         opt_row.addStretch()
-        self.download_btn = QPushButton('⬇ Adicionar à Fila e Baixar')
+        self.download_btn = ZButton('⬇ Adicionar à Fila e Baixar')
         self.download_btn.setObjectName('primary')
         self.download_btn.clicked.connect(self.add_jobs)
         opt_row.addWidget(self.download_btn)
@@ -4936,13 +5247,13 @@ class MainWindow(QMainWindow):
         hdr = QHBoxLayout()
         hdr.addWidget(QLabel('<b>Fila de downloads ao vivo</b>'))
         hdr.addStretch()
-        self.pause_btn = QPushButton('⏸ Pausar Fila')
+        self.pause_btn = ZButton('⏸ Pausar Fila')
         self.pause_btn.clicked.connect(self.toggle_pause_queue)
         hdr.addWidget(self.pause_btn)
-        self.cancel_btn = QPushButton('✖ Cancelar Agora')
+        self.cancel_btn = ZButton('✖ Cancelar Agora')
         self.cancel_btn.clicked.connect(self.cancel)
         hdr.addWidget(self.cancel_btn)
-        self.clear_queue_btn = QPushButton('🗑 Limpar Fila')
+        self.clear_queue_btn = ZButton('🗑 Limpar Fila')
         self.clear_queue_btn.clicked.connect(self.clear_queue_table)
         hdr.addWidget(self.clear_queue_btn)
         q.addLayout(hdr)
@@ -4985,17 +5296,17 @@ class MainWindow(QMainWindow):
         title.setObjectName('headline')
         top.addWidget(title)
         top.addStretch()
-        b_open = QPushButton('Abrir Pasta')
+        b_open = ZButton('Abrir Pasta')
         b_open.setObjectName('primary')
         b_open.clicked.connect(self._open_selected_history_folder)
         top.addWidget(b_open)
-        b_view = QPushButton('Ver Músicas')
+        b_view = ZButton('Ver Músicas')
         b_view.clicked.connect(self._view_selected_history_tracks)
         top.addWidget(b_view)
-        b_retry = QPushButton('↻ Rebaixar Falhas')
+        b_retry = ZButton('↻ Rebaixar Falhas')
         b_retry.clicked.connect(self._retry_selected_history_failures)
         top.addWidget(b_retry)
-        b_clear = QPushButton('Limpar')
+        b_clear = ZButton('Limpar')
         b_clear.clicked.connect(self._clear_history_clicked)
         top.addWidget(b_clear)
         layout.addLayout(top)
@@ -5005,7 +5316,7 @@ class MainWindow(QMainWindow):
         self.hist_search.setPlaceholderText('Filtrar por música, playlist, origem ou pasta...')
         self.hist_search.textChanged.connect(self._apply_history_filter)
         filt.addWidget(self.hist_search, stretch=1)
-        self.hist_status_filter = QComboBox()
+        self.hist_status_filter = ZComboBox()
         self.hist_status_filter.addItems(['Todos', 'Concluído', 'Parcial / Falha'])
         self.hist_status_filter.currentIndexChanged.connect(self._apply_history_filter)
         filt.addWidget(self.hist_status_filter)
@@ -5038,48 +5349,48 @@ class MainWindow(QMainWindow):
         title.setObjectName('headline')
         top.addWidget(title)
         top.addStretch()
-        self.lib_folder_combo = QComboBox()
+        self.lib_folder_combo = ZComboBox()
         self.lib_folder_combo.currentIndexChanged.connect(lambda _i: self.scan_library(force=True))
         top.addWidget(self.lib_folder_combo, stretch=1)
-        scan = QPushButton('↻ Atualizar')
+        scan = ZButton('↻ Atualizar')
         scan.setObjectName('primary')
         scan.clicked.connect(lambda: self.scan_library(force=True))
         top.addWidget(scan)
         layout.addLayout(top)
 
         act_bar = FlowLayout(spacing=6)
-        b_spec = QPushButton('🔬 FLAC Falso')
+        b_spec = ZButton('🔬 FLAC Falso')
         b_spec.setObjectName('chip')
         b_spec.clicked.connect(self.run_spectral_audit)
-        b_comp = QPushButton('📱 Opus 160k')
+        b_comp = ZButton('📱 Opus 160k')
         b_comp.setObjectName('chip')
         b_comp.clicked.connect(self.export_compact_for_phone)
-        b_watch = QPushButton('⌚ Relógio (MP3)')
+        b_watch = ZButton('⌚ Relógio (MP3)')
         b_watch.setObjectName('chip')
         b_watch.setToolTip('Converter faixas para MP3 256 kbps compatível com Huawei Watch Fit 5 e qualquer aparelho')
         b_watch.clicked.connect(self.export_watch_mp3)
-        b_send = QPushButton('📲 Enviar S25/MTP')
+        b_send = ZButton('📲 Enviar S25/MTP')
         b_send.setObjectName('chip')
         b_send.clicked.connect(self.send_to_phone_or_usb)
-        b_m3u8 = QPushButton('📤 .m3u8 Poweramp')
+        b_m3u8 = ZButton('📤 .m3u8 Poweramp')
         b_m3u8.setObjectName('chip')
         b_m3u8.setToolTip('Exportar playlist .m3u8 desta pasta para abrir no Poweramp Android')
         b_m3u8.clicked.connect(self._export_library_m3u8)
-        b_open = QPushButton('📂 Pasta')
+        b_open = ZButton('📂 Pasta')
         b_open.setObjectName('chip')
         b_open.clicked.connect(self._open_library_selected_folder)
-        b_health = QPushButton('🧹 Verificar Biblioteca')
+        b_health = ZButton('🧹 Verificar Biblioteca')
         b_health.setObjectName('chip')
         b_health.setToolTip('Procura duplicatas (respeitando remix/live/acoustic), arquivos incompletos ou corrompidos '
                             'e registros órfãos. Nada é apagado: os arquivos só são movidos para revisão se você confirmar.')
         b_health.clicked.connect(self.run_library_health_check)
         self.lib_health_btn = b_health
-        self.lib_eq_combo = QComboBox()
+        self.lib_eq_combo = ZComboBox()
         self.lib_eq_combo.setToolTip('Preset Equalizador Poweramp (FFmpeg lossless)')
         for eq_k, (eq_lbl, _af) in EQ_PRESETS.items():
             self.lib_eq_combo.addItem(f'🎛 EQ: {eq_lbl}', eq_k)
         self.lib_eq_combo.currentIndexChanged.connect(lambda _i: self._set_eq_preset(str(self.lib_eq_combo.currentData() or 'flat')))
-        b_meta = QPushButton('🏷 Recuperar Metadados')
+        b_meta = ZButton('🏷 Recuperar Metadados')
         b_meta.setObjectName('chip')
         b_meta.setToolTip('Completa título, artista, álbum, ano, ISRC e capa das músicas já baixadas sem baixar de novo. '
                           'Usa as tags existentes, o nome do arquivo e o MusicBrainz (ISRC primeiro). Só preenche o que falta.')
@@ -5119,7 +5430,7 @@ class MainWindow(QMainWindow):
         bt.addWidget(self.lib_banner_sub)
         bt.addWidget(self.lib_waveform)
         bl.addLayout(bt, stretch=1)
-        b_full = QPushButton('⛶ Tela Cheia')
+        b_full = ZButton('⛶ Tela Cheia')
         b_full.setObjectName('primary')
         _attach_hover_glow(b_full, '#D4AF37')
         b_full.clicked.connect(lambda: self._open_now_playing_mode('lyrics'))
@@ -5134,13 +5445,13 @@ class MainWindow(QMainWindow):
         view_row.setSpacing(6)
         self.lib_view_btns: dict[str, QPushButton] = {}
         for key, label in (('songs', 'Músicas'), ('artists', 'Artistas'), ('albums', 'Álbuns'), ('favorites', '♥ Favoritos')):
-            vb = QPushButton(label)
+            vb = ZButton(label)
             vb.setObjectName('chip')
             vb.setCheckable(True)
             vb.clicked.connect(lambda _=False, k=key: self._open_library_view(k))
             view_row.addWidget(vb)
             self.lib_view_btns[key] = vb
-        self.lib_filter_chip = QPushButton('')
+        self.lib_filter_chip = ZButton('')
         self.lib_filter_chip.setObjectName('chip')
         self.lib_filter_chip.setToolTip('Remover filtro')
         self.lib_filter_chip.setVisible(False)
@@ -5195,11 +5506,11 @@ class MainWindow(QMainWindow):
         pl = QHBoxLayout(pcard)
         pl.setContentsMargins(10, 8, 10, 8)
         pl.setSpacing(8)
-        self.play_btn = QPushButton('▶')
+        self.play_btn = ZButton('▶')
         self.play_btn.setObjectName('primary')
         self.play_btn.setFixedWidth(40)
         self.play_btn.clicked.connect(self._toggle_play_pause)
-        stop_btn = QPushButton('⏹')
+        stop_btn = ZButton('⏹')
         stop_btn.setFixedWidth(40)
         stop_btn.clicked.connect(lambda: (self._finish_crossfade(), self.player.stop()))
         self.player_track_lbl = QLabel('Player: duplo clique em uma faixa para ouvir')
@@ -5234,38 +5545,38 @@ class MainWindow(QMainWindow):
         out = QHBoxLayout()
         self.path_box = QLineEdit(str(self.base))
         out.addWidget(self.path_box, stretch=1)
-        browse = QPushButton('Escolher...')
+        browse = ZButton('Escolher...')
         browse.clicked.connect(self.select_folder)
         out.addWidget(browse)
         box.addLayout(out)
 
-        self.covers = QCheckBox('Incorporar capa do álbum (1280px) e metadados completos')
+        self.covers = ZCheckBox('Incorporar capa do álbum (1280px) e metadados completos')
         self.covers.setChecked(self.settings.value('covers', 'true') == 'true')
         box.addWidget(self.covers)
 
-        self.replaygain_chk = QCheckBox('Aplicar ReplayGain (nivelar volume)')
+        self.replaygain_chk = ZCheckBox('Aplicar ReplayGain (nivelar volume)')
         self.replaygain_chk.setChecked(self.settings.value('applyReplayGain', 'false') == 'true')
         box.addWidget(self.replaygain_chk)
 
-        self.lrc_chk = QCheckBox('Exportar letras (.lrc) quando disponível')
+        self.lrc_chk = ZCheckBox('Exportar letras (.lrc) quando disponível')
         self.lrc_chk.setChecked(self.settings.value('extractLrc', 'false') == 'true')
         box.addWidget(self.lrc_chk)
 
-        self.compact_copy_chk = QCheckBox('Gerar cópia compacta p/ celular (Opus 160k)')
+        self.compact_copy_chk = ZCheckBox('Gerar cópia compacta p/ celular (Opus 160k)')
         self.compact_copy_chk.setChecked(self.settings.value('autoCompactCopy', 'false') == 'true')
         box.addWidget(self.compact_copy_chk)
 
-        save = QPushButton('Salvar configurações')
+        save = ZButton('Salvar configurações')
         save.setObjectName('primary')
         save.clicked.connect(self.save_settings)
         box.addWidget(save)
 
         acc = self._card(layout)
         acc.addWidget(QLabel('<b>Conta TIDAL & Ferramentas</b>'))
-        login = QPushButton('Configurar Token / Login TIDAL (FLAC)')
+        login = ZButton('Configurar Token / Login TIDAL (FLAC)')
         login.clicked.connect(self.tidal_login)
         acc.addWidget(login)
-        test = QPushButton('Verificar ferramentas instaladas')
+        test = ZButton('Verificar ferramentas instaladas')
         test.clicked.connect(lambda: (clear_executable_cache(), self._refresh_deps(force_token_refresh=True)))
         acc.addWidget(test)
         self.deps_label = QLabel('Verificando ferramentas...')
@@ -5276,21 +5587,21 @@ class MainWindow(QMainWindow):
         play = self._card(layout)
         play.addWidget(QLabel('<b>Reprodução, integrações e aparência</b>'))
         prow = FlowLayout(spacing=8)
-        b_audio = QPushButton('🎚 Áudio: EQ, tom, velocidade, crossfade')
+        b_audio = ZButton('🎚 Áudio: EQ, tom, velocidade, crossfade')
         b_audio.clicked.connect(self.open_audio_settings)
-        b_sp = QPushButton('Spotify: conectar / desconectar')
+        b_sp = ZButton('Spotify: conectar / desconectar')
         b_sp.clicked.connect(self.connect_spotify)
-        b_ai = QPushButton('Tradução de letras com IA')
+        b_ai = ZButton('Tradução de letras com IA')
         b_ai.clicked.connect(self.open_ai_settings)
         for b in (b_audio, b_sp, b_ai):
             prow.addWidget(b)
         play.addLayout(prow)
-        self.anim_chk = QCheckBox('Animações de transição entre telas')
+        self.anim_chk = ZCheckBox('Animações de transição entre telas')
         self.anim_chk.setChecked(str(self.settings.value('animations', 'true')) == 'true')
         self.anim_chk.toggled.connect(lambda on: self.settings.setValue('animations', 'true' if on else 'false'))
         play.addWidget(self.anim_chk)
 
-        self.reduce_motion_chk = QCheckBox('Reduzir movimento (acessibilidade) — desliga animações não essenciais')
+        self.reduce_motion_chk = ZCheckBox('Reduzir movimento (acessibilidade) — desliga animações não essenciais')
         self.reduce_motion_chk.setChecked(ui_motion.reduced_motion())
 
         def _on_reduce_motion(on):
@@ -5298,6 +5609,16 @@ class MainWindow(QMainWindow):
             ui_motion.set_reduced_motion(on)
         self.reduce_motion_chk.toggled.connect(_on_reduce_motion)
         play.addWidget(self.reduce_motion_chk)
+
+        self.clip_links_chk = ZCheckBox('Oferecer para baixar links de música copiados (ao voltar para o programa)')
+        self.clip_links_chk.setChecked(str(self.settings.value('detectClipboardLinks', 'true')) == 'true')
+        self.clip_links_chk.toggled.connect(
+            lambda on: self.settings.setValue('detectClipboardLinks', 'true' if on else 'false'))
+        play.addWidget(self.clip_links_chk)
+        hint = QLabel('Atalhos: Ctrl+K busca • F1 lista de atalhos • Ctrl+Shift+D modo diagnóstico • '
+                      'solte links de música na janela para adicioná-los')
+        hint.setObjectName('sub')
+        play.addWidget(hint)
 
         hz_lbl = QLabel(f'Taxa de atualização detectada: {ui_motion.refresh_hz():.0f} Hz '
                         f'(animações contínuas a ~{ui_motion.frame_interval_ms()} ms/quadro)')
@@ -5309,9 +5630,9 @@ class MainWindow(QMainWindow):
         bk.addWidget(QLabel('Salva preferências, favoritos e ajustes num arquivo .json para levar a outro PC. '
                             'Senhas e tokens (TIDAL, Spotify, IA) ficam no cofre do Windows e não entram no arquivo.'))
         brow = FlowLayout(spacing=8)
-        b_exp = QPushButton('Exportar configurações…')
+        b_exp = ZButton('Exportar configurações…')
         b_exp.clicked.connect(self.export_settings)
-        b_imp = QPushButton('Importar configurações…')
+        b_imp = ZButton('Importar configurações…')
         b_imp.clicked.connect(self.import_settings)
         brow.addWidget(b_exp)
         brow.addWidget(b_imp)
@@ -5337,14 +5658,14 @@ class MainWindow(QMainWindow):
         self.explore_search_input.setMinimumWidth(260)
         self.explore_search_input.returnPressed.connect(self.explore_search_tidal)
         hdr_row.addWidget(self.explore_search_input, stretch=1)
-        b_go = QPushButton('🔍 Buscar')
+        b_go = ZButton('🔍 Buscar')
         b_go.setObjectName('primary')
         b_go.clicked.connect(self.explore_search_tidal)
         hdr_row.addWidget(b_go)
         layout.addLayout(hdr_row)
 
         chips_row = FlowLayout(spacing=6)
-        b_home = QPushButton('🏠 Meu TIDAL')
+        b_home = ZButton('🏠 Meu TIDAL')
         b_home.setObjectName('chip')
         b_home.clicked.connect(self.explore_load_home)
         chips_row.addWidget(b_home)
@@ -5358,7 +5679,7 @@ class MainWindow(QMainWindow):
             ('✨ Para Você', 'gosto_pessoal', 'Feito Para Você (Zero Duplicadas)'),
         ]
         for label, slug, title_disp in curation_cats:
-            ch = QPushButton(label)
+            ch = ZButton(label)
             ch.setObjectName('chip')
             ch.clicked.connect(lambda _=False, s=slug, td=title_disp: self.explore_load_curated(s, td))
             chips_row.addWidget(ch)
@@ -5406,20 +5727,20 @@ class MainWindow(QMainWindow):
 
         h_btns = QHBoxLayout()
         h_btns.setSpacing(8)
-        b_play_all = QPushButton('▶ Reproduzir Tudo')
+        b_play_all = ZButton('▶ Reproduzir Tudo')
         b_play_all.setObjectName('primary')
         _attach_hover_glow(b_play_all, '#D4AF37')
         b_play_all.clicked.connect(self.explore_play_all)
-        b_shuf = QPushButton('🔀 Aleatório')
+        b_shuf = ZButton('🔀 Aleatório')
         b_shuf.setObjectName('chip')
         b_shuf.clicked.connect(self.explore_play_shuffle)
-        b_sim = QPushButton('✨ Semelhantes')
+        b_sim = ZButton('✨ Semelhantes')
         b_sim.setObjectName('chip')
         b_sim.clicked.connect(self.explore_similar_selected)
-        b_chk_toggle = QPushButton('☑ Marcar Todas')
+        b_chk_toggle = ZButton('☑ Marcar Todas')
         b_chk_toggle.setObjectName('chip')
         b_chk_toggle.clicked.connect(self._explore_toggle_all_checked)
-        b_dl = QPushButton('⬇ Baixar Selecionadas (FLAC)')
+        b_dl = ZButton('⬇ Baixar Selecionadas (FLAC)')
         b_dl.setObjectName('chip')
         b_dl.clicked.connect(self.explore_download_selected)
         for btn in (b_play_all, b_shuf, b_sim, b_chk_toggle, b_dl):
@@ -5460,7 +5781,7 @@ class MainWindow(QMainWindow):
 
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
-        b_back = QPushButton('  Voltar')
+        b_back = ZButton('  Voltar')
         b_back.setObjectName('np_tab')
         b_back.setIcon(_make_player_icon('chevron_left', '#ffffff', 18))
         b_back.setIconSize(QSize(18, 18))
@@ -5472,23 +5793,23 @@ class MainWindow(QMainWindow):
             'background: rgba(0,0,0,0.28); border: 1px solid rgba(255,255,255,0.16); '
             'border-radius: 14px; padding: 4px 12px; color: rgba(255,255,255,0.88); font-size: 11px; font-weight: 700;'
         )
-        self.np_tab_similar = QPushButton('Músicas semelhantes')
+        self.np_tab_similar = ZButton('Músicas semelhantes')
         self.np_tab_similar.setObjectName('np_tab')
         self.np_tab_similar.setCheckable(True)
         self.np_tab_similar.clicked.connect(lambda: self._open_np_drawer('similar'))
-        self.np_tab_credits = QPushButton('Créditos')
+        self.np_tab_credits = ZButton('Créditos')
         self.np_tab_credits.setObjectName('np_tab')
         self.np_tab_credits.setCheckable(True)
         self.np_tab_credits.clicked.connect(lambda: self._open_np_drawer('credits'))
-        self.np_tab_lyrics = QPushButton('Letras')
+        self.np_tab_lyrics = ZButton('Letras')
         self.np_tab_lyrics.setObjectName('np_tab')
         self.np_tab_lyrics.setCheckable(True)
         self.np_tab_lyrics.clicked.connect(lambda: self._open_np_drawer('lyrics'))
-        self.np_eq_btn = QPushButton('🎛 EQ: Flat')
+        self.np_eq_btn = ZButton('🎛 EQ: Flat')
         self.np_eq_btn.setObjectName('np_tab')
         self.np_eq_btn.setToolTip('Alternar preset Equalizador Poweramp (Flat, Bass, Eletrônica, Rock, Vocal)')
         self.np_eq_btn.clicked.connect(self._cycle_eq_preset)
-        b_np_m3u = QPushButton('.m3u8 Poweramp')
+        b_np_m3u = ZButton('.m3u8 Poweramp')
         b_np_m3u.setObjectName('np_tab')
         b_np_m3u.clicked.connect(self._export_library_m3u8)
 
@@ -5535,7 +5856,7 @@ class MainWindow(QMainWindow):
         center_col.addWidget(self.np_artist_lbl)
 
         # Hidden stub reference kept compatible with _on_player_state
-        self.np_play_btn = QPushButton()
+        self.np_play_btn = ZButton()
         self.np_play_btn.setVisible(False)
         mid.addLayout(center_col, stretch=1)
 
@@ -5553,7 +5874,7 @@ class MainWindow(QMainWindow):
         dr_top.setContentsMargins(4, 4, 4, 4)
         self.np_drawer_title = QLabel('Músicas semelhantes')
         self.np_drawer_title.setStyleSheet('font-weight:800; font-size:16px; color:#ffffff; background: transparent;')
-        b_close_dr = QPushButton('✕')
+        b_close_dr = ZButton('✕')
         b_close_dr.setObjectName('np_tab')
         b_close_dr.clicked.connect(lambda: self._open_np_drawer(self._np_active_mode or 'similar'))
         dr_top.addWidget(self.np_drawer_title)
@@ -5578,7 +5899,7 @@ class MainWindow(QMainWindow):
         sync_l.addWidget(sync_cap)
         for txt, delta, tip in (('−0.5 s', -500, 'Atrasar a letra em 0,5 s'), ('−0.1', -100, 'Atrasar 0,1 s'),
                                 ('+0.1', 100, 'Adiantar 0,1 s'), ('+0.5 s', 500, 'Adiantar a letra em 0,5 s')):
-            b_off = QPushButton(txt)
+            b_off = ZButton(txt)
             b_off.setObjectName('chip')
             b_off.setToolTip(tip)
             b_off.clicked.connect(lambda _=False, d=delta: self.np_lyrics_view.nudge_offset(d))
@@ -5588,26 +5909,26 @@ class MainWindow(QMainWindow):
         self.np_sync_lbl.setMinimumWidth(110)
         self.np_sync_lbl.setAlignment(Qt.AlignCenter)
         sync_l.addWidget(self.np_sync_lbl)
-        b_off_reset = QPushButton('Restaurar')
+        b_off_reset = ZButton('Restaurar')
         b_off_reset.setObjectName('chip')
         b_off_reset.setToolTip('Voltar à sincronia original da letra')
         b_off_reset.clicked.connect(lambda: self.np_lyrics_view.set_user_offset(0))
         sync_l.addWidget(b_off_reset)
         sync_l.addStretch()
-        self.np_romaji_btn = QPushButton('Pronúncia')
+        self.np_romaji_btn = ZButton('Pronúncia')
         self.np_romaji_btn.setObjectName('chip')
         self.np_romaji_btn.setCheckable(True)
         self.np_romaji_btn.setToolTip('Mostrar a pronúncia (romaji / romanização) abaixo de letras em japonês e coreano')
         self.np_romaji_btn.toggled.connect(lambda on: self.np_lyrics_view.set_show(romaji=on))
         self.np_romaji_btn.setVisible(False)
         sync_l.addWidget(self.np_romaji_btn)
-        self.np_transl_btn = QPushButton('Traduzir')
+        self.np_transl_btn = ZButton('Traduzir')
         self.np_transl_btn.setObjectName('chip')
         self.np_transl_btn.setCheckable(True)
         self.np_transl_btn.setToolTip('Tradução da letra para português com IA (use sua própria chave)')
         self.np_transl_btn.toggled.connect(self._toggle_lyrics_translation)
         sync_l.addWidget(self.np_transl_btn)
-        b_card = QPushButton('Cartão')
+        b_card = ZButton('Cartão')
         b_card.setObjectName('chip')
         b_card.setToolTip('Criar um cartão com trechos da letra para compartilhar')
         b_card.clicked.connect(self.open_lyrics_card)
@@ -5670,7 +5991,7 @@ class MainWindow(QMainWindow):
         self.np_similar_list.itemDoubleClicked.connect(self._on_np_similar_double_clicked)
         dl.addWidget(self.np_similar_list, stretch=1)
 
-        self.np_drawer_dl_btn = QPushButton('⬇ Baixar Semelhantes (FLAC)')
+        self.np_drawer_dl_btn = ZButton('⬇ Baixar Semelhantes (FLAC)')
         self.np_drawer_dl_btn.setObjectName('primary')
         self.np_drawer_dl_btn.clicked.connect(self._download_np_similar_tracks)
         dl.addWidget(self.np_drawer_dl_btn)
@@ -6410,6 +6731,12 @@ class MainWindow(QMainWindow):
             lbl = f'{cur}/{tot} ({pct}%)' if (cur and tot) else f'{pct}%'
             if spd:
                 lbl += f' • {spd}'
+            started = getattr(self, '_job_started_t', {})
+            started.setdefault(row, now)
+            self._job_started_t = started
+            eta = ui_qol.format_eta(ui_qol.estimate_remaining_s(now - started[row], pct))
+            if eta:
+                lbl += f' • {eta}'
             self._status(row, lbl)
         elif spd:
             self._status(row, spd)
@@ -6424,6 +6751,7 @@ class MainWindow(QMainWindow):
 
     def _on_worker_finished(self, row: int, res: dict):
         was_pre_cancelled = row in self._cancelling_jobs and row not in self.active_jobs
+        getattr(self, '_job_started_t', {}).pop(row, None)
         job = self.active_jobs.pop(row, None) or self._cancelling_jobs.pop(row, None)
         if job and job.get('worker'):
             self._finishing_workers.add(job['worker'])
@@ -6889,7 +7217,7 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         row.addStretch()
         if movable:
-            mv = QPushButton(f'Mover {len(movable)} arquivo(s) para revisão')
+            mv = ZButton(f'Mover {len(movable)} arquivo(s) para revisão')
             mv.setObjectName('primary')
 
             def do_move():
@@ -6910,7 +7238,7 @@ class MainWindow(QMainWindow):
 
             mv.clicked.connect(do_move)
             row.addWidget(mv)
-        close = QPushButton('Fechar')
+        close = ZButton('Fechar')
         close.clicked.connect(dlg.accept)
         row.addWidget(close)
         lay.addLayout(row)
@@ -7946,7 +8274,7 @@ class MainWindow(QMainWindow):
         self.det_status.setObjectName('sub')
         self.det_status.setWordWrap(True)
         v.addWidget(self.det_status)
-        self.det_fix_btn = QPushButton('🏷 Completar metadados desta faixa')
+        self.det_fix_btn = ZButton('🏷 Completar metadados desta faixa')
         self.det_fix_btn.setObjectName('chip')
         self.det_fix_btn.setEnabled(False)
         self.det_fix_btn.clicked.connect(self._recover_selected_track_metadata)
@@ -8637,7 +8965,7 @@ class MainWindow(QMainWindow):
         presets_row = QHBoxLayout()
         for name, vals in (('Plano', [0, 0, 0, 0, 0]), ('Graves', [6, 3, 0, 0, 1]), ('Vocal', [-2, 0, 3, 3, 1]),
                            ('Rock', [4, 1, -1, 3, 4]), ('Eletrônica', [5, 1, -2, 2, 4])):
-            b = QPushButton(name)
+            b = ZButton(name)
             b.setObjectName('chip')
             b.clicked.connect(lambda _=False, v=vals: [sl.setValue(x) for sl, x in zip(sliders, v)])
             presets_row.addWidget(b)
@@ -8657,7 +8985,7 @@ class MainWindow(QMainWindow):
         prow.addWidget(pitch, 1)
         prow.addWidget(pitch_lbl)
         form.addRow('Tom', prow)
-        speed = QComboBox()
+        speed = ZComboBox()
         for r in SPEED_STEPS:
             speed.addItem(f'{r:g}×', r)
         speed.setCurrentIndex(max(0, speed.findData(self._playback_rate)))
@@ -8673,16 +9001,16 @@ class MainWindow(QMainWindow):
         xrow.addWidget(xf, 1)
         xrow.addWidget(xf_lbl)
         form.addRow('Crossfade (Automix)', xrow)
-        norm = QCheckBox('Normalizar volume entre músicas (EBU R128, alvo −14 LUFS)')
+        norm = ZCheckBox('Normalizar volume entre músicas (EBU R128, alvo −14 LUFS)')
         norm.setChecked(str(self.settings.value('normalize', 'true')) == 'true')
         form.addRow('', norm)
         lay.addWidget(tune)
 
         row = QHBoxLayout()
         row.addStretch()
-        b_cancel = QPushButton('Cancelar')
+        b_cancel = ZButton('Cancelar')
         b_cancel.clicked.connect(dlg.reject)
-        b_ok = QPushButton('Aplicar')
+        b_ok = ZButton('Aplicar')
         b_ok.setObjectName('primary')
         b_ok.clicked.connect(dlg.accept)
         row.addWidget(b_cancel)
@@ -8863,7 +9191,7 @@ class MainWindow(QMainWindow):
             tx_l.addWidget(a_lbl)
             rl.addLayout(tx_l, stretch=1)
 
-            add_btn = QPushButton('+')
+            add_btn = ZButton('+')
             add_btn.setFixedSize(30, 30)
             add_btn.setStyleSheet(
                 'QPushButton { background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.28); '
@@ -9260,12 +9588,12 @@ class MainWindow(QMainWindow):
         txt.addWidget(self.home_greeting)
         txt.addWidget(self.home_sub)
         top.addLayout(txt, 1)
-        self.home_spotify_btn = QPushButton('Conectar Spotify')
+        self.home_spotify_btn = ZButton('Conectar Spotify')
         self.home_spotify_btn.setObjectName('primary')
         self.home_spotify_btn.setToolTip('Use sua conta Spotify para montar Mixes diários, artistas e playlists')
         self.home_spotify_btn.clicked.connect(self.connect_spotify)
         top.addWidget(self.home_spotify_btn)
-        self.home_refresh_btn = QPushButton('↻')
+        self.home_refresh_btn = ZButton('↻')
         self.home_refresh_btn.setObjectName('navcircle')
         self.home_refresh_btn.setToolTip('Atualizar o Início')
         self.home_refresh_btn.clicked.connect(lambda: self.refresh_home(force=True))
@@ -9673,15 +10001,15 @@ class MainWindow(QMainWindow):
             hint = QLabel('Duplo clique toca o arquivo que você já tem.')
             hint.setObjectName('sub')
             lay.addWidget(hint)
-            up_chk = QCheckBox(f'Baixar a versão melhor das {len(better)} faixa(s) em qualidade inferior')
+            up_chk = ZCheckBox(f'Baixar a versão melhor das {len(better)} faixa(s) em qualidade inferior')
             up_chk.setChecked(True)
             up_chk.setVisible(bool(better))
             lay.addWidget(up_chk)
             row = QHBoxLayout()
             row.addStretch()
-            b_all = QPushButton('Baixar tudo mesmo assim')
+            b_all = ZButton('Baixar tudo mesmo assim')
             b_all.setToolTip('Baixa de novo inclusive o que você já tem (os arquivos atuais não são apagados)')
-            b_ok = QPushButton('Pular as que já tenho')
+            b_ok = ZButton('Pular as que já tenho')
             b_ok.setObjectName('primary')
             b_ok.setDefault(True)
             row.addWidget(b_all)
@@ -9761,10 +10089,10 @@ class MainWindow(QMainWindow):
         form.addRow('Modelo', e_model)
         form.addRow('Chave', e_key)
         row = QHBoxLayout()
-        ok = QPushButton('Salvar')
+        ok = ZButton('Salvar')
         ok.setObjectName('primary')
         ok.clicked.connect(dlg.accept)
-        cancel = QPushButton('Cancelar')
+        cancel = ZButton('Cancelar')
         cancel.clicked.connect(dlg.reject)
         row.addStretch()
         row.addWidget(cancel)
@@ -9847,8 +10175,8 @@ class MainWindow(QMainWindow):
             lst.addItem(it)
         lay.addWidget(lst, 1)
         row = QHBoxLayout()
-        b_copy = QPushButton('Copiar imagem')
-        b_save = QPushButton('Salvar PNG...')
+        b_copy = ZButton('Copiar imagem')
+        b_save = ZButton('Salvar PNG...')
         b_save.setObjectName('primary')
         row.addStretch()
         row.addWidget(b_copy)
