@@ -69,6 +69,7 @@ from audio_engine import (
 from library_tools import LibraryIndex, analyze_library, plan_downloads, quarantine_files, redact_secrets
 from track_metadata import format_duration, missing_fields, read_track_metadata, recover_file_metadata
 import ui_motion
+import ui_qol
 from playback_engine import (
     LoudnessCache, SleepTimer, SPEED_STEPS, StallGuard, clamp_gains, combine_filters, crossfade_gains,
     crossfade_start_ms, effective_fade_ms, eq_filter, loudnorm_cmd, next_index, normalization_gain,
@@ -4793,6 +4794,88 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence('Ctrl+M'), self, activated=self.toggle_mini_player)
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._toggle_play_pause_space)
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._on_escape_pressed)
+        QShortcut(QKeySequence('Ctrl+K'), self, activated=self._focus_omnibar)
+        QShortcut(QKeySequence(Qt.Key_F1), self, activated=self._show_shortcuts)
+        QShortcut(QKeySequence('Ctrl+Shift+D'), self, activated=self._toggle_diagnostics)
+        # Qualidade de vida: aviso de link copiado, arrastar e soltar links, modo diagnóstico.
+        self._link_banner = ui_qol.LinkBanner(self)
+        self._link_banner.accepted.connect(self._queue_links_from_banner)
+        self._clip_offer = ui_qol.ClipboardOffer()
+        self._diag = ui_qol.DiagnosticsOverlay(self)
+        self.setAcceptDrops(True)
+        if qa_inst is not None:
+            qa_inst.applicationStateChanged.connect(self._on_app_state_changed)
+
+    def _focus_omnibar(self):
+        self.omni_input.setFocus(Qt.ShortcutFocusReason)
+        self.omni_input.selectAll()
+
+    def _show_shortcuts(self):
+        rows = ''.join(
+            f'<tr><td style="padding:4px 16px 4px 0;color:{C_GOLD}"><b>{k}</b></td><td>{v}</td></tr>'
+            for k, v in ui_qol.SHORTCUTS_HELP
+        )
+        QMessageBox.information(self, 'Atalhos de teclado', f'<table>{rows}</table>')
+
+    def _toggle_diagnostics(self):
+        self._diag.toggle()
+
+    def _append_links(self, links):
+        existing = self.links.toPlainText().strip()
+        new = [u for u in links if u not in existing]
+        if new:
+            self.links.setPlainText('\n'.join(([existing] if existing else []) + new))
+        return new
+
+    def _on_app_state_changed(self, state):
+        if state != Qt.ApplicationActive:
+            return
+        if str(self.settings.value('detectClipboardLinks', 'true')) != 'true':
+            return
+        try:
+            links = self._clip_offer.check(QApplication.clipboard().text(), self.links.toPlainText())
+        except Exception:
+            return
+        if links:
+            self._link_banner.offer(
+                links, f'Você copiou um {ui_qol.describe_links(links)}. Adicionar à fila de download?'
+            )
+
+    def _queue_links_from_banner(self, links):
+        self._append_links(links)
+        self._switch(TAB_DOWNLOADS)
+        self.add_jobs()
+
+    @staticmethod
+    def _drop_text(mime):
+        text = mime.text() if mime.hasText() else ''
+        if mime.hasUrls():
+            text += '\n' + '\n'.join(u.toString() for u in mime.urls())
+        return text
+
+    def dragEnterEvent(self, e):  # noqa: N802 - Qt API
+        if ui_qol.extract_music_links(self._drop_text(e.mimeData())):
+            e.acceptProposedAction()
+        else:
+            super().dragEnterEvent(e)
+
+    def dropEvent(self, e):  # noqa: N802 - Qt API
+        links = ui_qol.extract_music_links(self._drop_text(e.mimeData()))
+        if not links:
+            return super().dropEvent(e)
+        e.acceptProposedAction()
+        new = self._append_links(links)
+        self._switch(TAB_DOWNLOADS)
+        n = len(new)
+        msg = (f'{n} link(s) adicionados à caixa de download. Clique em "Adicionar à Fila e Baixar".'
+               if n else 'Esses links já estavam na caixa de download.')
+        self._link_banner.offer([], msg, timeout_ms=7000)
+
+    def resizeEvent(self, e):  # noqa: N802 - Qt API
+        super().resizeEvent(e)
+        banner = getattr(self, '_link_banner', None)
+        if banner is not None and banner.isVisible():
+            banner.reposition()
 
     def _apply_responsive_wraps(self):
         # Textos longos não podem ditar a largura mínima da janela (1280x720 precisa caber).
@@ -5526,6 +5609,16 @@ class MainWindow(QMainWindow):
             ui_motion.set_reduced_motion(on)
         self.reduce_motion_chk.toggled.connect(_on_reduce_motion)
         play.addWidget(self.reduce_motion_chk)
+
+        self.clip_links_chk = ZCheckBox('Oferecer para baixar links de música copiados (ao voltar para o programa)')
+        self.clip_links_chk.setChecked(str(self.settings.value('detectClipboardLinks', 'true')) == 'true')
+        self.clip_links_chk.toggled.connect(
+            lambda on: self.settings.setValue('detectClipboardLinks', 'true' if on else 'false'))
+        play.addWidget(self.clip_links_chk)
+        hint = QLabel('Atalhos: Ctrl+K busca • F1 lista de atalhos • Ctrl+Shift+D modo diagnóstico • '
+                      'solte links de música na janela para adicioná-los')
+        hint.setObjectName('sub')
+        play.addWidget(hint)
 
         hz_lbl = QLabel(f'Taxa de atualização detectada: {ui_motion.refresh_hz():.0f} Hz '
                         f'(animações contínuas a ~{ui_motion.frame_interval_ms()} ms/quadro)')
