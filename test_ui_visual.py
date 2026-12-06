@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+if os.name == 'nt' and Path(r'C:\Windows\Fonts').is_dir():
+    os.environ.setdefault('QT_QPA_FONTDIR', r'C:\Windows\Fonts')  # offscreen não acha as fontes do sistema sozinho
 
 try:
     import PySide6  # noqa: F401
@@ -77,6 +79,7 @@ class UiVisualTests(unittest.TestCase):
                     ('configuracoes', lambda: win._switch(mlm_app.TAB_SETTINGS)),
                     ('letras', lambda: (win._switch(mlm_app.TAB_NOW_PLAYING),
                                         win.np_drawer.isHidden() and win._open_np_drawer('lyrics'),
+                                        win._load_np_content('lyrics'),
                                         win.np_lyrics_view.set_lyrics(LRC), win.np_lyrics_view.update_position(4200),
                                         win.np_sync_bar.setVisible(True))),
                 ]

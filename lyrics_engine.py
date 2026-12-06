@@ -27,6 +27,7 @@ DRIFT_SNAP_MS = 250           # driftSnapThresholdMs: acima disso o relógio pul
 DRIFT_FACTOR = 0.5            # driftCorrectionFactor
 INSTRUMENTAL_GAP_MS = 5000    # INSTRUMENTAL_GAP_THRESHOLD_MS
 INSTRUMENTAL_INTRO_MS = 1000  # INSTRUMENTAL_INTRO_START_MS
+INSTRUMENTAL_OUTRO_TAIL_MS = 2500  # INSTRUMENTAL_OUTRO_VOCAL_TAIL_MS
 INSTRUMENTAL_MARK = '♪'
 
 _TIME = re.compile(r'\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]')
@@ -147,19 +148,15 @@ def parse_lyrics(raw: str, duration_ms: int = 0) -> Lyrics:
                     lines.append(LyricLine(ln.time_ms, INSTRUMENTAL_MARK, instrumental=True))
                 continue
             lines.append(ln)
-        # Introdução instrumental longa
-        if lines and lines[0].time_ms >= INSTRUMENTAL_GAP_MS:
+        # Introdução e final instrumentais longos (mesmas regras do LrcParser do YumaPlayer)
+        vocal = [ln for ln in lines if not ln.instrumental]
+        if vocal and vocal[0].time_ms - INSTRUMENTAL_INTRO_MS >= INSTRUMENTAL_GAP_MS:
             lines.insert(0, LyricLine(INSTRUMENTAL_INTRO_MS, INSTRUMENTAL_MARK, instrumental=True))
-        # Lacunas longas entre versos (o verso anterior termina bem antes do próximo)
-        filled: list[LyricLine] = []
-        for i, ln in enumerate(lines):
-            filled.append(ln)
-            if ln.instrumental or i + 1 >= len(lines) or lines[i + 1].instrumental:
-                continue
-            gap = lines[i + 1].time_ms - ln.time_ms
-            est_line_ms = max(2500, 330 * max(1, len(ln.text.split())))
-            if gap - est_line_ms >= INSTRUMENTAL_GAP_MS:
-                filled.append(LyricLine(ln.time_ms + est_line_ms, INSTRUMENTAL_MARK, instrumental=True))
+        if vocal and duration_ms:
+            outro_start = vocal[-1].time_ms + INSTRUMENTAL_OUTRO_TAIL_MS
+            if duration_ms - outro_start >= INSTRUMENTAL_GAP_MS:
+                lines.append(LyricLine(outro_start, INSTRUMENTAL_MARK, instrumental=True))
+        filled = lines
         out.lines = filled
         out.synced = True
         out.word_synced = any(ln.words for ln in filled)

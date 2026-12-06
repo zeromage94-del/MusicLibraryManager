@@ -34,7 +34,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
     QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
-    QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QGridLayout, QHBoxLayout, QInputDialog, QLayout, QSizePolicy, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
     QSlider, QStackedWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QHeaderView, QScrollArea, QAbstractItemView,
@@ -1318,6 +1318,81 @@ QPushButton#np_tab { border: none; background: transparent; color: rgba(242,240,
 QPushButton#np_tab:hover { color: #F2F0E8; background: rgba(255,255,255,0.08); }
 QPushButton#np_tab:checked { color: #F5D76E; background: rgba(212,175,55,0.14); border: 1.5px solid rgba(212,175,55,0.75); }
 '''
+
+
+class FlowLayout(QLayout):
+    """Linha de botões que quebra para a linha de baixo quando falta largura (telas 1280/1366)."""
+
+    def __init__(self, parent=None, spacing: int = 6):
+        super().__init__(parent)
+        self._items = []
+        self._spacing = spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def setSpacing(self, spacing: int):
+        self._spacing = int(spacing)
+
+    def spacing(self) -> int:
+        return self._spacing
+
+    def addStretch(self, *_a):
+        pass
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QRect(0, 0, width, 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize()
+        for it in self._items:
+            size = size.expandedTo(it.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _do_layout(self, rect, test_only):
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y, line_h = eff.x(), eff.y(), 0
+        for it in self._items:
+            w = it.widget()
+            if w is not None and w.isHidden():
+                continue
+            hint = it.sizeHint()
+            next_x = x + hint.width() + self._spacing
+            if next_x - self._spacing > eff.right() + 1 and line_h > 0:
+                x = eff.x()
+                y += line_h + self._spacing
+                next_x = x + hint.width() + self._spacing
+                line_h = 0
+            if not test_only:
+                it.setGeometry(QRect(QPointF(x, y).toPoint(), hint))
+            x = next_x
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y() + m.bottom()
 
 
 def _set_busy(btn, busy: bool, busy_text: str = '') -> None:
@@ -4440,8 +4515,7 @@ class MainWindow(QMainWindow):
         top.addWidget(scan)
         layout.addLayout(top)
 
-        act_bar = QHBoxLayout()
-        act_bar.setSpacing(6)
+        act_bar = FlowLayout(spacing=6)
         b_spec = QPushButton('🔬 FLAC Falso')
         b_spec.setObjectName('chip')
         b_spec.clicked.connect(self.run_spectral_audit)
@@ -4683,8 +4757,7 @@ class MainWindow(QMainWindow):
         hdr_row.addWidget(b_go)
         layout.addLayout(hdr_row)
 
-        chips_row = QHBoxLayout()
-        chips_row.setSpacing(6)
+        chips_row = FlowLayout(spacing=6)
         b_home = QPushButton('🏠 Meu TIDAL')
         b_home.setObjectName('chip')
         b_home.clicked.connect(self.explore_load_home)

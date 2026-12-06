@@ -37,11 +37,13 @@ class ParseTests(unittest.TestCase):
         self.assertEqual([w.start_ms for w in line.words], [10000, 10500, 11000])
 
     def test_instrumental_gaps(self):
-        lyr = parse_lyrics('[00:08.00]Primeiro\n[00:09.00]\n[00:20.00]Depois do solo\n[00:22.00]Fim')
+        lyr = parse_lyrics('[00:08.00]Primeiro\n[00:09.00]\n[00:20.00]Depois do solo\n[00:22.00]Fim', duration_ms=40000)
         texts = [l.text for l in lyr.lines]
-        self.assertEqual(texts[0], INSTRUMENTAL_MARK)          # introdução >= 5 s
-        self.assertIn(INSTRUMENTAL_MARK, texts[2:])            # pausa marcada [00:09.00] até 20 s
-        self.assertEqual(texts[-1], 'Fim')
+        self.assertEqual(texts[0], INSTRUMENTAL_MARK)          # introdução: 8 s - 1 s >= 5 s
+        self.assertEqual(texts[2], INSTRUMENTAL_MARK)          # pausa marcada [00:09.00] até 20 s
+        self.assertEqual(texts[-2:], ['Fim', INSTRUMENTAL_MARK])  # final instrumental: 40 s - 24,5 s
+        short = parse_lyrics('[00:03.00]A\n[00:15.00]B')        # pausa sem linha vazia não vira instrumental
+        self.assertEqual([l.text for l in short.lines], ['A', 'B'])
 
     def test_plain_text(self):
         lyr = parse_lyrics('Linha um\n\nLinha dois')
