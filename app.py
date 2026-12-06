@@ -4077,6 +4077,7 @@ class MainWindow(QMainWindow):
             for label, tab_idx, view, icon_kind in items:
                 b = AnimatedNavButton(label, icon_kind=icon_kind)
                 b.setToolTip(label.replace('&&', '&'))
+                b.setMinimumWidth(1)  # o texto não pode impedir a barra recolhida de ficar estreita
                 b.setObjectName('side')
                 b.setCheckable(True)
                 if view:
