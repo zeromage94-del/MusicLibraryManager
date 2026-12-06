@@ -3957,6 +3957,7 @@ class MainWindow(QMainWindow):
         self._make_explore()     # 4 TAB_EXPLORE
         self._make_now_playing() # 5 TAB_NOW_PLAYING
         self._apply_responsive_wraps()
+        self._wrap_pages_for_small_screens()
         self._switch(TAB_DOWNLOADS, record=False)
 
         self._media_filter = _WindowsMediaKeyFilter(self)
@@ -3972,10 +3973,14 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._on_escape_pressed)
 
     def _apply_responsive_wraps(self):
-        for lbl in self.stack.findChildren(QLabel):
-            if lbl.objectName() in ('pill', 'pillwarn', 'coverthumb'):
+        # Textos longos não podem ditar a largura mínima da janela (1280x720 precisa caber).
+        # minimumWidth(0) não tem efeito no Qt (0 = "use o minimumSizeHint"), por isso 1 px:
+        # o layout continua dando ao texto a largura preferida quando há espaço.
+        for lbl in self.findChildren(QLabel):
+            if lbl.objectName() in ('pill', 'pillwarn', 'coverthumb', 'brand') or isinstance(lbl, AnimatedCoverLabel):
                 continue
-            lbl.setMinimumWidth(0)
+            if len(lbl.text()) > 12 or lbl in (getattr(self, 'bottom_title', None), getattr(self, 'bottom_sub', None)):
+                lbl.setMinimumWidth(1)
             par = lbl.parentWidget()
             par_ly = par.layout() if par else None
             if isinstance(par_ly, QVBoxLayout) or len(lbl.text()) > 48:
@@ -3992,6 +3997,21 @@ class MainWindow(QMainWindow):
             if frm.objectName() in ('pill', 'pillwarn', 'coverthumb') or isinstance(frm, QLabel):
                 continue
             frm.setMinimumWidth(0)
+
+    def _wrap_pages_for_small_screens(self):
+        """Cada tela fica dentro de uma área rolável: em 1280x720 nada é cortado nem sobreposto;
+        em telas maiores a página ocupa tudo e as barras de rolagem não aparecem."""
+        for i in range(self.stack.count()):
+            page = self.stack.widget(i)
+            if isinstance(page, QScrollArea):
+                continue
+            self.stack.removeWidget(page)
+            sa = QScrollArea()
+            sa.setObjectName('pagescroll')
+            sa.setWidgetResizable(True)
+            sa.setFrameShape(QFrame.NoFrame)
+            sa.setWidget(page)
+            self.stack.insertWidget(i, sa)
 
     def _current_track_key(self) -> str:
         cur = self._current_play_track or {}
