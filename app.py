@@ -69,6 +69,7 @@ from audio_engine import (
     write_poweramp_m3u8,
 )
 from library_tools import LibraryIndex, analyze_library, plan_downloads, quarantine_files, redact_secrets
+from track_metadata import format_duration, missing_fields, read_track_metadata, recover_file_metadata
 from playback_engine import (
     LoudnessCache, SleepTimer, SPEED_STEPS, StallGuard, clamp_gains, combine_filters, crossfade_gains,
     crossfade_start_ms, effective_fade_ms, eq_filter, loudnorm_cmd, next_index, normalization_gain,
@@ -3870,6 +3871,7 @@ def _tidal_track_id(tr: dict) -> str:
 class MainWindow(QMainWindow):
     _thumbReady = Signal(str, object)
     _localCoverReady = Signal(int, str, object, str, str, str)
+    _trackDetailsReady = Signal(int, object, object)
 
     def __init__(self):
         super().__init__()
@@ -3947,6 +3949,8 @@ class MainWindow(QMainWindow):
         self._local_cover_cache: dict[str, QPixmap] = {}
         self._local_cover_req: int = 0
         self._localCoverReady.connect(self._on_local_cover_ready)
+        self._details_req: int = 0
+        self._trackDetailsReady.connect(self._on_track_details_ready)
         self._play_source: str = 'library'
         self._shuffle_mode: bool = False
         self._repeat_mode: bool = True
@@ -4999,7 +5003,13 @@ class MainWindow(QMainWindow):
         for eq_k, (eq_lbl, _af) in EQ_PRESETS.items():
             self.lib_eq_combo.addItem(f'🎛 EQ: {eq_lbl}', eq_k)
         self.lib_eq_combo.currentIndexChanged.connect(lambda _i: self._set_eq_preset(str(self.lib_eq_combo.currentData() or 'flat')))
-        for btn in (b_spec, b_comp, b_watch, b_send, b_m3u8, b_open, b_health):
+        b_meta = QPushButton('🏷 Recuperar Metadados')
+        b_meta.setObjectName('chip')
+        b_meta.setToolTip('Completa título, artista, álbum, ano, ISRC e capa das músicas já baixadas sem baixar de novo. '
+                          'Usa as tags existentes, o nome do arquivo e o MusicBrainz (ISRC primeiro). Só preenche o que falta.')
+        b_meta.clicked.connect(self.run_metadata_recovery)
+        self.lib_meta_btn = b_meta
+        for btn in (b_spec, b_comp, b_watch, b_send, b_m3u8, b_open, b_health, b_meta):
             act_bar.addWidget(btn)
         act_bar.addWidget(self.lib_eq_combo)
         act_bar.addStretch()
@@ -5073,11 +5083,19 @@ class MainWindow(QMainWindow):
         view_row.addWidget(self.lib_search)
         layout.addLayout(view_row)
 
+        lib_body = QHBoxLayout()
+        lib_body.setSpacing(12)
+        lib_left = QVBoxLayout()
+        lib_left.setSpacing(0)
+        lib_body.addLayout(lib_left, stretch=1)
+        lib_body.addWidget(self._build_track_details_panel())
+        layout.addLayout(lib_body, stretch=1)
+
         self.lib_group_list = QListWidget()
         self.lib_group_list.setVisible(False)
         self.lib_group_list.setIconSize(QSize(34, 34))
         self.lib_group_list.itemClicked.connect(self._on_library_group_clicked)
-        layout.addWidget(self.lib_group_list, stretch=1)
+        lib_left.addWidget(self.lib_group_list, stretch=1)
 
         self.lib_table = QTableWidget(0, 7)
         self.lib_table.setHorizontalHeaderLabels(['Título', 'Artista', 'Formato', 'Qualidade Real', 'Espectro', 'Capa', 'Tamanho'])
@@ -5093,7 +5111,7 @@ class MainWindow(QMainWindow):
         self.lib_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         self.lib_table.itemSelectionChanged.connect(self._on_library_selection_changed)
         self.lib_table.doubleClicked.connect(self._play_selected_track)
-        layout.addWidget(self.lib_table, stretch=1)
+        lib_left.addWidget(self.lib_table, stretch=1)
 
         # Integrated Mini Player
         pcard = QFrame()
@@ -7728,10 +7746,13 @@ class MainWindow(QMainWindow):
             return
         self._pending_lib_cover_args = None
         p, title, artist, meta_line = args
-        if str(p) == getattr(self, '_last_cover_path', ''):
-            return
-        self._last_cover_path = str(p)
-        self._update_cover_visuals(p, title=title, artist=artist, meta_line=meta_line)
+        self._load_track_details(p)
+        if not self._current_play_track:
+            # Nada tocando: a seleção também serve de prévia no player (comportamento anterior)
+            if str(p) == getattr(self, '_last_cover_path', ''):
+                return
+            self._last_cover_path = str(p)
+            self._update_cover_visuals(p, title=title, artist=artist, meta_line=meta_line)
 
     def _on_library_selection_changed(self):
         r = self.lib_table.currentRow()
@@ -7753,10 +7774,311 @@ class MainWindow(QMainWindow):
             self.lib_banner_title.setText(f'{title}' + (f'  •  {artist}' if artist and artist != '—' else ''))
         if hasattr(self, 'lib_banner_sub'):
             self.lib_banner_sub.setText(f'{fmt} • {qual} • {size}')
-        if p_str == getattr(self, '_last_cover_path', ''):
-            return
+        # Seleção atualiza só o painel de detalhes: a capa do player continua sendo a da música tocando.
         self._pending_lib_cover_args = (p, title, artist, f'{fmt} • {qual} • {size}')
         self._pending_lib_cover_timer.start()
+
+    # ───────────────────── Painel de detalhes / metadados da faixa ─────────────────────
+    _DETAIL_ROWS = (
+        ('album', 'Álbum'), ('album_artist', 'Art. do álbum'), ('featured', 'Participações'),
+        ('year', 'Ano'), ('date', 'Lançamento'), ('track', 'Faixa'), ('disc', 'Disco'),
+        ('duration', 'Duração'), ('genre', 'Gênero'), ('version', 'Versão'), ('isrc', 'ISRC'),
+        ('codec', 'Formato'), ('quality', 'Qualidade'), ('bitrate', 'Bitrate'), ('sample_rate', 'Sample rate'),
+        ('bit_depth', 'Bit depth'), ('channels', 'Canais'), ('size', 'Tamanho'), ('lyrics', 'Letra'),
+    )
+
+    def _build_track_details_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName('detailsPanel')
+        panel.setFixedWidth(300)
+        panel.setStyleSheet(
+            'QFrame#detailsPanel { background: rgba(18,18,22,0.92); border:1px solid rgba(212,175,55,0.18); border-radius:14px; }'
+            'QLabel#dk { color:#8a8a93; font-size:11px; }'
+            'QLabel#dv { color:#ececf1; font-size:12px; }'
+        )
+        outer = QVBoxLayout(panel)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet('QScrollArea { background: transparent; } QScrollArea > QWidget > QWidget { background: transparent; }')
+        outer.addWidget(scroll)
+        body = QWidget()
+        scroll.setWidget(body)
+        v = QVBoxLayout(body)
+        v.setContentsMargins(16, 16, 16, 16)
+        v.setSpacing(6)
+        self.det_cover = QLabel('♫')
+        self.det_cover.setFixedSize(232, 232)
+        self.det_cover.setAlignment(Qt.AlignCenter)
+        self.det_cover.setStyleSheet('background:#141419; border:1px solid #262630; border-radius:10px; color:#D4AF37; font-size:54px;')
+        v.addWidget(self.det_cover, alignment=Qt.AlignHCenter)
+        v.addSpacing(6)
+        self.det_title = QLabel('Nenhuma música selecionada')
+        self.det_title.setWordWrap(True)
+        self.det_title.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.det_title.setStyleSheet('font-size:16px; font-weight:800; color:#ffffff;')
+        self.det_artist = QLabel('')
+        self.det_artist.setWordWrap(True)
+        self.det_artist.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.det_artist.setStyleSheet('font-size:13px; color:#D4AF37;')
+        self.det_badge = QLabel('')
+        self.det_badge.setStyleSheet('font-size:11px; color:#0b0b0f; background:#D4AF37; border-radius:6px; padding:2px 8px;')
+        self.det_badge.setVisible(False)
+        v.addWidget(self.det_title)
+        v.addWidget(self.det_artist)
+        v.addWidget(self.det_badge, alignment=Qt.AlignLeft)
+        v.addSpacing(6)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(5)
+        self.det_vals: dict[str, QLabel] = {}
+        self.det_keys: dict[str, QLabel] = {}
+        for i, (key, label) in enumerate(self._DETAIL_ROWS):
+            kl = QLabel(label)
+            kl.setObjectName('dk')
+            kl.setWordWrap(False)
+            kl.setMinimumWidth(96)
+            vl = QLabel('—')
+            vl.setObjectName('dv')
+            vl.setWordWrap(True)
+            vl.setMinimumWidth(10)
+            vl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            vl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            grid.addWidget(kl, i, 0, alignment=Qt.AlignTop)
+            grid.addWidget(vl, i, 1)
+            self.det_vals[key] = vl
+            self.det_keys[key] = kl
+        grid.setColumnStretch(1, 1)
+        v.addLayout(grid)
+        self.det_status = QLabel('')
+        self.det_status.setObjectName('sub')
+        self.det_status.setWordWrap(True)
+        v.addWidget(self.det_status)
+        self.det_fix_btn = QPushButton('🏷 Completar metadados desta faixa')
+        self.det_fix_btn.setObjectName('chip')
+        self.det_fix_btn.setEnabled(False)
+        self.det_fix_btn.clicked.connect(self._recover_selected_track_metadata)
+        v.addWidget(self.det_fix_btn)
+        v.addStretch()
+        self._det_path = ''
+        return panel
+
+    def _reset_track_details(self, path: Path | None, loading: bool = True):
+        """Zera todos os campos: nenhuma informação da faixa anterior pode sobrar."""
+        if not hasattr(self, 'det_title'):
+            return
+        self._det_path = str(path) if path else ''
+        self.det_cover.setPixmap(QPixmap())
+        self.det_cover.setText('♫')
+        self.det_title.setText(path.stem if path else 'Nenhuma música selecionada')
+        self.det_artist.setText('Carregando…' if (path and loading) else '')
+        self.det_badge.setVisible(False)
+        for vl in self.det_vals.values():
+            vl.setText('—')
+        self.det_status.setText('')
+        self.det_fix_btn.setEnabled(False)
+
+    def _load_track_details(self, path: Path):
+        if not hasattr(self, 'det_title'):
+            return
+        self._details_req += 1
+        req = self._details_req
+        self._reset_track_details(path)
+        if self.shutting_down:
+            return
+
+        def work():
+            meta = read_track_metadata(path)
+            img = None
+            if meta.get('has_cover') or not meta.get('error'):
+                try:
+                    cb = extract_embedded_cover_bytes(path)
+                    q = QImage.fromData(cb) if cb else QImage()
+                    img = None if q.isNull() else q.scaled(232, 232, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                except Exception:
+                    img = None
+            try:
+                self._trackDetailsReady.emit(req, meta, img)
+            except RuntimeError:
+                pass
+
+        self._thumb_pool.submit(work)
+
+    def _on_track_details_ready(self, req: int, meta, img):
+        if self.shutting_down or req != self._details_req or not isinstance(meta, dict):
+            return
+        if meta.get('path') != self._det_path:
+            return
+        p = Path(meta['path'])
+        if img is not None:
+            self.det_cover.setText('')
+            self.det_cover.setPixmap(QPixmap.fromImage(img))
+        self.det_title.setText(meta.get('title') or p.stem)
+        arts = meta.get('artists') or ([meta['artist']] if meta.get('artist') else [])
+        self.det_artist.setText(', '.join(arts) if arts else 'Artista desconhecido')
+        if meta.get('lossless') or meta.get('codec'):
+            hires = meta.get('lossless') and (int(meta.get('bit_depth') or 0) > 16 or int(meta.get('sample_rate') or 0) > 48000)
+            self.det_badge.setText('HI-RES LOSSLESS' if hires else ('LOSSLESS' if meta.get('lossless') else 'COM PERDAS'))
+            self.det_badge.setVisible(True)
+
+        def num(a, b):
+            return f'{a} de {b}' if a and b else (a or '')
+
+        lyr = '—'
+        if meta.get('lyrics'):
+            lyr = ('Sincronizada' if meta.get('lyrics_synced') else 'Simples') + (f" ({meta.get('lyrics_source')})" if meta.get('lyrics_source') else '')
+        vals = {
+            'album': meta.get('album'), 'album_artist': meta.get('album_artist'),
+            'featured': ', '.join(meta.get('featured') or []), 'year': meta.get('year'), 'date': meta.get('date'),
+            'track': num(meta.get('track_number'), meta.get('track_total')),
+            'disc': num(meta.get('disc_number'), meta.get('disc_total')),
+            'duration': format_duration(meta.get('duration')), 'genre': meta.get('genre'),
+            'version': meta.get('version'), 'isrc': meta.get('isrc'), 'codec': meta.get('codec'),
+            'quality': meta.get('quality'),
+            'bitrate': f"{round(int(meta.get('bitrate') or 0) / 1000)} kbps" if meta.get('bitrate') else '',
+            'sample_rate': f"{int(meta.get('sample_rate') or 0) / 1000:g} kHz" if meta.get('sample_rate') else '',
+            'bit_depth': f"{meta.get('bit_depth')} bits" if meta.get('bit_depth') else '',
+            'channels': {1: 'Mono', 2: 'Estéreo'}.get(int(meta.get('channels') or 0), str(meta.get('channels') or '')),
+            'size': f"{int(meta.get('size') or 0) / (1024 * 1024):.1f} MB" if meta.get('size') else '',
+            'lyrics': lyr,
+        }
+        for k, vl in self.det_vals.items():
+            vl.setText(str(vals.get(k) or '—'))
+        if meta.get('error'):
+            self.det_status.setText(f"⚠ {meta['error']}")
+        else:
+            miss = missing_fields(meta)
+            names = {'title': 'título', 'artist': 'artista', 'album': 'álbum', 'cover': 'capa', 'isrc': 'ISRC', 'date': 'ano'}
+            self.det_status.setText(('Faltando: ' + ', '.join(names[m] for m in miss)) if miss else '✓ Metadados completos')
+            self.det_fix_btn.setEnabled(bool(miss))
+        self.det_status.setToolTip(str(p))
+
+    def _known_track_data_for(self, path: Path) -> dict | None:
+        """Dados já guardados pelo app para este arquivo (dicas de faixa das prévias/downloads)."""
+        hints = getattr(self, '_track_hints_map', {}) or {}
+        if not hints:
+            return None
+        from track_metadata import _norm, guess_from_filename
+        g = guess_from_filename(path)
+        stem = _norm(path.stem)
+        for h in hints.values():
+            if not isinstance(h, dict) or not h.get('title'):
+                continue
+            t, a = _norm(str(h.get('title') or '')), _norm(str(h.get('artist') or ''))
+            if g and _norm(g.get('title', '')) == t and a.startswith(_norm(g.get('artist', ''))[:12]):
+                return h
+            if t and a and stem in (f'{a} {t}', f'{t}'):
+                return h
+        return None
+
+    def _recover_selected_track_metadata(self):
+        p_str = getattr(self, '_det_path', '')
+        if not p_str:
+            return
+        p = Path(p_str)
+        self.det_fix_btn.setEnabled(False)
+        self.det_status.setText('Procurando metadados (tags, nome do arquivo, MusicBrainz)…')
+        known = self._known_track_data_for(p)
+
+        def done(res, err):
+            if err or not res:
+                self.det_status.setText(f'Falha: {err}')
+            elif res.get('error'):
+                self.det_status.setText(f"⚠ {res['error']}")
+            else:
+                w = res.get('written') or []
+                self.det_status.setText((f"✓ Gravado: {', '.join(w)} — fonte: {res.get('source') or '—'}") if w
+                                        else 'Nenhuma informação confiável encontrada (nada foi alterado).')
+            if str(p) == self._det_path:
+                QTimer.singleShot(0, lambda: self._load_track_details(p))
+
+        self._run_bg(lambda: recover_file_metadata(p, known), done)
+
+    def run_metadata_recovery(self):
+        """Recuperação em lote: completa metadados de músicas já baixadas, sem baixar nada de novo."""
+        folder_str = self.lib_folder_combo.currentData() if hasattr(self, 'lib_folder_combo') else str(self.base)
+        target = Path(folder_str or str(self.base))
+        if not target.is_dir():
+            QMessageBox.information(self, APP, 'A pasta da biblioteca ainda não existe.')
+            return
+        if getattr(self, '_meta_recovery_running', False):
+            self._meta_recovery_cancel = True
+            self.lib_summary.setText('Cancelando a recuperação de metadados…')
+            return
+        ans = QMessageBox.question(
+            self, APP,
+            f'Completar os metadados das músicas em "{target.name}"?\n\n'
+            '• Só campos vazios são preenchidos (nada é sobrescrito nem apagado).\n'
+            '• O áudio não é alterado e nada é baixado de novo.\n'
+            '• Usa o MusicBrainz (1 consulta por segundo): pode demorar em bibliotecas grandes.\n\n'
+            'Clique no botão de novo durante o processo para cancelar.')
+        if ans != QMessageBox.Yes:
+            return
+        self._meta_recovery_running = True
+        self._meta_recovery_cancel = False
+        if hasattr(self, 'lib_meta_btn'):
+            self.lib_meta_btn.setText('⏹ Cancelar recuperação')
+        files = [p for p in target.rglob('*') if p.is_file() and p.suffix.lower() in AUDIO_DOWNLOAD_EXTS and not p.name.startswith('.')]
+        known_map = {str(p): self._known_track_data_for(p) for p in files}
+        progress = {'done': 0, 'fixed': 0, 'failed': 0}
+
+        def tick():
+            if getattr(self, '_meta_recovery_running', False):
+                self.lib_summary.setText(f"Recuperando metadados… {progress['done']}/{len(files)} • "
+                                         f"{progress['fixed']} atualizada(s) • {progress['failed']} com erro")
+
+        timer = QTimer(self)
+        timer.setInterval(500)
+        timer.timeout.connect(tick)
+        timer.start()
+
+        def task():
+            report = []
+            for p in files:
+                if self._meta_recovery_cancel or self.shutting_down:
+                    break
+                try:
+                    cur = read_track_metadata(p)
+                    if cur.get('error') or not missing_fields(cur):
+                        res = {'path': str(p), 'written': [], 'error': cur.get('error', ''), 'source': ''}
+                    else:
+                        res = recover_file_metadata(p, known_map.get(str(p)))
+                except Exception as exc:
+                    res = {'path': str(p), 'written': [], 'error': str(exc), 'source': ''}
+                progress['done'] += 1
+                if res.get('written'):
+                    progress['fixed'] += 1
+                if res.get('error'):
+                    progress['failed'] += 1
+                report.append(res)
+            return report
+
+        def done(report, err):
+            timer.stop()
+            self._meta_recovery_running = False
+            if hasattr(self, 'lib_meta_btn'):
+                self.lib_meta_btn.setText('🏷 Recuperar Metadados')
+            if err:
+                self.lib_summary.setText(f'Falha na recuperação de metadados: {err}')
+                return
+            report = report or []
+            fixed = [r for r in report if r.get('written')]
+            errs = [r for r in report if r.get('error')]
+            log_perf('META_RECOVERY', scanned=len(report), fixed=len(fixed), errors=len(errs),
+                     cancelled=int(bool(self._meta_recovery_cancel)))
+            self.lib_summary.setText(
+                f"Metadados: {len(fixed)} música(s) atualizada(s), {len(errs)} com erro, "
+                f"{len(report) - len(fixed) - len(errs)} sem alteração"
+                + (' (cancelado)' if self._meta_recovery_cancel else '') + '.')
+            if errs:
+                det = '\n'.join(f"• {Path(r['path']).name}: {r['error']}" for r in errs[:30])
+                QMessageBox.warning(self, APP, f'{len(errs)} arquivo(s) não puderam ser atualizados:\n\n{det}')
+            if fixed:
+                self.scan_library(force=True)
+
+        self._run_bg(task, done)
 
     def _play_library_row(self, r: int, open_fullscreen: bool = False):
         if r < 0 or r >= self.lib_table.rowCount():

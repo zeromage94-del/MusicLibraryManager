@@ -652,6 +652,17 @@ def download_tidal_resource_native(
                     on_log(f'  ↻ TIDAL 404 em "{display}" — buscando alternativa HQ...')
                 alt = _ytdlp_fallback_search(f'{art_name} {tr_title}'.strip(), out_dir, rel_stem, ffmpeg_bin, quality_key=spot_quality)
                 if alt is not None:
+                    # A alternativa vem do YouTube: grava os metadados da faixa TIDAL original nela
+                    _alb = getattr(tr, 'album', None)
+                    _tag_spotify_local_file(alt, {
+                        'title': tr_title, 'artist': art_name,
+                        'album': str(getattr(_alb, 'title', '') or ''),
+                        'isrc': str(getattr(tr, 'isrc', '') or ''),
+                        'track_number': getattr(tr, 'trackNumber', '') or '',
+                        'disc_number': getattr(tr, 'volumeNumber', '') or '',
+                        'cover_big': (f"https://resources.tidal.com/images/{str(getattr(_alb, 'cover', '')).replace('-', '/')}/1280x1280.jpg"
+                                      if getattr(_alb, 'cover', '') else ''),
+                    })
                     with lock:
                         done_cnt += 1
                         ok_files.append(alt)
@@ -704,42 +715,29 @@ def download_tidal_resource_native(
 
 
 def _tag_spotify_local_file(filepath: Path, meta: dict) -> None:
-    """Write clean Spotify title, artist, album and track number directly via mutagen."""
+    """Grava os metadados da fonte original (Spotify/YouTube Music) no arquivo baixado por busca.
+
+    O yt-dlp grava as tags do *vídeo* (título com "Official Video", canal como artista, miniatura do
+    vídeo como capa). Os dados da playlist importada são a referência: título, artistas, álbum, faixa,
+    disco, data e ISRC são gravados (sobrescrevendo só com valores não vazios) e a capa do álbum
+    substitui a miniatura. Funciona em M4A, MP3, Opus, Ogg e FLAC. Falhas vão para o log de desempenho.
+    """
     if not meta or not filepath.is_file():
         return
-    ext = filepath.suffix.lower()
-    title = str(meta.get("title") or "").strip()
-    artist = str(meta.get("artist") or "").strip()
-    album = str(meta.get("album") or "").strip()
-    idx = int(meta.get("index") or 0)
     try:
-        if ext == ".m4a":
-            from mutagen.mp4 import MP4
-            tag = MP4(filepath)
-            if tag.tags is None:
-                tag.add_tags()
-            if title: tag.tags["\xa9nam"] = [title]
-            if artist: tag.tags["\xa9ART"] = [artist]
-            if album: tag.tags["\xa9alb"] = [album]
-            if idx > 0: tag.tags["trkn"] = [(idx, 0)]
-            tag.save()
-        elif ext == ".mp3":
-            from mutagen.easyid3 import EasyID3
-            try:
-                ez = EasyID3(filepath)
-            except Exception:
-                from mutagen import File as _MF
-                mf = _MF(filepath, easy=True)
-                if mf is None: return
-                mf.add_tags()
-                ez = mf
-            if title: ez["title"] = [title]
-            if artist: ez["artist"] = [artist]
-            if album: ez["album"] = [album]
-            if idx > 0: ez["tracknumber"] = [str(idx)]
-            ez.save()
-    except Exception:
-        pass
+        from track_metadata import fetch_cover_bytes, meta_from_track_dict, write_track_metadata
+        m = meta_from_track_dict(meta)
+        # A posição na playlist ("index") não é o número da faixa no álbum: não é gravada como tal.
+        cover = fetch_cover_bytes(m.get('cover_url', ''))
+        authoritative = {'title', 'artist', 'album', 'album_artist', 'date', 'track_number', 'track_total',
+                         'disc_number', 'disc_total', 'isrc', 'genre'}
+        write_track_metadata(filepath, m, cover or None, overwrite=authoritative, replace_cover=bool(cover))
+    except Exception as exc:
+        try:
+            from audio_engine import log_perf
+            log_perf('TAG_ERR', file=f'"{filepath.name}"', err=f'"{str(exc)[:160]}"')
+        except Exception:
+            pass
 
 
 def download_ytdlp_native(
