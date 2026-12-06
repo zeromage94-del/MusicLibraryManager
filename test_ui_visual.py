@@ -36,8 +36,9 @@ def _report_min_widths(win, mlm_app):
         for c in kids:
             mh = c.minimumSizeHint()
             txt = getattr(c, 'text', lambda: '')() if hasattr(c, 'text') else ''
-            print(f'{"  " * depth}MINW {mh.width():5d} {type(c).__name__}#{c.objectName()} {str(txt)[:40]!r}')
-            if mh.width() > 900:
+            label = str(txt)[:40].encode('ascii', 'replace').decode('ascii')
+            print(f'{"  " * depth}MINW {mh.width():5d}x{mh.height():4d} {type(c).__name__}#{c.objectName()} {label!r}')
+            if mh.width() > 900 or mh.height() > 400:
                 walk(c, depth + 1, limit)
 
     print(f'MINW window={win.minimumSizeHint().width()}x{win.minimumSizeHint().height()}')

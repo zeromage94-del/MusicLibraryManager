@@ -3643,7 +3643,16 @@ class MainWindow(QMainWindow):
         aside.setObjectName('sidebar')
         aside.setFixedWidth(236)
         self._sidebar_frame = aside
-        side = QVBoxLayout(aside)
+        aside_l = QVBoxLayout(aside)
+        aside_l.setContentsMargins(0, 0, 0, 0)
+        side_scroll = QScrollArea()
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setFrameShape(QFrame.NoFrame)
+        side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        side_inner = QWidget()
+        side_scroll.setWidget(side_inner)
+        aside_l.addWidget(side_scroll)
+        side = QVBoxLayout(side_inner)
         side.setContentsMargins(10, 12, 10, 12)
         side.setSpacing(6)
 
