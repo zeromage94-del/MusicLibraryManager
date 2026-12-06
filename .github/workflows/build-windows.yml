@@ -76,6 +76,11 @@ jobs:
             - `ZeroMusic_Setup_v1.4_Windows_x64.exe`: instalador (não exige administrador)
             - `ZeroMusic_Portatil_v1.4_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
 
+            Novidades da v1.4.1:
+            - Mini player flutuante sempre por cima (botão ▭ ou Ctrl+M).
+            - Downloads que não terminaram voltam sozinhos para a caixa de links ao reabrir o programa.
+            - Configurações › Backup: exportar e importar preferências e favoritos (tokens e senhas ficam fora do arquivo).
+
             Novidades da v1.4:
             - Rádio: estações infinitas dos seus artistas, das faixas que você ouviu e por estilo, usando o rádio do TIDAL (motor de download intacto).
             - Mixes diários e estações com capas no estilo Apple Music, ícones de linha e barra lateral que recolhe só para ícones.
