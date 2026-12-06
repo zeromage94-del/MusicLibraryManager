@@ -17,6 +17,7 @@ from requests.adapters import HTTPAdapter
 
 from flac_matcher import norm
 from audio_engine import _fast_v1_track_search, _load_match_cache, init_global_session_pool, log_perf, make_pooled_session, rank_tidal_candidates, search_tidal_v2_tracks
+from download_robust import DownloadError, fetch_to_buffer, verify_audio_payload
 
 NO_WINDOW = (getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0x00004000)) if os.name == 'nt' else 0
 _FFMPEG_SEM = threading.Semaphore(2)
@@ -548,35 +549,27 @@ def download_tidal_resource_native(
             api_ms = int((time.perf_counter() - t_track0) * 1000)
             urls, ext = parseTrackStream(stream)
             t0 = time.perf_counter()
+            _cancel = cancel_ev.is_set
+            _pause = lambda: _wait_if_paused(pause_ev, cancel_ev)
             if len(urls) <= 1:
-                raw_bytes = bytearray()
-                for u in urls:
-                    if not _wait_if_paused(pause_ev, cancel_ev):
-                        return
-                    with get_cdn_session().get(u, timeout=25, stream=True) as r:
-                        r.raise_for_status()
-                        for chunk in r.iter_content(chunk_size=65536):
-                            if cancel_ev.is_set():
-                                return
-                            if chunk:
-                                raw_bytes.extend(chunk)
-                raw_payload = bytes(raw_bytes)
+                raw_payload = fetch_to_buffer(
+                    get_cdn_session, urls[0] if urls else '',
+                    cancel_check=_cancel, pause_wait=_pause,
+                    on_retry=(lambda n, why: on_log(f'  ↻ tentativa {n} ({why}): {display}')) if on_log else None,
+                ) if urls else b''
             else:
-                # Parallel DASH segment download (3-4x faster on 24-bit HI_RES_LOSSLESS tracks)
+                # Parallel DASH segment download (3-4x faster on 24-bit HI_RES_LOSSLESS tracks),
+                # each segment retried/resumed independently so one dropped connection
+                # no longer corrupts the whole file.
                 seg_parts: list[bytes] = [b''] * len(urls)
 
                 def dl_seg(seg_idx: int, seg_url: str):
                     if not _wait_if_paused(pause_ev, cancel_ev):
                         return
-                    buf = bytearray()
-                    with get_cdn_session().get(seg_url, timeout=25, stream=True) as r:
-                        r.raise_for_status()
-                        for chunk in r.iter_content(chunk_size=65536):
-                            if cancel_ev.is_set():
-                                return
-                            if chunk:
-                                buf.extend(chunk)
-                    seg_parts[seg_idx] = bytes(buf)
+                    seg_parts[seg_idx] = fetch_to_buffer(
+                        get_cdn_session, seg_url,
+                        cancel_check=_cancel, pause_wait=_pause,
+                    )
 
                 seg_pool = ThreadPoolExecutor(max_workers=min(4, len(urls)))
                 try:
@@ -591,19 +584,28 @@ def download_tidal_resource_native(
                             fut.result()
                 finally:
                     seg_pool.shutdown(wait=not cancel_ev.is_set(), cancel_futures=True)
+                if cancel_ev.is_set():
+                    return
+                if any(not p for p in seg_parts):
+                    raise DownloadError('um ou mais segmentos DASH vieram vazios')
                 raw_payload = b''.join(seg_parts)
             elapsed = max(0.01, time.perf_counter() - t0)
             dl_ms = int(elapsed * 1000)
             mbps = (len(raw_payload) * 8) / (elapsed * 1_000_000)
 
             target_ext = '.flac' if getattr(stream, 'audioQuality', '') in ('LOSSLESS', 'HI_RES_LOSSLESS') else ext
+            # Reject an empty/truncated/mislabelled payload before it reaches disk.
+            verify_audio_payload(raw_payload, target_ext)
             dest = (out_dir / rel_stem).with_suffix(target_ext)
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.exists():
                 dest = dest.with_name(f'{dest.stem} ({active_tr.id}){dest.suffix}')
             if cancel_ev.is_set():
                 return
-            dest.write_bytes(raw_payload)
+            # Write atomically: a crash mid-write never leaves a half file in place.
+            tmp_dest = dest.with_suffix(dest.suffix + '.part')
+            tmp_dest.write_bytes(raw_payload)
+            tmp_dest.replace(dest)
 
             t_tag0 = time.perf_counter()
             if target_ext == '.flac' and not cancel_ev.is_set():
@@ -826,6 +828,18 @@ def download_ytdlp_native(
         'yes_playlist': not is_single_search,
         'noplaylist': is_single_search,
         'concurrent_fragment_downloads': 4,
+        # Reliability: retry transient network / fragment / throttling failures
+        # instead of dropping the track on the first hiccup.
+        'retries': 10,
+        'fragment_retries': 10,
+        'extractor_retries': 3,
+        'file_access_retries': 5,
+        'retry_sleep_functions': {
+            'http': lambda n: min(12, 2 ** n),
+            'fragment': lambda n: min(8, 1.5 * n),
+        },
+        'socket_timeout': 30,
+        'continuedl': True,
         'format': fmt,
         'outtmpl': str(out_dir / tpl),
         'postprocessors': post,
