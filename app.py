@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
     QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
     QGridLayout, QHBoxLayout, QInputDialog, QLayout, QSizePolicy, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
     QSlider, QStackedWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QHeaderView, QScrollArea, QAbstractItemView,
 )
@@ -69,6 +69,14 @@ from audio_engine import (
     write_poweramp_m3u8,
 )
 from library_tools import LibraryIndex, analyze_library, plan_downloads, quarantine_files, redact_secrets
+from playback_engine import (
+    LoudnessCache, SleepTimer, SPEED_STEPS, StallGuard, clamp_gains, combine_filters, crossfade_gains,
+    crossfade_start_ms, effective_fade_ms, eq_filter, loudnorm_cmd, next_index, normalization_gain,
+    parse_loudnorm, pitch_filter,
+)
+from play_history import PlayHistory
+from spotify_web import SpotifyClient, authorize_url, build_daily_mixes, pkce_pair, wait_for_callback
+from lyrics_extras import needs_romanization, romanize, translate_lines
 from lyrics_engine import LyricsCache, LyricsClock, active_index, format_offset, parse_lyrics, track_cache_key
 from playlist_api import can_submit_url
 from tidal_engine import (
@@ -77,6 +85,8 @@ from tidal_engine import (
     fetch_tidal_online_stream_url,
     preload_engine_modules,
 )
+
+EQ_PRESETS.setdefault('custom', ('Personalizado (5 bandas)', ''))
 
 APP = 'Zero Music'
 APP_ID = 'ZeroMusic'
@@ -110,6 +120,7 @@ TAB_LIBRARY = 2
 TAB_SETTINGS = 3
 TAB_EXPLORE = 4
 TAB_NOW_PLAYING = 5
+TAB_HOME = 6
 
 
 def normalize_tidal_url(url: str) -> str:
@@ -1230,6 +1241,10 @@ QLabel#headline { font-size: 24px; font-weight: 800; color: #F2F0E8; letter-spac
 QLabel#sub { font-size: 12px; color: #929292; }
 QLabel#goldlabel { color: #D4AF37; font-weight: 700; }
 QLabel#brand { font-size: 17px; font-weight: 900; color: #F2F0E8; letter-spacing: 1.2px; }
+QLabel#hometitle { font-size: 18px; font-weight: 800; color: #F2F0E8; padding: 10px 2px 2px 2px; }
+QListWidget#homerow::item { border-radius: 12px; padding: 8px; color: #E6E3D8; }
+QListWidget#homerow::item:hover { background: rgba(212,175,55,0.10); }
+QListWidget#homerow::item:selected { background: rgba(212,175,55,0.16); color: #F5D76E; }
 QLabel#sectionhdr { font-size: 10px; font-weight: 800; color: #8C6A18; letter-spacing: 1.4px; padding-left: 6px; margin-top: 10px; }
 QLabel#pill { background: rgba(212,175,55,0.10); border: 1px solid rgba(212,175,55,0.38); border-radius: 14px; padding: 5px 12px; color: #D4AF37; font-weight: 700; }
 QLabel#pillwarn { background: #261e12; border: 1px solid #6b4f1d; border-radius: 14px; padding: 5px 12px; color: #F5D76E; font-weight: 600; }
@@ -1642,6 +1657,10 @@ class SyncedLyricsView(QScrollArea):
         self._user_offset_ms = 0
         self._file_offset_ms = 0
         self._user_scroll_until = 0.0
+        self._romaji: list[str] = []
+        self._transl: list[str] = []
+        self.show_romaji = False
+        self.show_transl = False
         self._clock = LyricsClock()
         self._scroll_anim = QPropertyAnimation(self.verticalScrollBar(), b'value', self)
         self._scroll_anim.setDuration(420)
@@ -1659,6 +1678,48 @@ class SyncedLyricsView(QScrollArea):
         self._user_offset_ms = int(offset_ms)
         self._refresh_active(self._clock.position(), force=True)
         self.offsetChanged.emit(self._user_offset_ms)
+
+    def line_texts(self) -> list[str]:
+        return [t for _ts, t in self._lines]
+
+    def set_extras(self, romaji: list[str] | None = None, transl: list[str] | None = None):
+        if romaji is not None:
+            self._romaji = list(romaji)
+        if transl is not None:
+            self._transl = list(transl)
+        self._rerender_all()
+
+    def set_show(self, romaji: bool | None = None, transl: bool | None = None):
+        if romaji is not None:
+            self.show_romaji = bool(romaji)
+        if transl is not None:
+            self.show_transl = bool(transl)
+        self._rerender_all()
+
+    def _line_html(self, i: int, pos_ms: int | None = None) -> str:
+        import html as _html
+        _ts, txt = self._lines[i]
+        line = self._lyrics.lines[i] if self._lyrics and i < len(self._lyrics.lines) else None
+        if pos_ms is not None and line is not None and line.words:
+            eff = pos_ms + self._user_offset_ms + self._file_offset_ms
+            parts = []
+            for w in line.words:
+                col = '#D4AF37' if w.start_ms <= eff else 'rgba(242,240,232,0.55)'
+                parts.append(f'<span style="color:{col}">{_html.escape(w.text, quote=False)}</span>')
+            body = ''.join(parts)
+        else:
+            body = _html.escape(txt, quote=False)
+        extra = []
+        if self.show_romaji and i < len(self._romaji) and self._romaji[i]:
+            extra.append(f'<div style="font-size:15px; font-weight:600; color:rgba(200,198,190,0.80)">{_html.escape(self._romaji[i])}</div>')
+        if self.show_transl and i < len(self._transl) and self._transl[i]:
+            extra.append(f'<div style="font-size:15px; font-weight:600; color:rgba(212,175,55,0.80)">{_html.escape(self._transl[i])}</div>')
+        return f'<div>{body}</div>' + ''.join(extra)
+
+    def _rerender_all(self):
+        for i, lbl in enumerate(self._labels):
+            lbl.setText(self._line_html(i))
+        self._refresh_active(self._clock.position(), force=True)
 
     def nudge_offset(self, delta_ms: int):
         self.set_user_offset(self._user_offset_ms + int(delta_ms))
@@ -1689,6 +1750,8 @@ class SyncedLyricsView(QScrollArea):
         self._file_offset_ms = self._lyrics.offset_ms
         self._lines = [(ln.time_ms, ln.text) for ln in self._lyrics.lines]
         self._times = [t for t, _ in self._lines]
+        self._romaji = []
+        self._transl = []
         if not self._lines:
             lbl = QLabel(raw_text.strip() if raw_text and len(raw_text.strip()) < 80 else 'Letra não disponível para esta faixa.')
             lbl.setStyleSheet('font-size: 20px; font-weight: 700; color: rgba(146,146,146,0.85); background: transparent;')
@@ -1699,7 +1762,9 @@ class SyncedLyricsView(QScrollArea):
             return
         synced = self._lyrics.synced
         for ts_ms, txt in self._lines:
-            lbl = _LyricLineLabel(txt)
+            import html as _html
+            lbl = _LyricLineLabel(_html.escape(txt, quote=False))
+            lbl.setTextFormat(Qt.RichText)
             lbl.setWordWrap(True)
             lbl.setCursor(Qt.PointingHandCursor if ts_ms >= 0 else Qt.ArrowCursor)
             lbl.setStyleSheet(self._STYLE_FAR if synced else self._STYLE_PLAIN)
@@ -1750,8 +1815,15 @@ class SyncedLyricsView(QScrollArea):
         if not self._lines or not self._labels or self._times[0] < 0:
             return
         new_idx = active_index(self._times, pos_ms, self._user_offset_ms, self._file_offset_ms)
+        if 0 <= new_idx < len(self._labels) and self._lyrics and new_idx < len(self._lyrics.lines) \
+                and self._lyrics.lines[new_idx].words:
+            self._labels[new_idx].setText(self._line_html(new_idx, pos_ms))  # varredura palavra a palavra
         if new_idx == self._active_idx and not force:
             return
+        old_idx = self._active_idx
+        if 0 <= old_idx < len(self._labels) and old_idx != new_idx and self._lyrics and old_idx < len(self._lyrics.lines) \
+                and self._lyrics.lines[old_idx].words:
+            self._labels[old_idx].setText(self._line_html(old_idx))
         self._active_idx = new_idx
         for i, lbl in enumerate(self._labels):
             if i == new_idx:
@@ -3550,6 +3622,10 @@ class MainWindow(QMainWindow):
         self.lyrics_cache = LyricsCache(app_data() / 'lyrics_cache')
         self.library_index = LibraryIndex()
         self._lib_view = 'songs'
+        self.play_history = PlayHistory(app_data() / 'play_history.json')
+        self.spotify = SpotifyClient(app_data() / 'spotify_auth.json', str(self.settings.value('spotifyClientId', '') or ''))
+        self._home_data: dict = {}
+        self._home_loading = False
         self._lib_group_filter: tuple[str, str] = ('', '')
         try:
             self._favorites: set[str] = set(json.loads(str(self.settings.value('favorites', '[]')) or '[]'))
@@ -3599,11 +3675,40 @@ class MainWindow(QMainWindow):
         self._eq_preset: str = 'flat'
         self._track_hints_map: dict[str, dict] = {}
 
-        # Integrated audio player
-        self.audio_output = QAudioOutput(self)
-        self.audio_output.setVolume(0.85)
-        self.player = QMediaPlayer(self)
-        self.player.setAudioOutput(self.audio_output)
+        # Player com dois "decks" (como o Smart Automix do YumaPlayer): durante a transição o deck
+        # que sai e o que entra tocam juntos; depois o novo vira self.player.
+        self.player, self.audio_output = self._make_deck()
+        self._user_volume = 0.85
+        self._norm_gain = 1.0
+        self._fade_in_factor = 1.0
+        self._xfade: dict | None = None
+        self._xfade_timer = QTimer(self)
+        self._xfade_timer.setInterval(30)
+        self._xfade_timer.timeout.connect(self._xfade_tick)
+        self.loudness_cache = LoudnessCache(app_data() / 'loudness.json')
+        try:
+            self._eq_gain_vals = clamp_gains(json.loads(str(self.settings.value('eqGains', '[0,0,0,0,0]'))))
+        except (TypeError, ValueError):
+            self._eq_gain_vals = clamp_gains([])
+        try:
+            self._pitch_semis = float(self.settings.value('pitchSemitones', 0) or 0)
+        except (TypeError, ValueError):
+            self._pitch_semis = 0.0
+        try:
+            self._playback_rate = float(self.settings.value('playbackRate', 1.0) or 1.0)
+        except (TypeError, ValueError):
+            self._playback_rate = 1.0
+        try:
+            self.player.setPlaybackRate(self._playback_rate)
+        except Exception:
+            pass
+        self.sleep_timer = SleepTimer()
+        self.stall_guard = StallGuard()
+        self._pending_seek_ms = -1
+        self._audio_tick = QTimer(self)
+        self._audio_tick.setInterval(1000)
+        self._audio_tick.timeout.connect(self._on_audio_tick)
+        self._audio_tick.start()
 
         self._build()
         if hasattr(self, 'log'):
@@ -3671,8 +3776,8 @@ class MainWindow(QMainWindow):
         home_btn.setObjectName('navcircle')
         home_btn.setIcon(_make_player_icon('home', '#ffffff', 17))
         home_btn.setIconSize(QSize(17, 17))
-        home_btn.setToolTip('Início & Explorar TIDAL')
-        home_btn.clicked.connect(lambda: self._switch(TAB_EXPLORE))
+        home_btn.setToolTip('Início')
+        home_btn.clicked.connect(lambda: self._switch(TAB_HOME))
         tb.addWidget(home_btn)
 
         self.omni_input = QLineEdit()
@@ -3748,7 +3853,7 @@ class MainWindow(QMainWindow):
         self.nav_indices: list[int] = []
         self.nav_views: list[str | None] = []
         nav_sections = [
-            ('', [('⌂  Início', TAB_EXPLORE, None)]),
+            ('', [('⌂  Início', TAB_HOME, None), ('◈  Explorar TIDAL', TAB_EXPLORE, None)]),
             ('BIBLIOTECA', [
                 ('♫  Músicas', TAB_LIBRARY, 'songs'),
                 ('♪  Artistas', TAB_LIBRARY, 'artists'),
@@ -3937,7 +4042,7 @@ class MainWindow(QMainWindow):
         self.bottom_seek_slider.setObjectName('tidalseek')
         self.bottom_seek_slider.setRange(0, 0)
         self.bottom_seek_slider.setMinimumWidth(400)
-        self.bottom_seek_slider.sliderMoved.connect(self.player.setPosition)
+        self.bottom_seek_slider.sliderMoved.connect(self._seek)
         self.bottom_time_tot = QLabel('0:00')
         self.bottom_time_tot.setObjectName('sub')
         self.bottom_time_tot.setFixedWidth(36)
@@ -4004,14 +4109,35 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             saved_vol = 85
         self.bottom_vol_slider.setValue(max(0, min(100, saved_vol)))
-        self.audio_output.setVolume(self.bottom_vol_slider.value() / 100.0)
+        self._user_volume = self.bottom_vol_slider.value() / 100.0
+        self._apply_deck_volume()
         self.bottom_vol_slider.setFixedWidth(84)
         self.bottom_vol_slider.setToolTip('Volume')
-        self.bottom_vol_slider.valueChanged.connect(lambda v: (self.audio_output.setVolume(v / 100.0), self.settings.setValue('volume', int(v))))
+        self.bottom_vol_slider.valueChanged.connect(self._on_volume_slider)
         self.bottom_quality_pill = QLabel('Hi-Fi Ready')
         self.bottom_quality_pill.setObjectName('pill')
         self.bottom_quality_pill.setFixedHeight(28)
         self.bottom_quality_pill.setAlignment(Qt.AlignCenter)
+        self.bottom_audio_btn = QPushButton('🎚')
+        self.bottom_audio_btn.setObjectName('player_icon')
+        self.bottom_audio_btn.setFixedSize(30, 30)
+        self.bottom_audio_btn.setToolTip('Áudio: equalizador de 5 bandas, tom, velocidade, crossfade e normalização')
+        self.bottom_audio_btn.clicked.connect(self.open_audio_settings)
+        br.addWidget(self.bottom_audio_btn)
+        self.bottom_sleep_btn = QPushButton('☾')
+        self.bottom_sleep_btn.setObjectName('player_icon')
+        self.bottom_sleep_btn.setCheckable(True)
+        self.bottom_sleep_btn.setMinimumWidth(30)
+        self.bottom_sleep_btn.setFixedHeight(30)
+        self.bottom_sleep_btn.setToolTip('Timer para dormir')
+        sleep_menu = QMenu(self.bottom_sleep_btn)
+        for txt, mins in (('15 minutos', 15), ('30 minutos', 30), ('45 minutos', 45), ('1 hora', 60), ('1h30', 90),
+                          ('Fim da faixa atual', -1), ('Desligar timer', 0)):
+            act = sleep_menu.addAction(txt)
+            act.triggered.connect(lambda _=False, m=mins: self._set_sleep_timer(m))
+        self.bottom_sleep_btn.clicked.connect(lambda: (self._update_sleep_btn(), sleep_menu.exec(
+            self.bottom_sleep_btn.mapToGlobal(self.bottom_sleep_btn.rect().topLeft()) - QPointF(0, sleep_menu.sizeHint().height()).toPoint())))
+        br.addWidget(self.bottom_sleep_btn)
         self.bottom_fav_btn = QPushButton('♡')
         self.bottom_fav_btn.setObjectName('player_icon')
         self.bottom_fav_btn.setCheckable(True)
@@ -4036,9 +4162,11 @@ class MainWindow(QMainWindow):
         self._make_settings()    # 3 TAB_SETTINGS
         self._make_explore()     # 4 TAB_EXPLORE
         self._make_now_playing() # 5 TAB_NOW_PLAYING
+        self._make_home()        # 6 TAB_HOME
         self._apply_responsive_wraps()
         self._wrap_pages_for_small_screens()
-        self._switch(TAB_DOWNLOADS, record=False)
+        self._switch(TAB_HOME, record=False)
+        QTimer.singleShot(400, lambda: self.refresh_home(force=False))
 
         self._media_filter = _WindowsMediaKeyFilter(self)
         qa_inst = QApplication.instance()
@@ -4141,6 +4269,19 @@ class MainWindow(QMainWindow):
         self._active_reveal_target = widget
         anim.start()
 
+    def _slide_in(self, w: QWidget | None):
+        """Transição leve: a tela sobe 16 px e assenta (sem efeitos gráficos caros)."""
+        if w is None or QApplication.platformName() == 'offscreen' or str(self.settings.value('animations', 'true')) != 'true':
+            return
+        end = w.pos()
+        anim = QPropertyAnimation(w, b'pos', w)
+        anim.setDuration(210)
+        anim.setStartValue(end + QPointF(0, 16).toPoint())
+        anim.setEndValue(end)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._page_anim = anim
+        anim.start()
+
     def _switch(self, idx: int, record: bool = True):
         t0 = time.perf_counter()
         if idx < 0 or idx >= self.stack.count():
@@ -4172,6 +4313,8 @@ class MainWindow(QMainWindow):
         elif idx == TAB_LIBRARY:
             self._refresh_library_folder_combo()
             self.scan_library(force=False)
+        elif idx == TAB_HOME and changed:
+            self.refresh_home(force=False)
         elif idx == TAB_NOW_PLAYING:
             cur_key = self._current_track_key()
             if not self._np_active_mode:
@@ -4185,6 +4328,7 @@ class MainWindow(QMainWindow):
                 self._load_np_content(self._np_active_mode)
         if changed:
             self._animate_widget_reveal(self.stack.currentWidget(), duration=150)
+            self._slide_in(self.stack.currentWidget())
         log_perf('UI_SWITCH', tab=idx, ms=int((time.perf_counter() - t0) * 1000))
 
     def _toggle_now_playing_fullscreen(self):
@@ -4575,7 +4719,7 @@ class MainWindow(QMainWindow):
         self.lib_banner_sub.setObjectName('sub')
         self.lib_waveform = PowerampWaveformBar('poweramp-library')
         self.lib_waveform.setFixedHeight(28)
-        self.lib_waveform.seekRequested.connect(self.player.setPosition)
+        self.lib_waveform.seekRequested.connect(self._seek)
         bt.addWidget(self.lib_banner_title)
         bt.addWidget(self.lib_banner_sub)
         bt.addWidget(self.lib_waveform)
@@ -4654,12 +4798,12 @@ class MainWindow(QMainWindow):
         self.play_btn.clicked.connect(self._toggle_play_pause)
         stop_btn = QPushButton('⏹')
         stop_btn.setFixedWidth(40)
-        stop_btn.clicked.connect(self.player.stop)
+        stop_btn.clicked.connect(lambda: (self._finish_crossfade(), self.player.stop()))
         self.player_track_lbl = QLabel('Player: duplo clique em uma faixa para ouvir')
         self.player_track_lbl.setObjectName('sub')
         self.player_slider = QSlider(Qt.Horizontal)
         self.player_slider.setRange(0, 0)
-        self.player_slider.sliderMoved.connect(self.player.setPosition)
+        self.player_slider.sliderMoved.connect(self._seek)
         self.player_time_lbl = QLabel('00:00')
         self.player_time_lbl.setObjectName('sub')
         pl.addWidget(self.play_btn)
@@ -4669,11 +4813,7 @@ class MainWindow(QMainWindow):
         pl.addWidget(self.player_time_lbl)
         layout.addWidget(pcard)
 
-        self.player.positionChanged.connect(self._on_player_pos)
-        self.player.sourceChanged.connect(lambda _u: self._sync_favorite_btn())
-        self.player.durationChanged.connect(self._on_player_dur)
-        self.player.playbackStateChanged.connect(self._on_player_state)
-        self.player.mediaStatusChanged.connect(self._on_player_media_status)
+        self._attach_deck(self.player)
 
         self.stack.addWidget(page)
 
@@ -4729,6 +4869,23 @@ class MainWindow(QMainWindow):
         self.deps_label.setWordWrap(True)
         self.deps_label.setObjectName('sub')
         acc.addWidget(self.deps_label)
+
+        play = self._card(layout)
+        play.addWidget(QLabel('<b>Reprodução, integrações e aparência</b>'))
+        prow = FlowLayout(spacing=8)
+        b_audio = QPushButton('🎚 Áudio: EQ, tom, velocidade, crossfade')
+        b_audio.clicked.connect(self.open_audio_settings)
+        b_sp = QPushButton('Spotify: conectar / desconectar')
+        b_sp.clicked.connect(self.connect_spotify)
+        b_ai = QPushButton('Tradução de letras com IA')
+        b_ai.clicked.connect(self.open_ai_settings)
+        for b in (b_audio, b_sp, b_ai):
+            prow.addWidget(b)
+        play.addLayout(prow)
+        self.anim_chk = QCheckBox('Animações de transição entre telas')
+        self.anim_chk.setChecked(str(self.settings.value('animations', 'true')) == 'true')
+        self.anim_chk.toggled.connect(lambda on: self.settings.setValue('animations', 'true' if on else 'false'))
+        play.addWidget(self.anim_chk)
 
         layout.addStretch()
         scroll.setWidget(page)
@@ -4932,7 +5089,7 @@ class MainWindow(QMainWindow):
         self.np_waveform = PowerampWaveformBar('poweramp-np')
         self.np_waveform.setFixedHeight(28)
         self.np_waveform.setFixedWidth(460)
-        self.np_waveform.seekRequested.connect(self.player.setPosition)
+        self.np_waveform.seekRequested.connect(self._seek)
         center_col.addWidget(self.np_waveform, alignment=Qt.AlignCenter)
 
         self.np_title_lbl = QLabel('Nenhuma faixa tocando')
@@ -4975,7 +5132,7 @@ class MainWindow(QMainWindow):
         dl.addWidget(self.np_drawer_hdr)
 
         self.np_lyrics_view = SyncedLyricsView()
-        self.np_lyrics_view.seekRequested.connect(self.player.setPosition)
+        self.np_lyrics_view.seekRequested.connect(self._seek)
         self.np_lyrics_view.offsetChanged.connect(self._on_lyrics_offset_changed)
         self.np_lyrics_view.setVisible(False)
         dl.addWidget(self.np_lyrics_view, stretch=1)
@@ -5007,6 +5164,24 @@ class MainWindow(QMainWindow):
         b_off_reset.clicked.connect(lambda: self.np_lyrics_view.set_user_offset(0))
         sync_l.addWidget(b_off_reset)
         sync_l.addStretch()
+        self.np_romaji_btn = QPushButton('Pronúncia')
+        self.np_romaji_btn.setObjectName('chip')
+        self.np_romaji_btn.setCheckable(True)
+        self.np_romaji_btn.setToolTip('Mostrar a pronúncia (romaji / romanização) abaixo de letras em japonês e coreano')
+        self.np_romaji_btn.toggled.connect(lambda on: self.np_lyrics_view.set_show(romaji=on))
+        self.np_romaji_btn.setVisible(False)
+        sync_l.addWidget(self.np_romaji_btn)
+        self.np_transl_btn = QPushButton('Traduzir')
+        self.np_transl_btn.setObjectName('chip')
+        self.np_transl_btn.setCheckable(True)
+        self.np_transl_btn.setToolTip('Tradução da letra para português com IA (use sua própria chave)')
+        self.np_transl_btn.toggled.connect(self._toggle_lyrics_translation)
+        sync_l.addWidget(self.np_transl_btn)
+        b_card = QPushButton('Cartão')
+        b_card.setObjectName('chip')
+        b_card.setToolTip('Criar um cartão com trechos da letra para compartilhar')
+        b_card.clicked.connect(self.open_lyrics_card)
+        sync_l.addWidget(b_card)
         self.np_sync_bar.setVisible(False)
         dl.addWidget(self.np_sync_bar)
 
@@ -6825,6 +7000,13 @@ class MainWindow(QMainWindow):
         self.explore_table.selectRow(r)
         it = self.explore_table.item(r, 0)
         tr = (it.data(Qt.UserRole) or {}) if it else {}
+        local_p = str(tr.get('local_path') or '')
+        if local_p and Path(local_p).is_file():
+            # Já está na biblioteca: toca o arquivo local (qualidade real, sem rede)
+            self._stream_req_id += 1
+            self._play_local_file(Path(local_p), title=str(tr.get('title') or ''), artist=str(tr.get('artist') or ''))
+            self._play_source = 'explore'
+            return
         u = str(tr.get('url') or '')
         tid = u.rstrip('/').split('/')[-1].split('?')[0]
         if not tid.isdigit():
@@ -7298,14 +7480,14 @@ class MainWindow(QMainWindow):
             self._load_np_content(self._np_active_mode)
 
         ffmpeg_bin = executable('ffmpeg')
-        if preset_k == 'flat' or not ffmpeg_bin:
+        if not self._eq_active(preset_k) or not ffmpeg_bin:
             self.player.setSource(QUrl.fromLocalFile(str(p)))
             self.player.play()
             if ffmpeg_bin and not self.shutting_down:
                 self._thumb_pool.submit(render_ffmpeg_eq_temp, p, 'bass', app_data() / 'eq_cache', ffmpeg_bin)
         else:
             def task_eq():
-                return render_ffmpeg_eq_temp(p, preset_k, app_data() / 'eq_cache', ffmpeg_bin)
+                return self._eq_render(p, preset_k, ffmpeg_bin)
 
             def done_eq(out_p, err):
                 if req_id != self._eq_req_id:
@@ -7341,12 +7523,39 @@ class MainWindow(QMainWindow):
         nxt = keys[(keys.index(cur) + 1) % len(keys)] if cur in keys else keys[0]
         self._set_eq_preset(nxt)
 
-    def _set_eq_preset(self, key: str):
+    def _eq_active(self, key: str) -> bool:
+        return bool(self._eq_filter_for(key, 44100))
+
+    def _eq_filter_for(self, key: str, sample_rate: int) -> str:
+        key = (key or 'flat').lower()
+        if key == 'custom':
+            base = eq_filter(self._eq_gains())
+        else:
+            base = EQ_PRESETS.get(key, ('', ''))[1]
+        return combine_filters(base, pitch_filter(self._pitch_semis, sample_rate))
+
+    def _eq_gains(self) -> list[float]:
+        return list(self._eq_gain_vals)
+
+    def _eq_render(self, src: Path, key: str, ffmpeg_bin: str | None) -> Path:
+        sr = 44100
+        try:
+            from mutagen import File as _MF
+            mf = _MF(src)
+            sr = int(getattr(getattr(mf, 'info', None), 'sample_rate', 0) or 44100)
+        except Exception:
+            pass
+        af = self._eq_filter_for(key, sr)
+        if not af:
+            return src
+        return render_ffmpeg_eq_temp(src, key, app_data() / 'eq_cache', ffmpeg_bin, af_override=af)
+
+    def _set_eq_preset(self, key: str, force: bool = False):
         t0 = time.perf_counter()
         k = (key or 'flat').lower()
         if k not in EQ_PRESETS:
             k = 'flat'
-        if k == getattr(self, '_eq_preset', 'flat'):
+        if k == getattr(self, '_eq_preset', 'flat') and not force:
             return
         self._eq_preset = k
         self._eq_req_id += 1
@@ -7369,8 +7578,8 @@ class MainWindow(QMainWindow):
             return
         resume_pos = max(0, self.player.position())
         was_playing = (self.player.playbackState() == QMediaPlayer.PlayingState)
-        ffmpeg_bin = executable('ffmpeg') if k != 'flat' else None
-        if k == 'flat' or not ffmpeg_bin:
+        ffmpeg_bin = executable('ffmpeg') if self._eq_active(k) else None
+        if not self._eq_active(k) or not ffmpeg_bin:
             self.player.setSource(QUrl.fromLocalFile(str(orig_p)))
             self.player.setPosition(resume_pos)
             if was_playing:
@@ -7379,7 +7588,7 @@ class MainWindow(QMainWindow):
             return
 
         def task():
-            return render_ffmpeg_eq_temp(orig_p, k, app_data() / 'eq_cache', ffmpeg_bin)
+            return self._eq_render(orig_p, k, ffmpeg_bin)
 
         def done(out_p, err):
             if req_id != self._eq_req_id or err or not out_p:
@@ -7434,8 +7643,348 @@ class MainWindow(QMainWindow):
         prv = (cur - 1) % cnt
         self._play_library_row(prv)
 
+    # ------------------------------------------------------------------ decks / automix
+    def _make_deck(self):
+        out = QAudioOutput(self)
+        out.setVolume(0.0)
+        pl = QMediaPlayer(self)
+        pl.setAudioOutput(out)
+        try:
+            pl.setPlaybackRate(float(getattr(self, '_playback_rate', 1.0)))
+        except Exception:
+            pass
+        return pl, out
+
+    def _attach_deck(self, pl):
+        pl.positionChanged.connect(self._on_player_pos)
+        pl.sourceChanged.connect(self._on_player_source_changed)
+        pl.durationChanged.connect(self._on_player_dur)
+        pl.playbackStateChanged.connect(self._on_player_state)
+        pl.mediaStatusChanged.connect(self._on_player_media_status)
+        pl.errorOccurred.connect(self._on_player_error)
+
+    def _detach_deck(self, pl):
+        for sig in (pl.positionChanged, pl.sourceChanged, pl.durationChanged, pl.playbackStateChanged,
+                    pl.mediaStatusChanged, pl.errorOccurred):
+            try:
+                sig.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+
+    def _seek(self, pos_ms: int):
+        self._finish_crossfade()
+        self.player.setPosition(int(pos_ms))
+
+    def _on_volume_slider(self, v: int):
+        self._user_volume = max(0.0, min(1.0, v / 100.0))
+        self.settings.setValue('volume', int(v))
+        self._apply_deck_volume()
+
+    def _apply_deck_volume(self):
+        if not hasattr(self, 'audio_output'):
+            return
+        vol = self._user_volume * self._norm_gain * self._fade_in_factor * self.sleep_timer.volume_factor()
+        self.audio_output.setVolume(max(0.0, min(1.0, vol)))
+
+    def _crossfade_ms(self) -> int:
+        try:
+            return int(float(self.settings.value('crossfadeSec', 6)) * 1000)
+        except (TypeError, ValueError):
+            return 6000
+
+    def _maybe_start_crossfade(self, pos_ms: int):
+        if self._xfade is not None or not self._repeat_mode or self.shutting_down:
+            return
+        if self.sleep_timer.end_of_track or self._play_source not in ('library', 'explore'):
+            return
+        if self.player.playbackState() != QMediaPlayer.PlayingState:
+            return
+        dur = self.player.duration()
+        start = crossfade_start_ms(dur, self._crossfade_ms())
+        if start < 0 or pos_ms < start or pos_ms >= dur - 200:
+            return
+        fade_ms = effective_fade_ms(dur, self._crossfade_ms())
+        old_pl, old_out = self.player, self.audio_output
+        self._detach_deck(old_pl)
+        self.player, self.audio_output = self._make_deck()
+        self._attach_deck(self.player)
+        self._xfade = {'pl': old_pl, 'out': old_out, 'base': old_out.volume(), 't0': time.monotonic(), 'ms': fade_ms}
+        self._fade_in_factor = 0.0
+        self._norm_gain = 1.0
+        log_perf('AUTOMIX_START', fade_ms=fade_ms, at_ms=pos_ms, dur_ms=dur)
+        self._xfade_timer.start()
+        self._play_next_track()
+        self._apply_deck_volume()
+
+    def _xfade_tick(self):
+        xf = self._xfade
+        if xf is None:
+            self._xfade_timer.stop()
+            return
+        t = (time.monotonic() - xf['t0']) * 1000 / max(1, xf['ms'])
+        g_out, g_in = crossfade_gains(t)
+        try:
+            xf['out'].setVolume(max(0.0, xf['base'] * g_out))
+        except RuntimeError:
+            pass
+        # O deck novo só "entra" quando já está tocando de fato (stream/EQ podem demorar a carregar)
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self._fade_in_factor = g_in
+        else:
+            xf['t0'] = min(xf['t0'] + 0.03, time.monotonic())
+        self._apply_deck_volume()
+        if t >= 1.0:
+            self._finish_crossfade()
+
+    def _finish_crossfade(self):
+        xf, self._xfade = self._xfade, None
+        self._xfade_timer.stop()
+        self._fade_in_factor = 1.0
+        if xf is not None:
+            try:
+                xf['pl'].stop()
+                xf['pl'].deleteLater()
+                xf['out'].deleteLater()
+            except RuntimeError:
+                pass
+        self._apply_deck_volume()
+
+    # ------------------------------------------------------------------ normalização / prefetch / timer / falhas
+    def _on_player_source_changed(self, _url=None):
+        self._sync_favorite_btn()
+        self.stall_guard.reset()
+        self._record_play_history()
+        cur = self._current_play_track or {}
+        p_str = str(cur.get('orig_path') or cur.get('path') or '')
+        self._norm_gain = 1.0
+        if p_str and Path(p_str).is_file() and str(self.settings.value('normalize', 'true')) == 'true':
+            cached = self.loudness_cache.get(Path(p_str))
+            if cached:
+                self._norm_gain = normalization_gain(cached.get('input_i'), cached.get('input_tp'))
+            else:
+                self._measure_loudness_async(Path(p_str), apply_if_current=True)
+        self._apply_deck_volume()
+        QTimer.singleShot(1500, self._prefetch_next)
+
+    def _measure_loudness_async(self, src: Path, apply_if_current: bool = False):
+        ffmpeg_bin = executable('ffmpeg')
+        if not ffmpeg_bin or not src.is_file():
+            return
+
+        def task():
+            try:
+                res = subprocess.run(loudnorm_cmd(ffmpeg_bin, src), capture_output=True, text=True,
+                                     encoding='utf-8', errors='replace', creationflags=NO_WINDOW, timeout=120)
+            except Exception:
+                return None
+            m = parse_loudnorm(res.stderr)
+            if m:
+                self.loudness_cache.put(src, m)
+            return m
+
+        def done(m, err):
+            if not m or err or not apply_if_current:
+                return
+            cur = self._current_play_track or {}
+            if str(cur.get('orig_path') or cur.get('path') or '') == str(src):
+                self._norm_gain = normalization_gain(m.get('input_i'), m.get('input_tp'))
+                self._apply_deck_volume()
+
+        self._run_bg(task, done)
+
+    def _prefetch_next(self):
+        """N+1: mede o volume e busca a letra da próxima faixa antes dela começar."""
+        if self._play_source != 'library' or not hasattr(self, 'lib_table') or self._shuffle_mode:
+            return
+        nxt = next_index(self.lib_table.currentRow(), self.lib_table.rowCount())
+        it = self.lib_table.item(nxt, 0) if nxt >= 0 else None
+        p_str = it.data(Qt.UserRole) if it else ''
+        if not p_str or not Path(p_str).is_file():
+            return
+        p = Path(p_str)
+        if str(self.settings.value('normalize', 'true')) == 'true' and not self.loudness_cache.get(p):
+            self._measure_loudness_async(p)
+
+    def _on_audio_tick(self):
+        st = self.sleep_timer
+        if st.deadline:
+            self._apply_deck_volume()
+            if st.expired():
+                st.cancel()
+                self._finish_crossfade()
+                self.player.pause()
+                self._apply_deck_volume()
+                self._log('☾ Timer: reprodução pausada.')
+            self._update_sleep_btn()
+        act = self.stall_guard.action()
+        if act == 'reopen' and self._play_source == 'explore' and hasattr(self, 'explore_table'):
+            self._pending_seek_ms = max(0, self.player.position())
+            self._log('⟳ Stream travado: reconectando na mesma posição...')
+            self._play_explore_row(self.explore_table.currentRow())
+        elif act == 'skip':
+            self._log('⏭ Stream não voltou: pulando para a próxima faixa.')
+            self._play_next_track()
+
+    def _on_player_error(self, error=None, error_string: str = ''):
+        msg = error_string or (self.player.errorString() if hasattr(self.player, 'errorString') else '')
+        log_perf('PLAYER_ERROR', source=self._play_source, err=f'"{msg[:80]}"')
+        if self._play_source == 'explore' and self.stall_guard.retries < self.stall_guard.max_retries:
+            self.stall_guard.retries += 1
+            self._pending_seek_ms = max(0, self.player.position())
+            QTimer.singleShot(800, lambda: self._play_explore_row(self.explore_table.currentRow()))
+        elif self._repeat_mode:
+            self._log(f'⚠ Não foi possível tocar esta faixa ({msg or "erro"}). Indo para a próxima.')
+            QTimer.singleShot(1000, self._play_next_track)
+
+    def _set_sleep_timer(self, minutes: int):
+        if minutes < 0:
+            self.sleep_timer.set_end_of_track()
+        elif minutes == 0:
+            self.sleep_timer.cancel()
+        else:
+            self.sleep_timer.set_minutes(minutes)
+        self._apply_deck_volume()
+        self._update_sleep_btn()
+
+    def _update_sleep_btn(self):
+        btn = getattr(self, 'bottom_sleep_btn', None)
+        if btn is None:
+            return
+        lbl = self.sleep_timer.label()
+        btn.setChecked(self.sleep_timer.active)
+        btn.setText('☾ ' + lbl if lbl else '☾')
+        btn.setToolTip(f'Timer para dormir: {lbl}' if lbl else 'Timer para dormir')
+
+    def open_audio_settings(self):
+        """Painel de áudio: EQ de 5 bandas, tom, velocidade, crossfade (Automix) e normalização."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Áudio')
+        dlg.setMinimumWidth(560)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(12)
+        head = QLabel('Ajustes de áudio')
+        head.setObjectName('headline')
+        lay.addWidget(head)
+        info = QLabel('Equalizador e tom valem para músicas da biblioteca local (o arquivo original nunca é alterado). '
+                      'Velocidade, crossfade e normalização valem para tudo que tocar.')
+        info.setObjectName('sub')
+        info.setWordWrap(True)
+        lay.addWidget(info)
+
+        eq_card = QFrame()
+        eq_card.setObjectName('card')
+        eq_l = QVBoxLayout(eq_card)
+        eq_l.addWidget(QLabel('<b>Equalizador de 5 bandas</b>'))
+        bands = QHBoxLayout()
+        sliders: list[QSlider] = []
+        gains = self._eq_gains()
+        for hz, g in zip((60, 230, 910, 3600, 14000), gains):
+            col = QVBoxLayout()
+            val = QLabel(f'{g:+.0f} dB')
+            val.setAlignment(Qt.AlignCenter)
+            val.setObjectName('goldlabel')
+            sl = QSlider(Qt.Vertical)
+            sl.setRange(-12, 12)
+            sl.setValue(int(round(g)))
+            sl.setMinimumHeight(140)
+            sl.valueChanged.connect(lambda v, lab=val: lab.setText(f'{v:+d} dB'))
+            cap = QLabel(f'{hz // 1000}k' if hz >= 1000 else f'{hz}')
+            cap.setAlignment(Qt.AlignCenter)
+            cap.setObjectName('sub')
+            col.addWidget(val)
+            col.addWidget(sl, alignment=Qt.AlignHCenter)
+            col.addWidget(cap)
+            bands.addLayout(col)
+            sliders.append(sl)
+        eq_l.addLayout(bands)
+        presets_row = QHBoxLayout()
+        for name, vals in (('Plano', [0, 0, 0, 0, 0]), ('Graves', [6, 3, 0, 0, 1]), ('Vocal', [-2, 0, 3, 3, 1]),
+                           ('Rock', [4, 1, -1, 3, 4]), ('Eletrônica', [5, 1, -2, 2, 4])):
+            b = QPushButton(name)
+            b.setObjectName('chip')
+            b.clicked.connect(lambda _=False, v=vals: [sl.setValue(x) for sl, x in zip(sliders, v)])
+            presets_row.addWidget(b)
+        presets_row.addStretch()
+        eq_l.addLayout(presets_row)
+        lay.addWidget(eq_card)
+
+        tune = QFrame()
+        tune.setObjectName('card')
+        form = QFormLayout(tune)
+        pitch = QSlider(Qt.Horizontal)
+        pitch.setRange(-6, 6)
+        pitch.setValue(int(round(self._pitch_semis)))
+        pitch_lbl = QLabel(f'{pitch.value():+d} semitons')
+        pitch.valueChanged.connect(lambda v: pitch_lbl.setText(f'{v:+d} semitons'))
+        prow = QHBoxLayout()
+        prow.addWidget(pitch, 1)
+        prow.addWidget(pitch_lbl)
+        form.addRow('Tom', prow)
+        speed = QComboBox()
+        for r in SPEED_STEPS:
+            speed.addItem(f'{r:g}×', r)
+        speed.setCurrentIndex(max(0, speed.findData(self._playback_rate)))
+        form.addRow('Velocidade', speed)
+        xf = QSlider(Qt.Horizontal)
+        xf.setRange(0, 12)
+        xf.setValue(int(round(self._crossfade_ms() / 1000)))
+        xf_lbl = QLabel('')
+        upd_xf = lambda v: xf_lbl.setText('Desligado' if v == 0 else f'{v} s')
+        upd_xf(xf.value())
+        xf.valueChanged.connect(upd_xf)
+        xrow = QHBoxLayout()
+        xrow.addWidget(xf, 1)
+        xrow.addWidget(xf_lbl)
+        form.addRow('Crossfade (Automix)', xrow)
+        norm = QCheckBox('Normalizar volume entre músicas (EBU R128, alvo −14 LUFS)')
+        norm.setChecked(str(self.settings.value('normalize', 'true')) == 'true')
+        form.addRow('', norm)
+        lay.addWidget(tune)
+
+        row = QHBoxLayout()
+        row.addStretch()
+        b_cancel = QPushButton('Cancelar')
+        b_cancel.clicked.connect(dlg.reject)
+        b_ok = QPushButton('Aplicar')
+        b_ok.setObjectName('primary')
+        b_ok.clicked.connect(dlg.accept)
+        row.addWidget(b_cancel)
+        row.addWidget(b_ok)
+        lay.addLayout(row)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        new_gains = clamp_gains([sl.value() for sl in sliders])
+        eq_changed = new_gains != self._eq_gains() or float(pitch.value()) != self._pitch_semis
+        self._eq_gain_vals = new_gains
+        self._pitch_semis = float(pitch.value())
+        self.settings.setValue('eqGains', json.dumps(new_gains))
+        self.settings.setValue('pitchSemitones', self._pitch_semis)
+        self.settings.setValue('crossfadeSec', xf.value())
+        self.settings.setValue('normalize', 'true' if norm.isChecked() else 'false')
+        self._set_playback_rate(float(speed.currentData() or 1.0))
+        if not norm.isChecked():
+            self._norm_gain = 1.0
+            self._apply_deck_volume()
+        else:
+            self._on_player_source_changed()
+        if eq_changed:
+            target = 'custom' if any(abs(g) >= 0.1 for g in new_gains) else (
+                self._eq_preset if self._eq_preset != 'custom' else 'flat')
+            self._set_eq_preset(target, force=True)
+        log_perf('AUDIO_SETTINGS', eq=','.join(f'{g:g}' for g in new_gains), pitch=self._pitch_semis,
+                 rate=self._playback_rate, xfade=xf.value(), norm=int(norm.isChecked()))
+
+    def _set_playback_rate(self, rate: float):
+        self._playback_rate = float(rate)
+        self.settings.setValue('playbackRate', self._playback_rate)
+        try:
+            self.player.setPlaybackRate(self._playback_rate)
+        except Exception:
+            pass
+
     def _toggle_play_pause(self):
         if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self._finish_crossfade()
             self.player.pause()
         elif self.player.source().isValid():
             self.player.play()
@@ -7445,6 +7994,7 @@ class MainWindow(QMainWindow):
             self._play_library_row(max(0, self.lib_table.currentRow()))
 
     def _on_player_pos(self, pos_ms: int):
+        self._maybe_start_crossfade(pos_ms)
         if not self.player_slider.isSliderDown():
             self.player_slider.setValue(pos_ms)
         if hasattr(self, 'bottom_seek_slider') and not self.bottom_seek_slider.isSliderDown():
@@ -7490,6 +8040,18 @@ class MainWindow(QMainWindow):
         self._refresh_live_dots()
 
     def _on_player_media_status(self, status):
+        if status == QMediaPlayer.StalledMedia:
+            self.stall_guard.on_stalled()
+        elif status in (QMediaPlayer.BufferedMedia, QMediaPlayer.LoadedMedia):
+            self.stall_guard.on_playing()
+            if self._pending_seek_ms >= 0 and status == QMediaPlayer.BufferedMedia:
+                self.player.setPosition(self._pending_seek_ms)
+                self._pending_seek_ms = -1
+        if status == QMediaPlayer.EndOfMedia and self.sleep_timer.end_of_track:
+            self.sleep_timer.cancel()
+            self._update_sleep_btn()
+            self._log('☾ Timer: reprodução pausada no fim da faixa.')
+            return
         if status == QMediaPlayer.EndOfMedia and self._repeat_mode and not self.shutting_down:
             QTimer.singleShot(120, self._play_next_track)
 
@@ -7698,6 +8260,376 @@ class MainWindow(QMainWindow):
         self.bottom_fav_btn.setChecked(fav)
         self.bottom_fav_btn.setText('♥' if fav else '♡')
 
+    # ------------------------------------------------------------------ Início (estilo Apple Music)
+    def _record_play_history(self):
+        cur = self._current_play_track or {}
+        if cur.get('title'):
+            try:
+                self.play_history.record(cur)
+            except OSError:
+                pass
+
+    def _make_home(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 4, 4, 18)
+        lay.setSpacing(6)
+        top = QHBoxLayout()
+        txt = QVBoxLayout()
+        self.home_greeting = QLabel('Início')
+        self.home_greeting.setObjectName('headline')
+        self.home_sub = QLabel('Sua música, do seu jeito.')
+        self.home_sub.setObjectName('sub')
+        txt.addWidget(self.home_greeting)
+        txt.addWidget(self.home_sub)
+        top.addLayout(txt, 1)
+        self.home_spotify_btn = QPushButton('Conectar Spotify')
+        self.home_spotify_btn.setObjectName('primary')
+        self.home_spotify_btn.setToolTip('Use sua conta Spotify para montar Mixes diários, artistas e playlists')
+        self.home_spotify_btn.clicked.connect(self.connect_spotify)
+        top.addWidget(self.home_spotify_btn)
+        self.home_refresh_btn = QPushButton('↻')
+        self.home_refresh_btn.setObjectName('navcircle')
+        self.home_refresh_btn.setToolTip('Atualizar o Início')
+        self.home_refresh_btn.clicked.connect(lambda: self.refresh_home(force=True))
+        top.addWidget(self.home_refresh_btn)
+        lay.addLayout(top)
+
+        self.home_sections: dict[str, tuple[QLabel, QListWidget]] = {}
+        for key, title in (('mixes', 'Mixes diários'), ('recent', 'Tocadas recentemente'),
+                           ('artists', 'Seus artistas mais ouvidos'), ('playlists', 'Suas playlists'),
+                           ('added', 'Adicionados recentemente'), ('downloads', 'Downloads recentes')):
+            hdr = QLabel(title)
+            hdr.setObjectName('hometitle')
+            lst = QListWidget()
+            lst.setObjectName('homerow')
+            lst.setViewMode(QListWidget.IconMode)
+            lst.setFlow(QListWidget.LeftToRight)
+            lst.setWrapping(False)
+            lst.setMovement(QListWidget.Static)
+            lst.setIconSize(QSize(156, 156))
+            lst.setGridSize(QSize(176, 214))
+            lst.setFixedHeight(232)
+            lst.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+            lst.setWordWrap(True)
+            lst.setTextElideMode(Qt.ElideRight)
+            lst.itemClicked.connect(self._on_home_card_clicked)
+            lay.addWidget(hdr)
+            lay.addWidget(lst)
+            self.home_sections[key] = (hdr, lst)
+        self.home_empty = QLabel('Toque músicas, baixe playlists ou conecte o Spotify para o Início ganhar vida.')
+        self.home_empty.setObjectName('sub')
+        self.home_empty.setWordWrap(True)
+        lay.addWidget(self.home_empty)
+        lay.addStretch()
+        self.stack.addWidget(page)
+
+    def _placeholder_cover(self, text: str, size: int = 156) -> QPixmap:
+        pix = QPixmap(size, size)
+        pix.fill(QColor('#171717'))
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.Antialiasing)
+        g = QLinearGradient(0, 0, size, size)
+        g.setColorAt(0.0, QColor('#2a2310'))
+        g.setColorAt(1.0, QColor('#0c0c0c'))
+        p.fillRect(0, 0, size, size, g)
+        p.setPen(QColor('#D4AF37'))
+        f = p.font()
+        f.setPointSize(int(size / 4))
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(QRect(0, 0, size, size), Qt.AlignCenter, (text.strip()[:1] or '♪').upper())
+        p.end()
+        return pix
+
+    def _home_card(self, lst: QListWidget, title: str, subtitle: str, payload: dict, image_url: str = '', local_path: str = ''):
+        it = QListWidgetItem(f'{title}\n{subtitle}' if subtitle else title)
+        it.setData(Qt.UserRole, payload)
+        it.setToolTip(f'{title}\n{subtitle}'.strip())
+        it.setIcon(QIcon(self._placeholder_cover(title)))
+        it.setTextAlignment(Qt.AlignLeft | Qt.AlignTop)
+        lst.addItem(it)
+        if image_url:
+            self._load_thumb_async(image_url, lambda pix, ref=it: ref.setIcon(QIcon(
+                pix.scaled(156, 156, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))))
+        elif local_path:
+            def job(pth=local_path):
+                try:
+                    return extract_embedded_cover_bytes(Path(pth))
+                except Exception:
+                    return b''
+
+            def done(data, _e, ref=it):
+                if data:
+                    img = QImage.fromData(data)
+                    if not img.isNull():
+                        ref.setIcon(QIcon(QPixmap.fromImage(img).scaled(156, 156, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)))
+
+            self._run_bg(job, done)
+
+    def refresh_home(self, force: bool = False):
+        if not hasattr(self, 'home_sections'):
+            return
+        hour = datetime.now().hour
+        greet = 'Bom dia' if 5 <= hour < 12 else ('Boa tarde' if 12 <= hour < 18 else 'Boa noite')
+        name = str((self._home_data.get('me') or {}).get('display_name') or '')
+        self.home_greeting.setText(f'{greet}, {name.split()[0]}' if name else greet)
+        self.home_spotify_btn.setText('Spotify conectado ✓' if self.spotify.connected else 'Conectar Spotify')
+        self.home_spotify_btn.setObjectName('chip' if self.spotify.connected else 'primary')
+        self.home_spotify_btn.style().unpolish(self.home_spotify_btn)
+        self.home_spotify_btn.style().polish(self.home_spotify_btn)
+        self._render_home_local()
+        cache_f = app_data() / 'home_spotify.json'
+        if not self._home_data and cache_f.is_file() and self.spotify.connected:
+            try:
+                self._home_data = json.loads(cache_f.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                self._home_data = {}
+        self._render_home_spotify()
+        stale = time.time() - float(self._home_data.get('ts', 0) or 0) > 6 * 3600
+        if self.spotify.connected and (force or stale) and not self._home_loading:
+            self._home_loading = True
+            _set_busy(self.home_refresh_btn, True)
+            self.home_sub.setText('Atualizando com a sua conta Spotify...')
+            sp = self.spotify
+
+            def task():
+                data = {'ts': time.time(), 'me': sp.me()}
+                artists = sp.top_artists('short_term', 20) + sp.top_artists('medium_term', 20)
+                seen, uniq = set(), []
+                for a in artists:
+                    if a.get('id') not in seen:
+                        seen.add(a.get('id'))
+                        uniq.append(a)
+                user_tracks = sp.top_tracks('short_term', 50) + sp.top_tracks('medium_term', 50) + sp.saved_tracks(50)
+                market = str((data['me'] or {}).get('country') or 'BR')
+                pops = {}
+                for a in uniq[:14]:
+                    try:
+                        pops[a['id']] = sp.artist_top_tracks(a['id'], market=market)
+                    except Exception:
+                        pops[a['id']] = []
+                data['mixes'] = build_daily_mixes(uniq, user_tracks, {k: list(v) for k, v in pops.items()})
+                data['artists'] = [{'id': a.get('id'), 'name': a.get('name'), 'image': ((a.get('images') or [{}])[0]).get('url', ''),
+                                    'tracks': pops.get(a.get('id'), [])} for a in uniq[:16]]
+                data['playlists'] = sp.playlists(30)
+                return data
+
+            def done(data, err):
+                self._home_loading = False
+                _set_busy(self.home_refresh_btn, False)
+                if err or not data:
+                    self.home_sub.setText(f'Não foi possível atualizar pelo Spotify: {err}')
+                    return
+                self._home_data = data
+                try:
+                    cache_f.parent.mkdir(parents=True, exist_ok=True)
+                    cache_f.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+                except OSError:
+                    pass
+                self.refresh_home(force=False)
+
+            self._run_bg(task, done)
+        elif not self._home_loading:
+            self.home_sub.setText(datetime.now().strftime('%d/%m') + ' • sua música, do seu jeito.')
+
+    def _render_home_local(self):
+        hdr, lst = self.home_sections['recent']
+        lst.clear()
+        for h in self.play_history.recent(20):
+            self._home_card(lst, h['title'], h['artist'], {'kind': 'history', **h}, image_url=h.get('cover_url', ''),
+                            local_path=h.get('path', '') if not h.get('cover_url') else '')
+        hdr_a, lst_a = self.home_sections['added']
+        lst_a.clear()
+        albums: dict[tuple, tuple[int, str, str]] = {}
+        idx = self.library_index
+        for p_str, e in idx.entries.items():
+            mtime = idx._stamps.get(p_str, (0, 0))[1]
+            key = ((e.album or Path(p_str).parent.name).casefold(), (e.artist or '').casefold())
+            if key not in albums or mtime > albums[key][0]:
+                albums[key] = (mtime, p_str, e.album or Path(p_str).parent.name)
+        for _k, (mtime, p_str, alb) in sorted(albums.items(), key=lambda kv: -kv[1][0])[:16]:
+            e = idx.entries.get(p_str)
+            self._home_card(lst_a, alb, e.artist if e else '', {'kind': 'album', 'album': alb, 'path': p_str}, local_path=p_str)
+        hdr_d, lst_d = self.home_sections['downloads']
+        lst_d.clear()
+        try:
+            hist = load_download_history()
+        except Exception:
+            hist = []
+        for h in list(reversed(hist))[:14]:
+            ttl = str(h.get('title') or h.get('name') or h.get('url') or 'Download')
+            sub = f"{h.get('service') or h.get('svc') or ''} • {h.get('files') or h.get('count') or ''} faixa(s)".strip(' •')
+            self._home_card(lst_d, ttl[:60], sub, {'kind': 'download'})
+        for key in ('recent', 'added', 'downloads'):
+            h_, l_ = self.home_sections[key]
+            h_.setVisible(l_.count() > 0)
+            l_.setVisible(l_.count() > 0)
+        self._update_home_empty()
+
+    def _render_home_spotify(self):
+        d = self._home_data or {}
+        hdr, lst = self.home_sections['mixes']
+        lst.clear()
+        for m in d.get('mixes', []) or []:
+            self._home_card(lst, m['name'], m.get('subtitle', ''), {'kind': 'tracks', 'title': m['name'], 'tracks': m.get('tracks', []),
+                                                                     'image': m.get('image', '')}, image_url=m.get('image', ''))
+        if not self.spotify.connected:
+            it = QListWidgetItem('Conecte o Spotify\npara ganhar Mixes diários')
+            it.setIcon(QIcon(self._placeholder_cover('S')))
+            it.setData(Qt.UserRole, {'kind': 'connect_spotify'})
+            lst.addItem(it)
+        hdr_a, lst_a = self.home_sections['artists']
+        lst_a.clear()
+        for a in d.get('artists', []) or []:
+            self._home_card(lst_a, a.get('name', ''), 'Artista', {'kind': 'tracks', 'title': f"Essenciais de {a.get('name', '')}",
+                                                                 'tracks': a.get('tracks', []), 'image': a.get('image', '')},
+                            image_url=a.get('image', ''))
+        if lst_a.count() == 0:
+            for name, cnt in self.play_history.top_artists(12):
+                self._home_card(lst_a, name, f'{cnt} reprodução(ões)', {'kind': 'artist_local', 'artist': name})
+        hdr_p, lst_p = self.home_sections['playlists']
+        lst_p.clear()
+        for pl in d.get('playlists', []) or []:
+            self._home_card(lst_p, pl.get('name', ''), f"{pl.get('count', 0)} músicas", {'kind': 'spotify_playlist', **pl},
+                            image_url=pl.get('image', ''))
+        for key in ('mixes', 'artists', 'playlists'):
+            h_, l_ = self.home_sections[key]
+            h_.setVisible(l_.count() > 0)
+            l_.setVisible(l_.count() > 0)
+        self._update_home_empty()
+
+    def _update_home_empty(self):
+        any_vis = any(l_.count() > 0 for _h, l_ in self.home_sections.values())
+        self.home_empty.setVisible(not any_vis)
+
+    def _on_home_card_clicked(self, item: QListWidgetItem):
+        d = item.data(Qt.UserRole) or {}
+        kind = d.get('kind')
+        if kind == 'connect_spotify':
+            self.connect_spotify()
+        elif kind == 'history':
+            pth = str(d.get('path') or '')
+            if pth and Path(pth).is_file():
+                self._play_local_file(Path(pth), title=d.get('title', ''), artist=d.get('artist', ''))
+            else:
+                self._open_track_collection(d.get('title', ''), [d], '')
+        elif kind == 'album':
+            self._set_library_group_filter('album', str(d.get('album') or ''))
+        elif kind == 'artist_local':
+            self._set_library_group_filter('artist', str(d.get('artist') or ''))
+        elif kind == 'download':
+            self._switch(TAB_HISTORY)
+        elif kind == 'tracks':
+            self._open_track_collection(d.get('title', ''), d.get('tracks', []), d.get('image', ''))
+        elif kind == 'spotify_playlist':
+            title = d.get('name', 'Playlist')
+            self.home_sub.setText(f'Abrindo {title}...')
+            pid = d.get('id')
+
+            def done_pl(tr, err):
+                if err:
+                    self.home_sub.setText(f'Não foi possível abrir a playlist: {err}')
+                else:
+                    self._open_track_collection(title, tr or [], d.get('image', ''))
+
+            self._run_bg(lambda: self.spotify.playlist_tracks(pid), done_pl)
+
+    def _open_track_collection(self, title: str, tracks: list[dict], image: str):
+        """Mostra uma lista de faixas (mix, artista, playlist) no Explorar: toca da biblioteca quando já existe,
+        senão pela versão equivalente no TIDAL; dá para baixar o que faltar com um clique."""
+        tracks = [dict(t) for t in tracks if t.get('title')]
+        if not tracks:
+            QMessageBox.information(self, APP, 'Nada para mostrar aqui ainda.')
+            return
+        for t in tracks:
+            ex = self.library_index.find(t.get('title', ''), t.get('artist', ''), t.get('duration_s', 0), t.get('isrc', ''))
+            if ex is not None:
+                t['local_path'] = str(ex.path)
+                t['quality'] = ex.quality_text()
+        info = read_tidal_token_info()
+        tok, cc = info.get('token', ''), info.get('country_code', 'BR')
+        self._switch(TAB_EXPLORE)
+        badge = 'MIX • FEITO COM O SEU GOSTO'
+        if not tok:
+            playable = [t for t in tracks if t.get('local_path')]
+            self._populate_explore_table(playable or tracks, hero_title=title, hero_badge=badge, cover_url=image)
+            self.explore_status_lbl.setText(f'{len(playable)} de {len(tracks)} já estão na sua biblioteca. '
+                                            'Conecte o TIDAL para ouvir e baixar o resto.')
+            return
+        self._populate_explore_table(tracks, hero_title=title, hero_badge=badge, cover_url=image)
+        self.explore_status_lbl.setText(f'Procurando {len(tracks)} faixa(s) no TIDAL (as que você já tem tocam da biblioteca)...')
+        todo = [t for t in tracks if not t.get('local_path')]
+
+        def task():
+            matched, _n = match_tracks_to_tidal_flac(todo, tok, cc) if todo else ([], 0)
+            return matched
+
+        def done(matched, err):
+            if err:
+                self.explore_status_lbl.setText(f'Busca no TIDAL falhou: {err}')
+                return
+            m_iter = iter(matched or [])
+            merged = []
+            for t in tracks:
+                if t.get('local_path'):
+                    merged.append(t)
+                else:
+                    mt = next(m_iter, None)
+                    if mt and 'tidal.com/track/' in str(mt.get('url') or ''):
+                        merged.append(mt)
+            self._populate_explore_table(merged, hero_title=title, hero_badge=badge, cover_url=image)
+            local_n = sum(1 for t in merged if t.get('local_path'))
+            self.explore_status_lbl.setText(f'{len(merged)} faixa(s) prontas • {local_n} da sua biblioteca • '
+                                            f'{len(tracks) - len(merged)} sem equivalente. Duplo clique toca.')
+
+        self._run_bg(task, done)
+
+    def connect_spotify(self):
+        cid = str(self.settings.value('spotifyClientId', '') or '').strip()
+        if self.spotify.connected:
+            ans = QMessageBox.question(self, APP, 'Spotify já está conectado. Deseja desconectar esta conta?')
+            if ans == QMessageBox.Yes:
+                self.spotify.logout()
+                self._home_data = {}
+                try:
+                    (app_data() / 'home_spotify.json').unlink()
+                except OSError:
+                    pass
+                self.refresh_home()
+            return
+        if not cid:
+            cid, ok = QInputDialog.getText(
+                self, 'Conectar Spotify',
+                'Para usar sua conta Spotify pela API oficial:\n'
+                '1. Abra developer.spotify.com/dashboard e crie um app (gratuito).\n'
+                '2. Em Redirect URIs cadastre: http://127.0.0.1:43821/callback\n'
+                '3. Marque "Web API", salve e copie o Client ID.\n\nCole o Client ID aqui:')
+            cid = (cid or '').strip()
+            if not ok or not cid:
+                return
+            self.settings.setValue('spotifyClientId', cid)
+        self.spotify.client_id = cid
+        verifier, challenge = pkce_pair()
+        state = secrets.token_urlsafe(12)
+        QDesktopServices.openUrl(QUrl(authorize_url(cid, challenge, state)))
+        self.home_sub.setText('Conclua o login do Spotify no navegador...')
+        _set_busy(self.home_spotify_btn, True, 'Aguardando login')
+
+        def task():
+            code = wait_for_callback(state)
+            self.spotify.exchange_code(code, verifier)
+            return True
+
+        def done(ok, err):
+            _set_busy(self.home_spotify_btn, False)
+            if err or not ok:
+                self.home_sub.setText(f'Spotify não conectado: {err}')
+                return
+            self.refresh_home(force=True)
+
+        self._run_bg(task, done)
+
     def refresh_library_index(self):
         """Atualiza em segundo plano o índice usado para não baixar o que já existe (só lê o que mudou)."""
         if self._lib_index_running or getattr(self, 'shutting_down', False):
@@ -7718,6 +8650,8 @@ class MainWindow(QMainWindow):
             self._lib_index_running = False
             if idx is not None and not err:
                 self.library_index = idx
+                if self.stack.currentIndex() == TAB_HOME:
+                    self._render_home_local()
 
         self._run_bg(task, done)
 
@@ -7779,19 +8713,235 @@ class MainWindow(QMainWindow):
             skip_idx |= {d.index for d in better}
         return skip_idx, (len(better) if take_upgrades else 0)
 
-    def _play_local_file(self, p: Path):
+    def _play_local_file(self, p: Path, title: str = '', artist: str = ''):
         if not p.is_file():
             return
-        artist, _alb = track_artist_album(p)
+        tag_artist, _alb = track_artist_album(p)
+        artist = artist or tag_artist
+        title = title or p.stem
         self._play_source = 'library'
-        self._current_play_track = {'title': p.stem, 'artist': artist, 'path': str(p), 'orig_path': str(p)}
+        self._current_play_track = {'title': title, 'artist': artist, 'path': str(p), 'orig_path': str(p)}
         self._lyrics_loaded_track_key = ''
-        self.bottom_title.setText(p.stem)
+        self.bottom_title.setText(title)
         self.bottom_sub.setText(artist or p.parent.name)
         self._last_cover_path = str(p)
-        self._update_cover_visuals(p, title=p.stem, artist=artist, meta_line=p.suffix.lstrip('.').upper())
+        self._update_cover_visuals(p, title=title, artist=artist, meta_line=p.suffix.lstrip('.').upper())
+        if self.stack.currentIndex() == TAB_NOW_PLAYING and self._np_active_mode:
+            self._load_np_content(self._np_active_mode)
         self.player.setSource(QUrl.fromLocalFile(str(p)))
         self.player.play()
+
+    def _prepare_lyrics_extras(self, key: str):
+        view = self.np_lyrics_view
+        lines = view.line_texts()
+        need_rom = needs_romanization(lines)
+        self.np_romaji_btn.setVisible(need_rom)
+        if need_rom:
+            req = self._lyrics_req_id
+            self._run_bg(lambda: [romanize(t) for t in lines],
+                         lambda rom, err: (view.set_extras(romaji=rom) if (not err and rom and req == self._lyrics_req_id) else None))
+        cached = self.lyrics_cache.get_field(key, 'translation_pt') if key else None
+        if isinstance(cached, list) and len(cached) == len(lines):
+            view.set_extras(transl=cached)
+        if self.np_transl_btn.isChecked():
+            self._toggle_lyrics_translation(True)
+
+    def _ai_config(self) -> tuple[str, str, str]:
+        base = str(self.settings.value('aiBase', 'https://api.openai.com/v1') or '')
+        model = str(self.settings.value('aiModel', 'gpt-4o-mini') or '')
+        key = ''
+        try:
+            import keyring
+            key = keyring.get_password(APP_ID, 'ai_api_key') or ''
+        except Exception:
+            key = ''
+        return base, model, key
+
+    def open_ai_settings(self) -> bool:
+        base, model, key = self._ai_config()
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Tradução de letras com IA')
+        form = QFormLayout(dlg)
+        note = QLabel('Funciona com qualquer serviço compatível com OpenAI: OpenAI, OpenRouter, Groq ou um modelo local '
+                      '(Ollama: http://localhost:11434/v1). A chave fica guardada no Cofre do Windows.')
+        note.setWordWrap(True)
+        note.setObjectName('sub')
+        form.addRow(note)
+        e_base = QLineEdit(base)
+        e_model = QLineEdit(model)
+        e_key = QLineEdit(key)
+        e_key.setEchoMode(QLineEdit.Password)
+        form.addRow('Endereço da API', e_base)
+        form.addRow('Modelo', e_model)
+        form.addRow('Chave', e_key)
+        row = QHBoxLayout()
+        ok = QPushButton('Salvar')
+        ok.setObjectName('primary')
+        ok.clicked.connect(dlg.accept)
+        cancel = QPushButton('Cancelar')
+        cancel.clicked.connect(dlg.reject)
+        row.addStretch()
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        form.addRow(row)
+        if dlg.exec() != QDialog.Accepted:
+            return False
+        self.settings.setValue('aiBase', e_base.text().strip())
+        self.settings.setValue('aiModel', e_model.text().strip())
+        try:
+            import keyring
+            keyring.set_password(APP_ID, 'ai_api_key', e_key.text().strip())
+        except Exception as exc:
+            QMessageBox.warning(self, APP, f'Não foi possível guardar a chave no cofre do sistema: {exc}')
+            return False
+        return bool(e_key.text().strip() or 'localhost' in e_base.text() or '127.0.0.1' in e_base.text())
+
+    def _toggle_lyrics_translation(self, on: bool):
+        view = self.np_lyrics_view
+        if not on:
+            view.set_show(transl=False)
+            return
+        lines = view.line_texts()
+        key = getattr(self, '_lyrics_key', '')
+        if view._transl and len(view._transl) == len(lines) and any(view._transl):
+            view.set_show(transl=True)
+            return
+        base, model, api_key = self._ai_config()
+        local_ai = 'localhost' in base or '127.0.0.1' in base
+        if not (api_key or local_ai):
+            if not self.open_ai_settings():
+                self.np_transl_btn.blockSignals(True)
+                self.np_transl_btn.setChecked(False)
+                self.np_transl_btn.blockSignals(False)
+                return
+            base, model, api_key = self._ai_config()
+        clean = [t if t != '♪' else '' for t in lines]
+        _set_busy(self.np_transl_btn, True, 'Traduzindo')
+        req = self._lyrics_req_id
+
+        def task():
+            idx = [i for i, t in enumerate(clean) if t.strip()]
+            got = translate_lines([clean[i] for i in idx], base, api_key, model)
+            full = [''] * len(clean)
+            for i, tr in zip(idx, got):
+                full[i] = tr
+            return full
+
+        def done(full, err):
+            _set_busy(self.np_transl_btn, False)
+            self.np_transl_btn.setChecked(not err)
+            if err or not full:
+                self._log(redact_secrets(f'Tradução indisponível: {err}'))
+                return
+            if key:
+                self.lyrics_cache.set_field(key, 'translation_pt', full)
+            if req == self._lyrics_req_id:
+                view.set_extras(transl=full)
+                view.set_show(transl=True)
+
+        self._run_bg(task, done)
+
+    def open_lyrics_card(self):
+        """Cartão de letra (imagem 1080x1350) com capa desfocada, trecho escolhido e marca Zero Music."""
+        lines = [t for t in self.np_lyrics_view.line_texts() if t and t != '♪']
+        if not lines:
+            QMessageBox.information(self, APP, 'Abra uma música com letra para criar o cartão.')
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Cartão de letra')
+        dlg.resize(520, 560)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel('Escolha até 6 linhas:'))
+        lst = QListWidget()
+        start = max(0, self.np_lyrics_view._active_idx)
+        for i, t in enumerate(lines):
+            it = QListWidgetItem(t)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if start <= i < start + 3 else Qt.Unchecked)
+            lst.addItem(it)
+        lay.addWidget(lst, 1)
+        row = QHBoxLayout()
+        b_copy = QPushButton('Copiar imagem')
+        b_save = QPushButton('Salvar PNG...')
+        b_save.setObjectName('primary')
+        row.addStretch()
+        row.addWidget(b_copy)
+        row.addWidget(b_save)
+        lay.addLayout(row)
+
+        def render() -> QImage:
+            chosen = [lst.item(i).text() for i in range(lst.count()) if lst.item(i).checkState() == Qt.Checked][:6]
+            return self._render_lyrics_card(chosen or lines[start:start + 3])
+
+        def copy_img():
+            QApplication.clipboard().setImage(render())
+            b_copy.setText('Copiada ✓')
+
+        def save_img():
+            cur = self._current_play_track or {}
+            default = str(Path.home() / f"{cur.get('artist', 'Zero Music')} - {cur.get('title', 'Letra')}.png")
+            fn, _ = QFileDialog.getSaveFileName(dlg, 'Salvar cartão', default, 'Imagem PNG (*.png)')
+            if fn:
+                render().save(fn, 'PNG')
+                dlg.accept()
+
+        b_copy.clicked.connect(copy_img)
+        b_save.clicked.connect(save_img)
+        dlg.exec()
+
+    def _render_lyrics_card(self, chosen: list[str]) -> QImage:
+        w, h = 1080, 1350
+        img = QImage(w, h, QImage.Format_ARGB32)
+        img.fill(QColor('#080808'))
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        cover = self.np_cover_lbl.pixmap() if hasattr(self, 'np_cover_lbl') else QPixmap()
+        if cover is not None and not cover.isNull():
+            blur = cover.toImage().scaled(24, 30, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            p.setOpacity(0.55)
+            p.drawImage(0, 0, blur)
+            p.setOpacity(1.0)
+        shade = QLinearGradient(0, 0, 0, h)
+        shade.setColorAt(0, QColor(8, 8, 8, 110))
+        shade.setColorAt(1, QColor(8, 8, 8, 235))
+        p.fillRect(0, 0, w, h, shade)
+        cur = self._current_play_track or {}
+        if cover is not None and not cover.isNull():
+            p.drawPixmap(QRect(90, 110, 180, 180), cover.scaled(180, 180, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+        f = p.font()
+        f.setFamily('Segoe UI')
+        f.setBold(True)
+        f.setPointSize(30)
+        p.setFont(f)
+        p.setPen(QColor('#F2F0E8'))
+        p.drawText(QRect(300, 130, 700, 70), Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine,
+                   p.fontMetrics().elidedText(str(cur.get('title') or ''), Qt.ElideRight, 700))
+        f.setBold(False)
+        f.setPointSize(22)
+        p.setFont(f)
+        p.setPen(QColor('#929292'))
+        p.drawText(QRect(300, 205, 700, 60), Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine,
+                   p.fontMetrics().elidedText(str(cur.get('artist') or ''), Qt.ElideRight, 700))
+        f.setBold(True)
+        f.setPointSize(40)
+        p.setFont(f)
+        y = 380
+        for i, line in enumerate(chosen):
+            p.setPen(QColor('#D4AF37') if i == 0 else QColor('#F2F0E8'))
+            rect = p.boundingRect(QRect(90, y, 900, 400), Qt.TextWordWrap, line)
+            p.drawText(QRect(90, y, 900, rect.height()), Qt.TextWordWrap, line)
+            y += rect.height() + 26
+            if y > h - 220:
+                break
+        p.drawPixmap(90, h - 150, _make_brand_mark(56).scaled(56, 56, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        f.setPointSize(22)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor('#F2F0E8'))
+        p.drawText(QRect(160, h - 150, 500, 56), Qt.AlignVCenter | Qt.AlignLeft, 'ZERO MUSIC')
+        p.end()
+        return img
 
     def _on_lyrics_offset_changed(self, offset_ms: int):
         if hasattr(self, 'np_sync_lbl'):
@@ -7890,8 +9040,9 @@ class MainWindow(QMainWindow):
                 self.np_lyrics_view.set_playing(self.player.playbackState() == QMediaPlayer.PlayingState, self.player.position())
                 self.np_lyrics_view.update_position(self.player.position())
                 if hasattr(self, 'np_sync_bar'):
-                    self.np_sync_bar.setVisible(self.np_lyrics_view.is_synced())
+                    self.np_sync_bar.setVisible(bool(self.np_lyrics_view.line_texts()))
                     self.np_sync_lbl.setText(format_offset(saved_offset))
+                self._prepare_lyrics_extras(lyr_key)
                 log_perf('LYRICS_LOAD', mode='lyrics', source=source, has=int(bool(txt)),
                          synced=int(self.np_lyrics_view.is_synced()), ms=int((time.perf_counter() - t0) * 1000))
 

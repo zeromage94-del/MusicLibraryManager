@@ -29,7 +29,7 @@ RunPython -m PyInstaller --noconfirm --clean --onedir --windowed --name ZeroMusi
   --collect-all keyring --collect-submodules keyring.backends `
   --collect-all tiddl @tiddlExtra `
   --collect-all yt_dlp --collect-data yt_dlp `
-  --collect-all mutagen --collect-all soundfile --collect-all certifi `
+  --collect-all mutagen --collect-all soundfile --collect-all certifi --collect-all pykakasi `
   --distpath dist --workpath build/gui --specpath build/specs app.py
 
 $bin = Join-Path $root 'dist/ZeroMusic'

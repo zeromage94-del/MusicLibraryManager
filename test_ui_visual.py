@@ -39,6 +39,21 @@ def _demo_cover():
     return pix
 
 
+def _fill_home(win):
+    if getattr(win, '_demo_home', False):
+        return
+    win._demo_home = True
+    for i, (t, a) in enumerate((('Kids', 'MGMT'), ('Last Nite', 'The Strokes'), ('Midnight City', 'M83'))):
+        win.play_history.record({'title': t, 'artist': a}, now=1000 + i * 100)
+    tracks = [{'title': f'Faixa {i}', 'artist': 'Artista', 'duration_s': 200} for i in range(12)]
+    win._home_data = {'ts': 9e12, 'me': {'display_name': 'Felipe Silva'},
+                      'mixes': [{'name': f'Mix diário {i}', 'subtitle': 'Rock • MGMT, The Strokes', 'tracks': tracks, 'image': ''}
+                                for i in range(1, 6)],
+                      'artists': [{'name': n, 'image': '', 'tracks': tracks} for n in ('MGMT', 'M83', 'Phoenix', 'Foals')],
+                      'playlists': [{'id': 'p', 'name': 'Indie 2000s', 'count': 120, 'image': ''}]}
+    win.refresh_home(force=False)
+
+
 def _report_min_widths(win, mlm_app):
     """Imprime no log do CI quem força a largura mínima da janela (diagnóstico de responsividade)."""
     from PySide6.QtWidgets import QWidget
@@ -85,7 +100,8 @@ class UiVisualTests(unittest.TestCase):
                 hint = win.minimumSizeHint()
                 _report_min_widths(win, mlm_app)
                 screens = [
-                    ('inicio', lambda: win._switch(mlm_app.TAB_EXPLORE)),
+                    ('inicio', lambda: (_fill_home(win), win._switch(mlm_app.TAB_HOME))),
+                    ('explorar', lambda: win._switch(mlm_app.TAB_EXPLORE)),
                     ('musicas', lambda: win._open_library_view('songs')),
                     ('artistas', lambda: win._open_library_view('artists')),
                     ('downloads', lambda: win._switch(mlm_app.TAB_DOWNLOADS)),
@@ -95,7 +111,10 @@ class UiVisualTests(unittest.TestCase):
                                         win._load_np_content('lyrics'),
                                         win._apply_pixmap_visuals(_demo_cover(), 'Faixa de Teste', 'Artista', 'FLAC 24-bit / 96 kHz'),
                                         win.np_lyrics_view.set_lyrics(LRC), win.np_lyrics_view.update_position(4200),
-                                        win.np_sync_bar.setVisible(True))),
+                                        win.np_sync_bar.setVisible(True),
+                                        win.np_lyrics_view.set_extras(romaji=['', 'saranghae', '', '', ''],
+                                                                      transl=['', 'Te amo (tradução)', '', '', '']),
+                                        win.np_lyrics_view.set_show(romaji=True, transl=True))),
                 ]
                 for w, h in RESOLUTIONS:
                     win.resize(w, h)
