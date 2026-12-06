@@ -291,6 +291,14 @@ class LyricsCache:
         data['offset_ms'] = int(offset_ms)
         self._write(key, data)
 
+    def get_field(self, key: str, field: str, default=None):
+        return self._read(key).get(field, default)
+
+    def set_field(self, key: str, field: str, value) -> None:
+        data = self._read(key)
+        data[field] = value
+        self._write(key, data)
+
     def _prune(self) -> None:
         try:
             files = sorted(self.root.glob('*/*.json'), key=lambda p: p.stat().st_mtime)
