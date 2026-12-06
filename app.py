@@ -121,6 +121,7 @@ TAB_SETTINGS = 3
 TAB_EXPLORE = 4
 TAB_NOW_PLAYING = 5
 TAB_HOME = 6
+TAB_RADIO = 7
 
 
 def normalize_tidal_url(url: str) -> str:
@@ -1428,6 +1429,179 @@ def _set_busy(btn, busy: bool, busy_text: str = '') -> None:
     btn.style().polish(btn)
 
 
+LINE_ICON_KINDS = ('home', 'explore', 'radio', 'songs', 'artists', 'albums', 'favorites', 'downloads', 'history',
+                   'settings', 'collapse', 'expand')
+
+
+def _make_line_icon(kind: str, color: str = '#929292', size: int = 20) -> QPixmap:
+    """Ícones de linha fina no estilo do Apple Music (desenhados em vetor, nítidos em qualquer escala)."""
+    s2 = size * 2
+    pix = QPixmap(s2, s2)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color), s2 * 0.075)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    u = s2 / 24.0
+    P = lambda x, y: QPointF(x * u, y * u)
+    R = lambda x, y, w, h: QRectF(x * u, y * u, w * u, h * u)
+    if kind == 'home':
+        path = QPainterPath(P(3.5, 11))
+        path.lineTo(P(12, 3.8))
+        path.lineTo(P(20.5, 11))
+        p.drawPath(path)
+        p.drawRoundedRect(R(6, 10, 12, 10.5), 1.6 * u, 1.6 * u)
+        p.drawLine(P(10.5, 20.5), P(10.5, 15.5))
+        p.drawLine(P(10.5, 15.5), P(13.5, 15.5))
+        p.drawLine(P(13.5, 15.5), P(13.5, 20.5))
+    elif kind == 'explore':
+        for x, y in ((4, 4), (13.5, 4), (4, 13.5), (13.5, 13.5)):
+            p.drawRoundedRect(R(x, y, 6.5, 6.5), 1.6 * u, 1.6 * u)
+    elif kind == 'radio':
+        p.drawEllipse(P(12, 12), 1.6 * u, 1.6 * u)
+        p.drawArc(R(7.2, 7.2, 9.6, 9.6), 45 * 16, 90 * 16)
+        p.drawArc(R(7.2, 7.2, 9.6, 9.6), 225 * 16, 90 * 16)
+        p.drawArc(R(3.2, 3.2, 17.6, 17.6), 45 * 16, 90 * 16)
+        p.drawArc(R(3.2, 3.2, 17.6, 17.6), 225 * 16, 90 * 16)
+        p.drawArc(R(7.2, 7.2, 9.6, 9.6), -45 * 16, 90 * 16)
+        p.drawArc(R(7.2, 7.2, 9.6, 9.6), 135 * 16, 90 * 16)
+    elif kind == 'songs':
+        p.drawLine(P(15, 4), P(15, 16.5))
+        p.drawLine(P(15, 4), P(19.5, 6))
+        p.drawEllipse(P(11.6, 17), 3.4 * u, 2.7 * u)
+    elif kind == 'artists':
+        p.drawRoundedRect(R(9, 3.5, 6, 10), 3 * u, 3 * u)
+        p.drawArc(R(6.5, 7, 11, 10), 200 * 16, 140 * 16)
+        p.drawLine(P(12, 17), P(12, 20.5))
+        p.drawLine(P(9, 20.5), P(15, 20.5))
+    elif kind == 'albums':
+        p.drawRoundedRect(R(4.5, 7, 15, 13.5), 2 * u, 2 * u)
+        p.drawLine(P(6.5, 4.5), P(17.5, 4.5))
+        p.drawEllipse(P(12, 13.7), 2.2 * u, 2.2 * u)
+    elif kind == 'favorites':
+        path = QPainterPath(P(12, 20))
+        path.cubicTo(P(4, 14.5), P(2.5, 9.5), P(5.2, 6.6))
+        path.cubicTo(P(7.6, 4.1), P(10.8, 5), P(12, 7.6))
+        path.cubicTo(P(13.2, 5), P(16.4, 4.1), P(18.8, 6.6))
+        path.cubicTo(P(21.5, 9.5), P(20, 14.5), P(12, 20))
+        p.drawPath(path)
+    elif kind == 'downloads':
+        p.drawLine(P(12, 3.8), P(12, 14.5))
+        p.drawLine(P(7.5, 10.2), P(12, 14.8))
+        p.drawLine(P(16.5, 10.2), P(12, 14.8))
+        p.drawLine(P(4.5, 15.5), P(4.5, 19.5))
+        p.drawLine(P(4.5, 19.5), P(19.5, 19.5))
+        p.drawLine(P(19.5, 19.5), P(19.5, 15.5))
+    elif kind == 'history':
+        p.drawEllipse(P(12, 12), 8.3 * u, 8.3 * u)
+        p.drawLine(P(12, 7), P(12, 12))
+        p.drawLine(P(12, 12), P(15.4, 14))
+    elif kind == 'settings':
+        p.drawEllipse(P(12, 12), 3 * u, 3 * u)
+        for i in range(8):
+            import math as _m
+            a = i * _m.pi / 4
+            p.drawLine(P(12 + 6.2 * _m.cos(a), 12 + 6.2 * _m.sin(a)), P(12 + 8.6 * _m.cos(a), 12 + 8.6 * _m.sin(a)))
+        p.drawEllipse(P(12, 12), 6.2 * u, 6.2 * u)
+    elif kind in ('collapse', 'expand'):
+        x_bar = 5 if kind == 'collapse' else 19
+        p.drawLine(P(x_bar, 5), P(x_bar, 19))
+        if kind == 'collapse':
+            p.drawLine(P(19, 12), P(9, 12))
+            p.drawLine(P(9, 12), P(13, 8))
+            p.drawLine(P(9, 12), P(13, 16))
+        else:
+            p.drawLine(P(5, 12), P(15, 12))
+            p.drawLine(P(15, 12), P(11, 8))
+            p.drawLine(P(15, 12), P(11, 16))
+    p.end()
+    pix.setDevicePixelRatio(2.0)
+    return pix
+
+
+GENRE_PALETTES = {
+    'Rock': ('#7a0f14', '#e0432f', '#f3c27a'), 'Indie': ('#0e4d55', '#3ba3a0', '#f0d48a'),
+    'Hip-Hop': ('#2b0f4f', '#7a3fd0', '#e7b65c'), 'Funk & Phonk': ('#4a0838', '#d13b8f', '#ffd166'),
+    'Eletrônica': ('#0a1f5c', '#2f6bff', '#7af0ff'), 'MPB & Brasil': ('#0b4d2c', '#2fa35b', '#f6d84c'),
+    'Pop': ('#5c0b3d', '#ff4f9a', '#ffd0e4'), 'R&B & Soul': ('#4a1d08', '#d4702a', '#f7c98b'),
+    'Anime & J-Pop': ('#2a0f5c', '#a05cff', '#ffc2e0'), 'K-Pop': ('#4a0b52', '#e05cd6', '#ffd6f2'),
+    'Jazz': ('#3d2606', '#b67a1d', '#f5d38c'), 'Clássica': ('#2a2416', '#a69067', '#f2ebd8'),
+    'Variados': ('#2a2310', '#8C6A18', '#F5D76E'),
+}
+
+
+def _palette_for(key: str) -> tuple[str, str, str]:
+    for k, pal in GENRE_PALETTES.items():
+        if k.lower() in (key or '').lower():
+            return pal
+    import hashlib as _h
+    pals = list(GENRE_PALETTES.values())
+    return pals[int(_h.md5((key or 'x').encode('utf-8')).hexdigest(), 16) % len(pals)]
+
+
+def _mix_color(c1: QColor, c2: QColor, t: float) -> QColor:
+    return QColor(int(c1.red() + (c2.red() - c1.red()) * t), int(c1.green() + (c2.green() - c1.green()) * t),
+                  int(c1.blue() + (c2.blue() - c1.blue()) * t))
+
+
+def _render_collection_cover(kicker: str, title: str, palette_key: str = '', photo: QPixmap | None = None,
+                             size: int = 312) -> QPixmap:
+    """Capa no estilo dos cards "Top 100" do Apple Music: título grande, marca no canto e mosaico de cores
+    (ou a foto do artista, nas rádios), na identidade Black & Gold."""
+    pix = QPixmap(size, size)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    card = QPainterPath()
+    card.addRoundedRect(QRectF(0, 0, size, size), size * 0.035, size * 0.035)
+    p.setClipPath(card)
+    p.fillRect(0, 0, size, size, QColor('#141414'))
+    pad = size * 0.055
+    f = p.font()
+    f.setFamily('Segoe UI')
+    f.setBold(True)
+    f.setPixelSize(int(size * 0.075))
+    p.setFont(f)
+    p.setPen(QColor('#D4AF37'))
+    p.drawText(QRectF(pad, pad * 0.8, size * 0.62, size * 0.1), Qt.AlignLeft | Qt.AlignVCenter, kicker)
+    f.setPixelSize(int(size * 0.048))
+    p.setFont(f)
+    p.setPen(QColor('#F2F0E8'))
+    p.drawText(QRectF(size * 0.55, pad * 0.8, size * 0.4, size * 0.1), Qt.AlignRight | Qt.AlignVCenter, '◆ ZERO')
+    f.setPixelSize(int(size * 0.105))
+    p.setFont(f)
+    fm = p.fontMetrics()
+    title_txt = fm.elidedText(title, Qt.ElideRight, int(size - 2 * pad))
+    p.drawText(QRectF(pad, size * 0.15, size - 2 * pad, size * 0.16), Qt.AlignLeft | Qt.AlignVCenter, title_txt)
+    art = QRectF(pad, size * 0.335, size - 2 * pad, size * 0.61)
+    if photo is not None and not photo.isNull():
+        sc = photo.scaled(int(art.width()), int(art.height()), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        sx = (sc.width() - art.width()) / 2
+        sy = (sc.height() - art.height()) / 2
+        p.drawPixmap(art.toRect(), sc, QRectF(sx, sy, art.width(), art.height()).toRect())
+        g = QLinearGradient(art.topLeft(), art.bottomLeft())
+        g.setColorAt(0.55, QColor(0, 0, 0, 0))
+        g.setColorAt(1.0, QColor(0, 0, 0, 120))
+        p.fillRect(art, g)
+    else:
+        c0, c1, c2 = (QColor(c) for c in _palette_for(palette_key or title))
+        cols, rows = 6, 4
+        cw, ch = art.width() / cols, art.height() / rows
+        for r in range(rows):
+            for c in range(cols):
+                t = (c / (cols - 1)) * 0.75 + (r / (rows - 1)) * 0.25
+                base = _mix_color(c1, c2, t) if t < 0.7 else _mix_color(c2, c0, (t - 0.7) / 0.3)
+                if (r + c) % 3 == 0:
+                    base = _mix_color(base, c0, 0.35)
+                p.fillRect(QRectF(art.x() + c * cw, art.y() + r * ch, cw + 0.6, ch + 0.6), base)
+    p.end()
+    return pix
+
+
 def _make_brand_mark(size: int = 30) -> QPixmap:
     """Marca Zero Music: Z dourado sobre disco preto com aro dourado (vetorial, sem arquivo externo)."""
     pix = QPixmap(size * 2, size * 2)
@@ -1969,8 +2143,11 @@ class PowerampWaveformBar(QWidget):
 class AnimatedNavButton(QPushButton):
     """Sidebar navigation item with smooth 160ms wash fade and glowing left accent indicator."""
 
-    def __init__(self, text: str, parent=None):
+    def __init__(self, text: str, parent=None, icon_kind: str = ''):
         super().__init__(text, parent)
+        self.icon_kind = icon_kind
+        self.compact = False
+        self._icon_cache: dict[str, QPixmap] = {}
         self._hover_t = 0.0
         self._active_t = 1.0 if self.isChecked() else 0.0
         self.setCursor(Qt.PointingHandCursor)
@@ -2046,7 +2223,18 @@ class AnimatedNavButton(QPushButton):
         font.setBold(self._active_t > 0.5)
         p.setFont(font)
         p.setPen(txt_col)
-        p.drawText(r.adjusted(14, 0, -8, 0), Qt.AlignVCenter | Qt.AlignLeft, self.text().replace('&&', '&'))
+        text_left = 14
+        if self.icon_kind:
+            key = txt_col.name()
+            ico = self._icon_cache.get(key)
+            if ico is None:
+                ico = _make_line_icon(self.icon_kind, key, 20)
+                self._icon_cache[key] = ico
+            ix = (r.width() - 20) / 2 if self.compact else 14
+            p.drawPixmap(QPointF(r.x() + ix, r.center().y() - 10), ico)
+            text_left = 44
+        if not self.compact:
+            p.drawText(r.adjusted(text_left, 0, -8, 0), Qt.AlignVCenter | Qt.AlignLeft, self.text().replace('&&', '&'))
         p.end()
 
 
@@ -3622,6 +3810,8 @@ class MainWindow(QMainWindow):
         self.lyrics_cache = LyricsCache(app_data() / 'lyrics_cache')
         self.library_index = LibraryIndex()
         self._lib_view = 'songs'
+        self._radio_station: dict | None = None
+        self._radio_loading = False
         self.play_history = PlayHistory(app_data() / 'play_history.json')
         self.spotify = SpotifyClient(app_data() / 'spotify_auth.json', str(self.settings.value('spotifyClientId', '') or ''))
         self._home_data: dict = {}
@@ -3834,12 +4024,14 @@ class MainWindow(QMainWindow):
         side_scroll.setWidget(side_inner)
         aside_l.addWidget(side_scroll)
         side = QVBoxLayout(side_inner)
+        self._side_layout = side
         side.setContentsMargins(10, 12, 10, 12)
         side.setSpacing(6)
 
         lib_head = QHBoxLayout()
         lib_head.setContentsMargins(4, 2, 2, 6)
         brand_mark = QLabel()
+        self._side_brand_mark = brand_mark
         brand_mark.setFixedSize(30, 30)
         brand_mark.setPixmap(_make_brand_mark(30))
         lib_head.addWidget(brand_mark)
@@ -3847,32 +4039,45 @@ class MainWindow(QMainWindow):
         title.setObjectName('brand')
         lib_head.addWidget(title)
         lib_head.addStretch()
+        self.side_collapse_btn = QPushButton()
+        self.side_collapse_btn.setObjectName('navpill_btn')
+        self.side_collapse_btn.setIcon(QIcon(_make_line_icon('collapse', '#929292', 18)))
+        self.side_collapse_btn.setIconSize(QSize(18, 18))
+        self.side_collapse_btn.setToolTip('Recolher / expandir a barra lateral')
+        self.side_collapse_btn.clicked.connect(lambda: self._set_sidebar_compact(not getattr(self, '_side_compact', False)))
+        lib_head.addWidget(self.side_collapse_btn)
+        self._side_brand_title = title
         side.addLayout(lib_head)
+        self._side_section_labels: list[QLabel] = []
 
         self.nav_buttons: list[QPushButton] = []
         self.nav_indices: list[int] = []
         self.nav_views: list[str | None] = []
         nav_sections = [
-            ('', [('⌂  Início', TAB_HOME, None), ('◈  Explorar TIDAL', TAB_EXPLORE, None)]),
+            ('', [('Início', TAB_HOME, None, 'home'), ('Explorar TIDAL', TAB_EXPLORE, None, 'explore'),
+                  ('Rádio', TAB_RADIO, None, 'radio')]),
             ('BIBLIOTECA', [
-                ('♫  Músicas', TAB_LIBRARY, 'songs'),
-                ('♪  Artistas', TAB_LIBRARY, 'artists'),
-                ('◉  Álbuns', TAB_LIBRARY, 'albums'),
-                ('♥  Favoritos', TAB_LIBRARY, 'favorites'),
+                ('Músicas', TAB_LIBRARY, 'songs', 'songs'),
+                ('Artistas', TAB_LIBRARY, 'artists', 'artists'),
+                ('Álbuns', TAB_LIBRARY, 'albums', 'albums'),
+                ('Favoritos', TAB_LIBRARY, 'favorites', 'favorites'),
             ]),
             ('DOWNLOADS', [
-                ('⬇  Baixar && Fila', TAB_DOWNLOADS, None),
-                ('🕒  Histórico', TAB_HISTORY, None),
+                ('Baixar && Fila', TAB_DOWNLOADS, None, 'downloads'),
+                ('Histórico', TAB_HISTORY, None, 'history'),
             ]),
-            ('', [('⚙  Configurações', TAB_SETTINGS, None)]),
+            ('', [('Configurações', TAB_SETTINGS, None, 'settings')]),
         ]
         for sec_title, items in nav_sections:
             if sec_title:
                 hdr = QLabel(sec_title)
                 hdr.setObjectName('sectionhdr')
                 side.addWidget(hdr)
-            for label, tab_idx, view in items:
-                b = AnimatedNavButton(label)
+                self._side_section_labels.append(hdr)
+            for label, tab_idx, view, icon_kind in items:
+                b = AnimatedNavButton(label, icon_kind=icon_kind)
+                b.setToolTip(label.replace('&&', '&'))
+                b.setMinimumWidth(1)  # o texto não pode impedir a barra recolhida de ficar estreita
                 b.setObjectName('side')
                 b.setCheckable(True)
                 if view:
@@ -3887,9 +4092,11 @@ class MainWindow(QMainWindow):
         pl_row = QHBoxLayout()
         pl_hdr = QLabel('PLAYLISTS TIDAL')
         pl_hdr.setObjectName('sectionhdr')
+        self._side_section_labels.append(pl_hdr)
         pl_row.addWidget(pl_hdr)
         pl_row.addStretch()
         pl_ref = QPushButton('↻')
+        self._side_pl_ref = pl_ref
         pl_ref.setObjectName('navcircle')
         pl_ref.setFixedSize(24, 24)
         pl_ref.setToolTip('Atualizar playlists do TIDAL')
@@ -3904,6 +4111,7 @@ class MainWindow(QMainWindow):
 
         tip = QFrame()
         tip.setObjectName('card')
+        self._side_tip = tip
         tl = QVBoxLayout(tip)
         tl.setContentsMargins(10, 8, 10, 8)
         tl.setSpacing(5)
@@ -4163,9 +4371,12 @@ class MainWindow(QMainWindow):
         self._make_explore()     # 4 TAB_EXPLORE
         self._make_now_playing() # 5 TAB_NOW_PLAYING
         self._make_home()        # 6 TAB_HOME
+        self._make_radio()       # 7 TAB_RADIO
         self._apply_responsive_wraps()
         self._wrap_pages_for_small_screens()
         self._switch(TAB_HOME, record=False)
+        if str(self.settings.value('sidebarCompact', 'false')) == 'true':
+            self._set_sidebar_compact(True)
         QTimer.singleShot(400, lambda: self.refresh_home(force=False))
 
         self._media_filter = _WindowsMediaKeyFilter(self)
@@ -4315,6 +4526,8 @@ class MainWindow(QMainWindow):
             self.scan_library(force=False)
         elif idx == TAB_HOME and changed:
             self.refresh_home(force=False)
+        elif idx == TAB_RADIO and changed:
+            self.refresh_radio()
         elif idx == TAB_NOW_PLAYING:
             cur_key = self._current_track_key()
             if not self._np_active_mode:
@@ -6807,6 +7020,8 @@ class MainWindow(QMainWindow):
     def _populate_explore_table(self, tracks: list[dict], hero_title: str = '', hero_badge: str = '', cover_url: str = ''):
         if not hasattr(self, 'explore_table'):
             return
+        if not str(hero_badge).startswith('RÁDIO'):
+            self._radio_station = None
         if hero_title and hasattr(self, 'explore_hero_title'):
             self.explore_hero_title.setText(hero_title)
         if hero_badge and hasattr(self, 'explore_hero_badge'):
@@ -7616,6 +7831,7 @@ class MainWindow(QMainWindow):
 
     def _play_next_track(self):
         import random
+        self._maybe_extend_radio()
         if self._play_source == 'explore' and hasattr(self, 'explore_table') and self.explore_table.rowCount() > 0:
             cnt = self.explore_table.rowCount()
             cur = self.explore_table.currentRow()
@@ -8261,6 +8477,245 @@ class MainWindow(QMainWindow):
         self.bottom_fav_btn.setText('♥' if fav else '♡')
 
     # ------------------------------------------------------------------ Início (estilo Apple Music)
+    # ------------------------------------------------------------------ barra lateral recolhível
+    def _set_sidebar_compact(self, compact: bool):
+        self._side_compact = bool(compact)
+        self.settings.setValue('sidebarCompact', 'true' if compact else 'false')
+        self._sidebar_frame.setFixedWidth(72 if compact else 236)
+        self._side_brand_title.setVisible(not compact)
+        self._side_brand_mark.setVisible(not compact)
+        for w in (getattr(self, '_side_pl_ref', None), getattr(self, '_side_tip', None)):
+            if w is not None:
+                w.setVisible(not compact)
+        m = 6 if compact else 10
+        self._side_layout.setContentsMargins(m, 12, m, 12)
+        for lbl in getattr(self, '_side_section_labels', []):
+            lbl.setVisible(not compact)
+        for w in (getattr(self, 'sidebar_playlists_list', None), getattr(self, 'right_open_last_btn', None),
+                  getattr(self, 'sidebar_queue_lbl', None)):
+            if w is not None:
+                w.setVisible(not compact)
+        for b in self.nav_buttons:
+            b.compact = compact
+            b.update()
+        self.side_collapse_btn.setIcon(QIcon(_make_line_icon('expand' if compact else 'collapse', '#929292', 18)))
+
+    # ------------------------------------------------------------------ Rádio (estações estilo Apple Music / YumaPlayer)
+    def _make_radio(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 4, 4, 18)
+        lay.setSpacing(6)
+        top = QHBoxLayout()
+        head = QVBoxLayout()
+        t = QLabel('Rádio')
+        t.setObjectName('headline')
+        self.radio_sub = QLabel('Estações que não acabam: começam numa música ou artista e seguem com faixas parecidas.')
+        self.radio_sub.setObjectName('sub')
+        self.radio_sub.setWordWrap(True)
+        head.addWidget(t)
+        head.addWidget(self.radio_sub)
+        top.addLayout(head, 1)
+        lay.addLayout(top)
+        self.radio_sections: dict[str, tuple[QLabel, QListWidget]] = {}
+        for key, title in (('artists', 'Estações dos seus artistas'), ('tracks', 'A partir do que você ouviu'),
+                           ('genres', 'Estações por estilo')):
+            hdr = QLabel(f'{title}  ›')
+            hdr.setObjectName('hometitle')
+            lst = QListWidget()
+            lst.setObjectName('homerow')
+            lst.setViewMode(QListWidget.IconMode)
+            lst.setFlow(QListWidget.LeftToRight)
+            lst.setWrapping(False)
+            lst.setMovement(QListWidget.Static)
+            lst.setIconSize(QSize(196, 196))
+            lst.setGridSize(QSize(216, 254))
+            lst.setFixedHeight(272)
+            lst.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+            lst.setWordWrap(True)
+            lst.itemClicked.connect(self._on_radio_card_clicked)
+            lay.addWidget(hdr)
+            lay.addWidget(lst)
+            self.radio_sections[key] = (hdr, lst)
+        lay.addStretch()
+        self.stack.addWidget(page)
+
+    def _radio_card(self, lst: QListWidget, title: str, subtitle: str, payload: dict, kicker: str = 'Rádio',
+                    palette: str = '', photo_url: str = '', local_path: str = ''):
+        it = QListWidgetItem(f'{title}\n{subtitle}' if subtitle else title)
+        it.setData(Qt.UserRole, payload)
+        it.setToolTip(f'{kicker}: {title}')
+        it.setTextAlignment(Qt.AlignLeft | Qt.AlignTop)
+        size = 196
+
+        def paint(photo: QPixmap | None = None, ref=it):
+            ref.setIcon(QIcon(_render_collection_cover(kicker, title, palette or title, photo, size=size * 2)
+                              .scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+
+        paint()
+        lst.addItem(it)
+        if photo_url:
+            self._load_thumb_async(photo_url, lambda pix: paint(pix))
+        elif local_path:
+            def job(pth=local_path):
+                try:
+                    return extract_embedded_cover_bytes(Path(pth))
+                except Exception:
+                    return b''
+
+            def done(data, _e):
+                if data:
+                    img = QImage.fromData(data)
+                    if not img.isNull():
+                        paint(QPixmap.fromImage(img))
+
+            self._run_bg(job, done)
+        return it
+
+    def refresh_radio(self):
+        if not hasattr(self, 'radio_sections'):
+            return
+        d = self._home_data or {}
+        hdr, lst = self.radio_sections['artists']
+        lst.clear()
+        for a in (d.get('artists') or [])[:14]:
+            seeds = [t for t in (a.get('tracks') or []) if t.get('title')][:4]
+            if seeds:
+                self._radio_card(lst, a.get('name', ''), 'Estação do artista', {'kind': 'station', 'title': f"Rádio {a.get('name', '')}",
+                                                                                'seeds': seeds, 'image': a.get('image', '')},
+                                 kicker='Estação', photo_url=a.get('image', ''))
+        if lst.count() == 0:
+            for name, cnt in self.play_history.top_artists(12):
+                seeds = [h for h in self.play_history.recent(200) if h['artist'].casefold().startswith(name.casefold())][:4]
+                if seeds:
+                    self._radio_card(lst, name, f'{cnt} reprodução(ões)', {'kind': 'station', 'title': f'Rádio {name}', 'seeds': seeds},
+                                     kicker='Estação', local_path=next((h['path'] for h in seeds if h.get('path')), ''))
+        hdr_t, lst_t = self.radio_sections['tracks']
+        lst_t.clear()
+        recent = self.play_history.recent(14)
+        if len(recent) >= 3:
+            self._radio_card(lst_t, 'Sua estação', 'Mistura do que você mais ouviu', {'kind': 'station', 'title': 'Sua estação',
+                                                                                     'seeds': recent[:8]}, kicker='Rádio')
+        for h in recent:
+            self._radio_card(lst_t, h['title'], h['artist'], {'kind': 'station', 'title': f"Rádio de {h['title']}", 'seeds': [h]},
+                             kicker='Rádio da faixa', photo_url=h.get('cover_url', ''),
+                             local_path='' if h.get('cover_url') else h.get('path', ''))
+        hdr_g, lst_g = self.radio_sections['genres']
+        lst_g.clear()
+        for label, slug, disp, pal in (('Eletrônica', 'eletronica', 'Eletrônica Global', 'Eletrônica'),
+                                       ('Rock & Indie', 'rock_indie', 'Rock & Indie', 'Rock'),
+                                       ('MPB & Brasil', 'mpb_brasil', 'MPB & Brasil', 'MPB & Brasil'),
+                                       ('Lançamentos', 'lancamentos', 'Lançamentos TIDAL', 'Pop'),
+                                       ('Top Mundo', 'top_mundo', 'Top Mundo', 'Hip-Hop'),
+                                       ('Masters Hi-Res', 'hires', 'Masters Hi-Res', 'Jazz')):
+            self._radio_card(lst_g, label, 'Curadoria TIDAL', {'kind': 'genre', 'slug': slug, 'title': disp}, kicker='Estilo', palette=pal)
+        for key, (h_, l_) in self.radio_sections.items():
+            h_.setVisible(l_.count() > 0)
+            l_.setVisible(l_.count() > 0)
+        if not read_tidal_token_info().get('token'):
+            self.radio_sub.setText('Conecte o TIDAL para as estações tocarem: elas usam o rádio do TIDAL para achar faixas parecidas.')
+
+    def _on_radio_card_clicked(self, item: QListWidgetItem):
+        d = item.data(Qt.UserRole) or {}
+        if d.get('kind') == 'genre':
+            self._switch(TAB_EXPLORE)
+            self.explore_load_curated(d['slug'], d['title'])
+        elif d.get('kind') == 'station':
+            self.start_radio(d.get('title', 'Rádio'), d.get('seeds') or [], d.get('image', ''))
+
+    def start_radio(self, title: str, seeds: list[dict], image: str = '', autoplay: bool = True):
+        """Inicia uma estação: rádio do TIDAL a partir das sementes; a lista cresce sozinha perto do fim."""
+        info = read_tidal_token_info()
+        tok, cc = info.get('token', ''), info.get('country_code', 'BR')
+        if not tok:
+            QMessageBox.information(self, APP, 'As estações usam o rádio do TIDAL. Conecte sua conta TIDAL primeiro.')
+            return
+        seeds = [dict(x) for x in seeds if x.get('title')]
+        if not seeds:
+            return
+        self._radio_station = {'title': title, 'image': image, 'seen': []}
+        self._radio_loading = True
+        self.radio_sub.setText(f'Sintonizando {title}...')
+        self._switch(TAB_EXPLORE)
+        self.explore_status_lbl.setText(f'📻 Sintonizando {title}...')
+
+        def task():
+            return fetch_similar_tracks_for_seeds(seeds, tok, country_code=cc, limit=40)
+
+        def done(tracks, err):
+            self._radio_loading = False
+            if err or not tracks:
+                self.explore_status_lbl.setText(f'Não foi possível montar a estação: {err or "sem faixas parecidas"}')
+                return
+            for t in tracks:
+                ex = self.library_index.find(t.get('title', ''), t.get('artist', ''), t.get('duration_s', 0), t.get('isrc', ''))
+                if ex is not None:
+                    t['local_path'] = str(ex.path)
+            self._radio_station['seen'] = [dict(t) for t in tracks]
+            self._populate_explore_table(tracks, hero_title=title, hero_badge='RÁDIO • NÃO PARA DE TOCAR', cover_url=image)
+            self.explore_status_lbl.setText(f'📻 {title}: {len(tracks)} faixas. Mais faixas entram sozinhas quando a lista estiver acabando.')
+            self.radio_sub.setText(f'Tocando agora: {title}')
+            self._repeat_mode = True
+            if hasattr(self, 'bottom_repeat_btn'):
+                self.bottom_repeat_btn.setChecked(True)
+            if autoplay:
+                self._play_explore_row(0)
+
+        self._run_bg(task, done)
+
+    def _maybe_extend_radio(self):
+        st = self._radio_station
+        if not st or self._radio_loading or self._play_source != 'explore' or not hasattr(self, 'explore_table'):
+            return
+        n = self.explore_table.rowCount()
+        if n == 0 or self.explore_table.currentRow() < n - 4:
+            return
+        info = read_tidal_token_info()
+        tok, cc = info.get('token', ''), info.get('country_code', 'BR')
+        if not tok:
+            return
+        seeds = []
+        for r in range(max(0, n - 6), n):
+            it = self.explore_table.item(r, 0)
+            if it and it.data(Qt.UserRole):
+                seeds.append(dict(it.data(Qt.UserRole)))
+        if not seeds:
+            return
+        self._radio_loading = True
+        seen = list(st.get('seen') or [])
+
+        def task():
+            return fetch_similar_tracks_for_seeds(seeds, tok, country_code=cc, limit=25, extra_exclude_tracks=seen)
+
+        def done(tracks, err):
+            self._radio_loading = False
+            if err or not tracks or self._radio_station is not st:
+                return
+            st['seen'] = seen + [dict(t) for t in tracks]
+            self._append_explore_rows(tracks)
+            self.explore_status_lbl.setText(f"📻 {st['title']}: +{len(tracks)} faixas na estação.")
+
+        self._run_bg(task, done)
+
+    def _append_explore_rows(self, tracks: list[dict]):
+        start = self.explore_table.rowCount()
+        for k, tr in enumerate(tracks):
+            ex = self.library_index.find(tr.get('title', ''), tr.get('artist', ''), tr.get('duration_s', 0), tr.get('isrc', ''))
+            if ex is not None:
+                tr['local_path'] = str(ex.path)
+            r = start + k
+            self.explore_table.insertRow(r)
+            chk = QTableWidgetItem(f'{r + 1:02d}')
+            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            chk.setCheckState(Qt.Checked)
+            chk.setData(Qt.UserRole, tr)
+            self.explore_table.setItem(r, 0, chk)
+            self.explore_table.setItem(r, 1, QTableWidgetItem(str(tr.get('title') or '')))
+            self.explore_table.setItem(r, 2, QTableWidgetItem(str(tr.get('artist') or '')))
+            self.explore_table.setItem(r, 3, QTableWidgetItem(str(tr.get('album') or '')))
+            q_raw = str(tr.get('quality') or 'LOSSLESS')
+            self.explore_table.setItem(r, 4, QTableWidgetItem('24-bit Hi-Res' if 'HI_RES' in q_raw.upper() else '16-bit FLAC'))
+
     def _record_play_history(self):
         cur = self._current_play_track or {}
         if cur.get('title'):
@@ -8299,7 +8754,7 @@ class MainWindow(QMainWindow):
         for key, title in (('mixes', 'Mixes diários'), ('recent', 'Tocadas recentemente'),
                            ('artists', 'Seus artistas mais ouvidos'), ('playlists', 'Suas playlists'),
                            ('added', 'Adicionados recentemente'), ('downloads', 'Downloads recentes')):
-            hdr = QLabel(title)
+            hdr = QLabel(f'{title}  ›')
             hdr.setObjectName('hometitle')
             lst = QListWidget()
             lst.setObjectName('homerow')
@@ -8343,6 +8798,10 @@ class MainWindow(QMainWindow):
         return pix
 
     def _home_card(self, lst: QListWidget, title: str, subtitle: str, payload: dict, image_url: str = '', local_path: str = ''):
+        self._home_card_impl(lst, title, subtitle, payload, image_url, local_path)
+        return lst.item(lst.count() - 1)
+
+    def _home_card_impl(self, lst: QListWidget, title: str, subtitle: str, payload: dict, image_url: str = '', local_path: str = ''):
         it = QListWidgetItem(f'{title}\n{subtitle}' if subtitle else title)
         it.setData(Qt.UserRole, payload)
         it.setToolTip(f'{title}\n{subtitle}'.strip())
@@ -8366,6 +8825,7 @@ class MainWindow(QMainWindow):
                         ref.setIcon(QIcon(QPixmap.fromImage(img).scaled(156, 156, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)))
 
             self._run_bg(job, done)
+    # (o item é devolvido para quem quiser trocar a capa, ex.: Mixes diários)
 
     def refresh_home(self, force: bool = False):
         if not hasattr(self, 'home_sections'):
@@ -8472,8 +8932,12 @@ class MainWindow(QMainWindow):
         hdr, lst = self.home_sections['mixes']
         lst.clear()
         for m in d.get('mixes', []) or []:
-            self._home_card(lst, m['name'], m.get('subtitle', ''), {'kind': 'tracks', 'title': m['name'], 'tracks': m.get('tracks', []),
-                                                                     'image': m.get('image', '')}, image_url=m.get('image', ''))
+            genre = str(m.get('subtitle', '')).split(' • ')[0]
+            it = self._home_card(lst, m['name'], m.get('subtitle', ''), {'kind': 'tracks', 'title': m['name'], 'tracks': m.get('tracks', []),
+                                                                          'image': m.get('image', '')})
+            num = m['name'].split()[-1]
+            it.setIcon(QIcon(_render_collection_cover('Mix diário', num if num.isdigit() else m['name'], genre, size=156 * 2)
+                             .scaled(156, 156, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
         if not self.spotify.connected:
             it = QListWidgetItem('Conecte o Spotify\npara ganhar Mixes diários')
             it.setIcon(QIcon(self._placeholder_cover('S')))

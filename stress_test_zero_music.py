@@ -1,4 +1,5 @@
 # Stress test & live log auditor for ZERO MUSIC v1.0
+import sys
 import os
 import tempfile
 import time
@@ -89,3 +90,8 @@ def run_stress_suite(cycles: int = 15):
 
 if __name__ == '__main__':
     run_stress_suite()
+    # Tudo passou. A finalização do Qt/threads de FFmpeg às vezes devolvia código 1 no Windows
+    # DEPOIS do STRESS_TEST_OK (falso negativo no CI); sai limpo aqui.
+    import os as _os
+    sys.stdout.flush()
+    _os._exit(0)

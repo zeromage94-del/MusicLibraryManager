@@ -102,6 +102,9 @@ class UiVisualTests(unittest.TestCase):
                 screens = [
                     ('inicio', lambda: (_fill_home(win), win._switch(mlm_app.TAB_HOME))),
                     ('explorar', lambda: win._switch(mlm_app.TAB_EXPLORE)),
+                    ('radio', lambda: (_fill_home(win), win._switch(mlm_app.TAB_RADIO))),
+                    ('compacta', lambda: (win._set_sidebar_compact(True), win._switch(mlm_app.TAB_HOME))),
+                    ('expandida', lambda: win._set_sidebar_compact(False)),
                     ('musicas', lambda: win._open_library_view('songs')),
                     ('artistas', lambda: win._open_library_view('artists')),
                     ('downloads', lambda: win._switch(mlm_app.TAB_DOWNLOADS)),
