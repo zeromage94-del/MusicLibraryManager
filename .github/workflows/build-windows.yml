@@ -50,7 +50,7 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: ZeroMusic-v1.2-Windows-x64
+          name: ZeroMusic-v1.3-Windows-x64
           path: release/ZeroMusic_*
       - name: Publicar Release (tag v* ou execução manual com release_tag)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
@@ -64,12 +64,13 @@ jobs:
           body: |
             **Zero Music para Windows x64**
 
-            - `ZeroMusic_Setup_v1.2_Windows_x64.exe`: instalador (não exige administrador)
-            - `ZeroMusic_Portatil_v1.2_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
+            - `ZeroMusic_Setup_v1.3_Windows_x64.exe`: instalador (não exige administrador)
+            - `ZeroMusic_Portatil_v1.3_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
 
-            Novidades da v1.2:
-            - Visual Black & Gold Glass: nova barra lateral (Início, Músicas, Artistas, Álbuns, Favoritos, Downloads, Histórico), player inferior de vidro escuro e estados claros nos botões.
-            - Letras com o motor do YumaPlayer: linha atual em dourado e centralizada, rolagem suave, ajuste manual de sincronia salvo por música, cache local, capa desfocada ao fundo.
-            - Antes de baixar, o app confere a biblioteca (ISRC, título, artista, duração e qualidade) e pula o que você já tem; versões diferentes (remaster, live, remix) nunca contam como duplicata.
-            - Biblioteca com busca instantânea, visões por artista e álbum, favoritos e volume lembrado entre sessões.
-            - Interface testada em 1280x720, 1366x768, 1920x1080 e 2560x1440.
+            Novidades da v1.3 (recursos do YumaPlayer trazidos para o PC):
+            - Início estilo Apple Music: Mixes diários, artistas mais ouvidos e playlists da sua conta Spotify (API oficial), tocadas recentemente, adicionados e downloads recentes.
+            - Automix: crossfade de potência constante entre faixas com dois players simultâneos (ajustável de 0 a 12 s).
+            - Normalização de volume EBU R128, equalizador de 5 bandas, ajuste de tom e velocidade, timer para dormir.
+            - Recuperação automática quando um stream trava e pré-carregamento da próxima faixa.
+            - Letras em 3 camadas: original, pronúncia (japonês e coreano) e tradução com IA (com sua chave), varredura palavra a palavra quando a letra traz tempo por palavra e cartão de letra para compartilhar.
+            - Transições mais fluidas entre as telas.

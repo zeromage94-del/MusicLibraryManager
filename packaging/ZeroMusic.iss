@@ -1,5 +1,5 @@
 #define AppName "Zero Music"
-#define AppVersion "1.2.0"
+#define AppVersion "1.3.0"
 #define AppExe "ZeroMusic.exe"
 
 [Setup]
@@ -12,7 +12,7 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\release
-OutputBaseFilename=ZeroMusic_Setup_v1.2_Windows_x64
+OutputBaseFilename=ZeroMusic_Setup_v1.3_Windows_x64
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
