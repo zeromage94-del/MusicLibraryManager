@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-param([switch]$SkipInstaller)
+param([switch]$SkipInstaller, [switch]$SkipTests)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
@@ -17,8 +17,12 @@ function RunPython {
 $ver = (& python -c 'import sys; print(str(sys.version_info[0]) + chr(46) + str(sys.version_info[1]))')
 if ($LASTEXITCODE -ne 0 -or [version]$ver.Trim() -lt [version]'3.11') { throw 'Execute com Python 3.11 ou superior no Windows.' }
 
-Write-Host '1/5 - Testes unitarios'
-RunPython -m unittest discover -s . -p "test_*.py" -q
+if ($SkipTests) {
+  Write-Host '1/5 - Testes unitarios: pulados (ja rodaram no CI)'
+} else {
+  Write-Host '1/5 - Testes unitarios'
+  RunPython -m unittest discover -s . -p "test_*.py" -q
+}
 
 Write-Host '2/5 - Compilando ZeroMusic.exe (motor TIDAL + Web 100% embutido)'
 $tiddlExtra = @('--collect-all', 'click', '--collect-all', 'rich')
@@ -55,9 +59,9 @@ if ($chk.ExitCode -ne 0) { throw "ZeroMusic.exe --build-check falhou (exit=$($ch
 Get-Process -Name ZeroMusic -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
 Write-Host 'Build-check OK'
 
-Write-Host '5/5 - Gerando ZIP Portatil + Instalador Setup v1.3'
+Write-Host '5/5 - Gerando ZIP Portatil + Instalador Setup v1.4'
 Get-ChildItem release/MusicLibraryManager_* -ErrorAction SilentlyContinue | Remove-Item -Force
-$portable = Join-Path $root 'release/ZeroMusic_Portatil_v1.3_Windows_x64.zip'
+$portable = Join-Path $root 'release/ZeroMusic_Portatil_v1.4_Windows_x64.zip'
 if (Test-Path $portable) { Remove-Item $portable -Force }
 Compress-Archive -Path $bin -DestinationPath $portable -CompressionLevel Optimal
 
@@ -73,7 +77,7 @@ if (-not $SkipInstaller) {
    } else { $isccPath = $iscc.Source }
    & $isccPath 'packaging/ZeroMusic.iss'
    if ($LASTEXITCODE -ne 0) { throw 'Falha Inno Setup' }
-   $setup = Join-Path $root 'release/ZeroMusic_Setup_v1.3_Windows_x64.exe'
+   $setup = Join-Path $root 'release/ZeroMusic_Setup_v1.4_Windows_x64.exe'
    if (-not (Test-Path $setup)) { throw 'Setup.exe nao gerado' }
 }
 Get-ChildItem release/* | ForEach-Object { Write-Host ($_.Name + ': ' + $_.Length + ' bytes') }

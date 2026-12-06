@@ -18,14 +18,19 @@ on:
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      FAST_BUILD: ${{ startsWith(github.ref, 'refs/heads/claude/') && inputs.release_tag == '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
       - name: Instalar dependencias e FFmpeg
         run: |
-          choco install ffmpeg innosetup -y
+          # Envios em branches de trabalho: build rápido (sem instalador). Instalador só em main/tag/release.
+          if ("${{ env.FAST_BUILD }}" -eq "true") { choco install ffmpeg -y --no-progress } else { choco install ffmpeg innosetup -y --no-progress }
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt "pyinstaller>=6.16,<7"
       - name: Rodar testes unitarios e stress test
@@ -47,10 +52,14 @@ jobs:
           fi
       - name: Compilar ZeroMusic.exe + Setup + Portatil
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1
+          if ("${{ env.FAST_BUILD }}" -eq "true") {
+            powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1 -SkipTests -SkipInstaller
+          } else {
+            powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1 -SkipTests
+          }
       - uses: actions/upload-artifact@v4
         with:
-          name: ZeroMusic-v1.3-Windows-x64
+          name: ZeroMusic-v1.4-Windows-x64
           path: release/ZeroMusic_*
       - name: Publicar Release (tag v* ou execução manual com release_tag)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
@@ -64,10 +73,15 @@ jobs:
           body: |
             **Zero Music para Windows x64**
 
-            - `ZeroMusic_Setup_v1.3_Windows_x64.exe`: instalador (não exige administrador)
-            - `ZeroMusic_Portatil_v1.3_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
+            - `ZeroMusic_Setup_v1.4_Windows_x64.exe`: instalador (não exige administrador)
+            - `ZeroMusic_Portatil_v1.4_Windows_x64.zip`: versão portátil, é só extrair e abrir `ZeroMusic.exe`
 
-            Novidades da v1.3 (recursos do YumaPlayer trazidos para o PC):
+            Novidades da v1.4:
+            - Rádio: estações infinitas dos seus artistas, das faixas que você ouviu e por estilo, usando o rádio do TIDAL (motor de download intacto).
+            - Mixes diários e estações com capas no estilo Apple Music, ícones de linha e barra lateral que recolhe só para ícones.
+            - Builds mais rápidos: cache de dependências e testes rodando uma vez só.
+
+            Da v1.3 (recursos do YumaPlayer trazidos para o PC):
             - Início estilo Apple Music: Mixes diários, artistas mais ouvidos e playlists da sua conta Spotify (API oficial), tocadas recentemente, adicionados e downloads recentes.
             - Automix: crossfade de potência constante entre faixas com dois players simultâneos (ajustável de 0 a 12 s).
             - Normalização de volume EBU R128, equalizador de 5 bandas, ajuste de tom e velocidade, timer para dormir.
