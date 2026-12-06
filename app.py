@@ -4024,12 +4024,14 @@ class MainWindow(QMainWindow):
         side_scroll.setWidget(side_inner)
         aside_l.addWidget(side_scroll)
         side = QVBoxLayout(side_inner)
+        self._side_layout = side
         side.setContentsMargins(10, 12, 10, 12)
         side.setSpacing(6)
 
         lib_head = QHBoxLayout()
         lib_head.setContentsMargins(4, 2, 2, 6)
         brand_mark = QLabel()
+        self._side_brand_mark = brand_mark
         brand_mark.setFixedSize(30, 30)
         brand_mark.setPixmap(_make_brand_mark(30))
         lib_head.addWidget(brand_mark)
@@ -4093,6 +4095,7 @@ class MainWindow(QMainWindow):
         pl_row.addWidget(pl_hdr)
         pl_row.addStretch()
         pl_ref = QPushButton('↻')
+        self._side_pl_ref = pl_ref
         pl_ref.setObjectName('navcircle')
         pl_ref.setFixedSize(24, 24)
         pl_ref.setToolTip('Atualizar playlists do TIDAL')
@@ -4107,6 +4110,7 @@ class MainWindow(QMainWindow):
 
         tip = QFrame()
         tip.setObjectName('card')
+        self._side_tip = tip
         tl = QVBoxLayout(tip)
         tl.setContentsMargins(10, 8, 10, 8)
         tl.setSpacing(5)
@@ -8478,6 +8482,12 @@ class MainWindow(QMainWindow):
         self.settings.setValue('sidebarCompact', 'true' if compact else 'false')
         self._sidebar_frame.setFixedWidth(72 if compact else 236)
         self._side_brand_title.setVisible(not compact)
+        self._side_brand_mark.setVisible(not compact)
+        for w in (getattr(self, '_side_pl_ref', None), getattr(self, '_side_tip', None)):
+            if w is not None:
+                w.setVisible(not compact)
+        m = 6 if compact else 10
+        self._side_layout.setContentsMargins(m, 12, m, 12)
         for lbl in getattr(self, '_side_section_labels', []):
             lbl.setVisible(not compact)
         for w in (getattr(self, 'sidebar_playlists_list', None), getattr(self, 'right_open_last_btn', None),
