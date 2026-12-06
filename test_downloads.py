@@ -1334,11 +1334,12 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                 # 1. AnimatedNavButton sidebar items
                 self.assertTrue(all(isinstance(b, mlm_app.AnimatedNavButton) for b in win.nav_buttons))
                 win._switch(mlm_app.TAB_EXPLORE)
+                explore_btn = win.nav_buttons[win.nav_indices.index(mlm_app.TAB_EXPLORE)]
                 deadline = time.monotonic() + 0.6
-                while time.monotonic() < deadline and win.nav_buttons[0].activeProgress < 0.99:
+                while time.monotonic() < deadline and explore_btn.activeProgress < 0.99:
                     app.processEvents()
                     time.sleep(0.01)
-                self.assertGreaterEqual(win.nav_buttons[0].activeProgress, 0.9)
+                self.assertGreaterEqual(explore_btn.activeProgress, 0.9)
 
                 # 2. PulsingStatusDot sync with active jobs
                 self.assertTrue(hasattr(win, 'top_status_dot'))

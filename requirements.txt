@@ -11,3 +11,4 @@ yt-dlp>=2024.8.6
 tiddl>=3.4,<4; python_version >= "3.13"
 tiddl>=2.8,<3; python_version < "3.13"
 spotdl>=4,<5
+pykakasi>=2.2,<3
