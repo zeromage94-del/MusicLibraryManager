@@ -222,6 +222,11 @@ def to_track(t: dict) -> dict:
         'cover_url': imgs[-1]['url'] if imgs else '',
         'cover_big': imgs[0]['url'] if imgs else '',
         'spotify_id': t.get('id') or '',
+        'album_artist': ', '.join(a.get('name', '') for a in (alb.get('artists') or []) if a.get('name')),
+        'release_date': str(alb.get('release_date') or ''),
+        'track_number': int(t.get('track_number') or 0) or '',
+        'disc_number': int(t.get('disc_number') or 0) or '',
+        'track_total': int(alb.get('total_tracks') or 0) or '',
     }
 
 

@@ -1114,10 +1114,19 @@ class DownloadConfigAndCliTests(unittest.TestCase):
             def iter_content(self, chunk_size=65536):
                 yield self._data
 
+        # Segment 0 carries a valid FLAC signature and enough bytes to pass the
+        # integrity check; the others stay short so the assembly order is easy to assert.
+        seg_data = {
+            0: b'fLaC' + b'\x00' * 2048,
+            1: b'SEG1-',
+            2: b'SEG2-',
+            3: b'SEG3-',
+        }
+
         class FakeCdnSess:
             def get(self, url, timeout=25, stream=True):
                 idx = int(url.rsplit('/', 1)[-1])
-                return FakeCdnResp(f'SEG{idx}-'.encode('ascii'))
+                return FakeCdnResp(seg_data[idx])
             def close(self):
                 pass
 
@@ -1148,7 +1157,8 @@ class DownloadConfigAndCliTests(unittest.TestCase):
                 )
             self.assertEqual(res['failed'], [])
             self.assertEqual(len(res['files']), 1)
-            self.assertEqual(res['files'][0].read_bytes(), b'SEG0-SEG1-SEG2-SEG3-')
+            self.assertEqual(res['files'][0].read_bytes(),
+                             seg_data[0] + seg_data[1] + seg_data[2] + seg_data[3])
 
     def test_credits_eq_presets_radio_and_space_hotkey(self):
         from PySide6.QtWidgets import QApplication

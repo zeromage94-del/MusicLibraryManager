@@ -811,11 +811,15 @@ def fetch_playlist_preview(url: str, tidal_token: str = '', country_code: str = 
             tracks = []
             for idx, ent in enumerate(entries, start=1):
                 t_url = str(ent.get('webpage_url') or ent.get('url') or ident)
+                raw_artist = str(ent.get('artist') or ent.get('channel') or ent.get('uploader') or '')
                 tracks.append({
                     'index': idx,
-                    'title': str(ent.get('title') or f'Faixa {idx}'),
-                    'artist': str(ent.get('artist') or ent.get('uploader') or ''),
-                    'album': str(data.get('title') or ''),
+                    'title': str(ent.get('track') or ent.get('title') or f'Faixa {idx}'),
+                    # Canais automáticos do YouTube Music terminam em " - Topic": isso não é parte do nome
+                    'artist': re.sub(r'\s+-\s+Topic$', '', raw_artist).strip(),
+                    # Prévia "flat" não traz o álbum: o nome da playlist só serve para exibição
+                    'album': str(ent.get('album') or data.get('title') or ''),
+                    'album_is_playlist': not ent.get('album'),
                     'duration_s': int(ent.get('duration') or 0),
                     'isrc': '',
                     'quality': svc,
