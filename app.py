@@ -1680,6 +1680,7 @@ class SyncedLyricsView(QScrollArea):
             item = self._vbox.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()  # some na hora: deleteLater só remove no próximo ciclo e deixaria "fantasmas"
                 w.deleteLater()
         self._labels.clear()
         self._active_idx = -1
@@ -3741,11 +3742,6 @@ class MainWindow(QMainWindow):
         title.setObjectName('brand')
         lib_head.addWidget(title)
         lib_head.addStretch()
-        tok_small = QPushButton('+ TIDAL')
-        tok_small.setObjectName('chip')
-        tok_small.setToolTip('Conectar ou renovar o login do TIDAL')
-        tok_small.clicked.connect(self.tidal_login)
-        lib_head.addWidget(tok_small)
         side.addLayout(lib_head)
 
         self.nav_buttons: list[QPushButton] = []
@@ -4061,13 +4057,16 @@ class MainWindow(QMainWindow):
         # minimumWidth(0) não tem efeito no Qt (0 = "use o minimumSizeHint"), por isso 1 px:
         # o layout continua dando ao texto a largura preferida quando há espaço.
         for lbl in self.findChildren(QLabel):
-            if lbl.objectName() in ('pill', 'pillwarn', 'coverthumb', 'brand') or isinstance(lbl, AnimatedCoverLabel):
+            if lbl.objectName() in ('pill', 'pillwarn', 'coverthumb', 'brand', 'headline') or isinstance(lbl, AnimatedCoverLabel) \
+                    or lbl is getattr(self, 'np_badge_lbl', None):
                 continue
             if len(lbl.text()) > 12 or lbl in (getattr(self, 'bottom_title', None), getattr(self, 'bottom_sub', None)):
                 lbl.setMinimumWidth(1)
             par = lbl.parentWidget()
             par_ly = par.layout() if par else None
-            if isinstance(par_ly, QVBoxLayout) or len(lbl.text()) > 48:
+            if lbl.objectName() in ('headline', 'brand') or lbl is getattr(self, 'np_badge_lbl', None):
+                continue
+            if self.stack.isAncestorOf(lbl) and (isinstance(par_ly, QVBoxLayout) or len(lbl.text()) > 48):
                 lbl.setWordWrap(True)
         for cb in self.stack.findChildren(QComboBox):
             cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
