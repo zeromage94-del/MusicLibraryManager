@@ -36,7 +36,9 @@ jobs:
       - name: Rodar testes unitarios e stress test
         run: |
           python -m unittest discover -s . -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { Write-Error "Testes unitarios falharam"; exit $LASTEXITCODE }
           python stress_test_zero_music.py
+          if ($LASTEXITCODE -ne 0) { Write-Error "Stress test falhou"; exit $LASTEXITCODE }
       - name: Capturas da interface (4 resolucoes)
         if: always() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/claude/')
         shell: bash
