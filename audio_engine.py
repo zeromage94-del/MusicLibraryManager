@@ -1849,19 +1849,25 @@ EQ_PRESETS: dict[str, tuple[str, str]] = {
 }
 
 
-def render_ffmpeg_eq_temp(src: Path, preset_key: str, cache_dir: Path, ffmpeg_bin: str | None) -> Path:
-    """Apply Poweramp-inspired acoustic EQ preset cleanly as fast PCM WAV into cache_dir; returns src on flat/error."""
+def render_ffmpeg_eq_temp(src: Path, preset_key: str, cache_dir: Path, ffmpeg_bin: str | None,
+                          af_override: str | None = None) -> Path:
+    """Apply Poweramp-inspired acoustic EQ preset cleanly as fast PCM WAV into cache_dir; returns src on flat/error.
+
+    af_override: cadeia de filtros própria (EQ de 5 bandas / tom), usada no lugar do preset.
+    """
     key = (preset_key or 'flat').lower()
-    if key == 'flat' or key not in EQ_PRESETS or not ffmpeg_bin or not src.is_file():
+    if af_override is None and (key == 'flat' or key not in EQ_PRESETS):
         return src
-    af_str = EQ_PRESETS[key][1]
+    if not ffmpeg_bin or not src.is_file():
+        return src
+    af_str = af_override if af_override is not None else EQ_PRESETS[key][1]
     if not af_str:
         return src
     t0 = time.perf_counter()
     cache_dir.mkdir(parents=True, exist_ok=True)
     import hashlib
     stat = src.stat()
-    tag = hashlib.sha256(f'{src}|{stat.st_size}|{int(stat.st_mtime)}|{key}|wav'.encode('utf-8', 'replace')).hexdigest()[:16]
+    tag = hashlib.sha256(f'{src}|{stat.st_size}|{int(stat.st_mtime)}|{key}|{af_str}|wav24'.encode('utf-8', 'replace')).hexdigest()[:16]
     out = cache_dir / f'eq_{key}_{tag}.wav'
     if out.is_file() and out.stat().st_size > 0:
         log_perf('EQ_RENDER', preset=key, cached=1, ms=int((time.perf_counter() - t0) * 1000))
@@ -1869,7 +1875,7 @@ def render_ffmpeg_eq_temp(src: Path, preset_key: str, cache_dir: Path, ffmpeg_bi
     tmp_out = cache_dir / f'.tmp_{os.getpid()}_{threading.get_ident()}_{tag}.wav'
     cmd = [
         ffmpeg_bin, '-y', '-v', 'error', '-threads', '2',
-        '-i', str(src), '-vn', '-af', af_str, '-c:a', 'pcm_s16le', str(tmp_out),
+        '-i', str(src), '-vn', '-af', af_str, '-c:a', 'pcm_s24le', str(tmp_out),
     ]
     try:
         res = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
