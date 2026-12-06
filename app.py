@@ -70,6 +70,7 @@ from audio_engine import (
 )
 from library_tools import LibraryIndex, analyze_library, plan_downloads, quarantine_files, redact_secrets
 from track_metadata import format_duration, missing_fields, read_track_metadata, recover_file_metadata
+import ui_motion
 from playback_engine import (
     LoudnessCache, SleepTimer, SPEED_STEPS, StallGuard, clamp_gains, combine_filters, crossfade_gains,
     crossfade_start_ms, effective_fade_ms, eq_filter, loudnorm_cmd, next_index, normalization_gain,
@@ -2103,14 +2104,16 @@ class PowerampWaveformBar(QWidget):
         self._pulse_phase = 0.0
         self._bars = self._make_bars(seed_text)
         self._pulse_timer = QTimer(self)
-        self._pulse_timer.setInterval(45)
         self._pulse_timer.timeout.connect(self._tick_pulse)
 
     def _tick_pulse(self):
-        if not self._playing or not self.isVisible():
+        if not self._playing or not self.isVisible() or ui_motion.reduced_motion():
             self._pulse_timer.stop()
             return
-        self._pulse_phase = (self._pulse_phase + 0.24) % 6.28318
+        # Refresh at the monitor's rate but keep the shimmer speed constant by
+        # scaling the phase step to the frame interval (0.24 rad per 45 ms baseline).
+        interval = ui_motion.frame_interval_ms()
+        self._pulse_phase = (self._pulse_phase + 0.24 * (interval / 45.0)) % 6.28318
         self.update()
 
     def set_playing(self, playing: bool):
@@ -2119,7 +2122,7 @@ class PowerampWaveformBar(QWidget):
             return
         self._playing = is_pl
         if is_pl and self.isVisible():
-            self._pulse_timer.start()
+            self._pulse_timer.start(ui_motion.frame_interval_ms())
         else:
             self._pulse_timer.stop()
             self.update()
@@ -2127,7 +2130,7 @@ class PowerampWaveformBar(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         if self._playing and not self._pulse_timer.isActive():
-            self._pulse_timer.start()
+            self._pulse_timer.start(ui_motion.frame_interval_ms())
 
     def hideEvent(self, event):
         self._pulse_timer.stop()
@@ -4616,8 +4619,9 @@ class MainWindow(QMainWindow):
         return f"{cur.get('orig_path') or cur.get('path') or cur.get('url') or ''}|{cur.get('title') or ''}"
 
     def _animate_widget_reveal(self, widget: QWidget | None, duration: int = 155, force: bool = False):
-        if widget is None or self.shutting_down or not force:
+        if widget is None or self.shutting_down or not force or ui_motion.reduced_motion():
             return
+        duration = ui_motion.duration(duration)
         prev = getattr(self, '_active_reveal_anim', None)
         if prev is not None:
             try:
@@ -4656,11 +4660,11 @@ class MainWindow(QMainWindow):
 
     def _slide_in(self, w: QWidget | None):
         """Transição leve: a tela sobe 16 px e assenta (sem efeitos gráficos caros)."""
-        if w is None or QApplication.platformName() == 'offscreen' or str(self.settings.value('animations', 'true')) != 'true':
+        if w is None or QApplication.platformName() == 'offscreen' or str(self.settings.value('animations', 'true')) != 'true' or ui_motion.reduced_motion():
             return
         end = w.pos()
         anim = QPropertyAnimation(w, b'pos', w)
-        anim.setDuration(210)
+        anim.setDuration(ui_motion.duration(210))
         anim.setStartValue(end + QPointF(0, 16).toPoint())
         anim.setEndValue(end)
         anim.setEasingCurve(QEasingCurve.OutCubic)
@@ -5287,6 +5291,20 @@ class MainWindow(QMainWindow):
         self.anim_chk.setChecked(str(self.settings.value('animations', 'true')) == 'true')
         self.anim_chk.toggled.connect(lambda on: self.settings.setValue('animations', 'true' if on else 'false'))
         play.addWidget(self.anim_chk)
+
+        self.reduce_motion_chk = QCheckBox('Reduzir movimento (acessibilidade) — desliga animações não essenciais')
+        self.reduce_motion_chk.setChecked(ui_motion.reduced_motion())
+
+        def _on_reduce_motion(on):
+            self.settings.setValue('reduceMotion', 'true' if on else 'false')
+            ui_motion.set_reduced_motion(on)
+        self.reduce_motion_chk.toggled.connect(_on_reduce_motion)
+        play.addWidget(self.reduce_motion_chk)
+
+        hz_lbl = QLabel(f'Taxa de atualização detectada: {ui_motion.refresh_hz():.0f} Hz '
+                        f'(animações contínuas a ~{ui_motion.frame_interval_ms()} ms/quadro)')
+        hz_lbl.setObjectName('sub')
+        play.addWidget(hz_lbl)
 
         bk = self._card(layout)
         bk.addWidget(QLabel('<b>Backup das configurações</b>'))
@@ -10437,6 +10455,21 @@ def main():
     qa.setApplicationName(APP)
     qa.setStyle('Fusion')
     qa.setStyleSheet(QSS)
+    # Pace continuous animations to the monitor's refresh rate (up to 180 Hz) and
+    # load the reduced-motion preference before any window is built.
+    _app_settings = QSettings('LocalDesktop', APP_ID)
+    ui_motion.detect_from_app(qa, _app_settings)
+
+    def _reapply_refresh_hz(*_a):
+        ui_motion.detect_from_app(qa, _app_settings)
+    try:
+        scr0 = qa.primaryScreen()
+        if scr0 is not None:
+            scr0.refreshRateChanged.connect(_reapply_refresh_hz)
+        qa.primaryScreenChanged.connect(_reapply_refresh_hz)
+    except Exception:
+        pass
+    log_perf('REFRESH_HZ', hz=f'{ui_motion.refresh_hz():.0f}', frame_ms=ui_motion.frame_interval_ms())
     win = MainWindow()
     if '--verify-frozen-tidal' in sys.argv:
         rc = _run_frozen_tidal_verification(qa, win)
